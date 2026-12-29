@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
@@ -253,38 +255,113 @@ func (w *FS) CopyFileRange(
 	return inofs.CopyFileRangeFallback(ctx, w, resSrc, srcOff, resDst, dstOff, length)
 }
 
+const wbDirCursorPrefix = "wb-idx:"
+
+func parseWBDirCursor(cursor string) (int, bool, error) {
+	if strings.HasPrefix(cursor, wbDirCursorPrefix) {
+		idx, err := strconv.Atoi(strings.TrimPrefix(cursor, wbDirCursorPrefix))
+		if err != nil || idx < 0 {
+			return 0, true, inofs.ErrInvalid
+		}
+		return idx, true, nil
+	}
+	return 0, false, nil
+}
+
+func sliceWBDirPage(entries []inofs.DirEntry, start int, limit int) inofs.DirPage {
+	if start >= len(entries) {
+		return inofs.DirPage{}
+	}
+	end := len(entries)
+	if limit > 0 && start+limit < end {
+		end = start + limit
+	}
+	nextCursor := ""
+	if end < len(entries) {
+		nextCursor = wbDirCursorPrefix + strconv.Itoa(end)
+	}
+	page := make([]inofs.DirEntry, end-start)
+	copy(page, entries[start:end])
+	return inofs.DirPage{Entries: page, NextCursor: nextCursor}
+}
+
 // ReadDirPage streams directory pages directly from Inner when dir has no
 // pending deferred temp creates/deletes, patching any dirty file size/meta
-// overlays onto the returned page in O(len(page)).
+// overlays onto the returned page in O(len(page)). Cursor domain ownership is
+// sticky for the lifetime of a listing: locally issued "wb-idx:" cursors always
+// remain on the merged ReadDir path, while opaque inner cursors always continue
+// through Inner's DirStreamFS with pending-unlink filtering.
 func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
-	w.mu.Lock()
-	resDir := w.resolveInoLocked(ino)
-	hasPendingDirMut := IsTempIno(resDir) || w.hasPendingUnlinkInDirLocked(resDir)
-	if !hasPendingDirMut {
-		for dk := range w.pendingDentries {
-			if dk.parent == resDir || dk.parent == ino {
-				hasPendingDirMut = true
-				break
-			}
-		}
+	wbStart, isWBCursor, err := parseWBDirCursor(cursor)
+	if err != nil {
+		return inofs.DirPage{}, err
 	}
-	w.mu.Unlock()
+
+	var (
+		ds           inofs.DirStreamFS
+		hasDirStream bool
+	)
+	if w.Inner != nil {
+		ds, hasDirStream = w.Inner.(inofs.DirStreamFS)
+	}
 
 	outerReceipt := inofs.LookupPinFrom(ctx)
-	if !hasPendingDirMut && w.Inner != nil {
-		if ds, ok := w.Inner.(inofs.DirStreamFS); ok {
+	useLocalMerged := isWBCursor
+	var (
+		resDir      uint64
+		snapUnlinks map[string]uint64
+	)
+	if !useLocalMerged {
+		w.mu.Lock()
+		resDir = w.resolveInoLocked(ino)
+		if cursor == "" {
+			hasPendingDirMut := IsTempIno(resDir) || w.hasPendingUnlinkInDirLocked(resDir)
+			if !hasPendingDirMut {
+				for dk := range w.pendingDentries {
+					if dk.parent == resDir || dk.parent == ino {
+						hasPendingDirMut = true
+						break
+					}
+				}
+			}
+			useLocalMerged = hasPendingDirMut
+		}
+		if !useLocalMerged && hasDirStream {
+			snapUnlinks = w.snapshotPendingUnlinksInDirLocked(resDir)
+		}
+		w.mu.Unlock()
+	}
+
+	if !useLocalMerged && hasDirStream {
+		curCursor := cursor
+		for first := true; ; first = false {
+			if !first {
+				w.mu.Lock()
+				resDir = w.resolveInoLocked(ino)
+				snapUnlinks = w.snapshotPendingUnlinksInDirLocked(resDir)
+				w.mu.Unlock()
+			}
+
 			innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
-			if innerReceipt != nil {
-				defer innerReceipt.ReleaseAll(w.pinner)
+			page, derr := ds.ReadDirPage(innerCtx, resDir, curCursor, limit)
+			if derr != nil {
+				if innerReceipt != nil {
+					innerReceipt.ReleaseAll(w.pinner)
+				}
+				return inofs.DirPage{}, derr
 			}
-			page, err := ds.ReadDirPage(innerCtx, resDir, cursor, limit)
-			if err != nil {
-				return inofs.DirPage{}, err
-			}
+
 			w.mu.Lock()
+			var filtered []inofs.DirEntry
+			if len(page.Entries) > 0 {
+				filtered = make([]inofs.DirEntry, 0, len(page.Entries))
+			}
 			for i := range page.Entries {
-				e := &page.Entries[i]
+				e := page.Entries[i]
 				realIno := e.Ino
+				if w.isEntryFilteredByUnlinkLocked(resDir, e.Name, realIno, snapUnlinks) {
+					continue
+				}
 				visIno := w.visibleInoLocked(realIno)
 				if e.Attr != nil {
 					a := *e.Attr
@@ -300,8 +377,22 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				}
 				e.Ino = visIno
 				w.adoptInnerLookupPinLocked(innerReceipt, outerReceipt, realIno, visIno)
+				filtered = append(filtered, e)
 			}
 			w.mu.Unlock()
+
+			if innerReceipt != nil {
+				innerReceipt.ReleaseAll(w.pinner)
+			}
+
+			if len(filtered) == 0 && page.NextCursor != "" && page.NextCursor != curCursor {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return inofs.DirPage{}, ctxErr
+				}
+				curCursor = page.NextCursor
+				continue
+			}
+			page.Entries = filtered
 			return page, nil
 		}
 	}
@@ -317,9 +408,14 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	if err != nil {
 		return inofs.DirPage{}, err
 	}
-	page, err := inofs.PaginateDirEntries(entries, cursor, limit)
-	if err != nil {
-		return inofs.DirPage{}, err
+	var page inofs.DirPage
+	if isWBCursor || (cursor == "" && useLocalMerged) {
+		page = sliceWBDirPage(entries, wbStart, limit)
+	} else {
+		page, err = inofs.PaginateDirEntries(entries, cursor, limit)
+		if err != nil {
+			return inofs.DirPage{}, err
+		}
 	}
 	if fullReceipt != nil {
 		for _, e := range page.Entries {

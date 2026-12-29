@@ -335,25 +335,29 @@ type FS struct {
 	recoverStatsMu sync.RWMutex
 	recoverStats   RecoveryStats
 
-	mu                  sync.Mutex
-	inodes              map[uint64]*inodeBuf
-	nextTempSeq         uint64
-	tempNodes           map[uint64]*tempNode
-	tempOrder           []uint64
-	pendingDentries     map[dentryKey]uint64
-	pendingUnlinks      map[dentryKey]*pendingUnlink
-	pendingUnlinkOrder  []dentryKey
-	pendingParentUnlink map[uint64]int
-	unlinkedInos        map[uint64]bool
-	nsBusy              map[dentryKey]chan struct{}
-	inFlightCreates     map[uint64]chan struct{}
-	tempToReal         map[uint64]uint64
-	realToTemp         map[uint64]uint64
-	openCounts         map[uint64]int
-	externalPins       map[uint64]int
-	pinnedInos         map[uint64]bool
-	stagedTempRealInos map[uint64]struct{}
-	flushDoneSeq       uint64
+	mu                     sync.Mutex
+	inodes                 map[uint64]*inodeBuf
+	nextTempSeq            uint64
+	tempNodes              map[uint64]*tempNode
+	tempOrder              []uint64
+	pendingDentries        map[dentryKey]uint64
+	pendingUnlinks         map[dentryKey]*pendingUnlink
+	pendingUnlinkOrder     []*pendingUnlink
+	pendingParentUnlink    map[uint64]int
+	unlinkedInos           map[uint64]bool
+	nsBusy                 map[dentryKey]chan struct{}
+	inFlightCreates        map[uint64]chan struct{}
+	inFlightUnlinkEnqueues int
+	inFlightLinks          map[uint64]int
+	linkGen                uint64
+	inFlightOpens          map[uint64]int
+	tempToReal             map[uint64]uint64
+	realToTemp             map[uint64]uint64
+	openCounts             map[uint64]int
+	externalPins           map[uint64]int
+	pinnedInos             map[uint64]bool
+	stagedTempRealInos     map[uint64]struct{}
+	flushDoneSeq           uint64
 
 	totalDirty       atomic.Int64
 	totalMemDirty    atomic.Int64
@@ -404,13 +408,13 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 	}
 	pinner, _ := inofs.As[inofs.InodePinner](inner)
 	return &FS{
-		BaseFS:             inofs.BaseFS{Inner: inner},
-		cfg:                cfg,
-		stage:              stage,
-		spill:              spill,
-		pinner:             pinner,
-		inodes:             make(map[uint64]*inodeBuf),
-		nextTempSeq:        1,
+		BaseFS:              inofs.BaseFS{Inner: inner},
+		cfg:                 cfg,
+		stage:               stage,
+		spill:               spill,
+		pinner:              pinner,
+		inodes:              make(map[uint64]*inodeBuf),
+		nextTempSeq:         1,
 		tempNodes:           make(map[uint64]*tempNode),
 		pendingDentries:     make(map[dentryKey]uint64),
 		pendingUnlinks:      make(map[dentryKey]*pendingUnlink),
@@ -418,18 +422,20 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 		unlinkedInos:        make(map[uint64]bool),
 		nsBusy:              make(map[dentryKey]chan struct{}),
 		inFlightCreates:     make(map[uint64]chan struct{}),
-		tempToReal:         make(map[uint64]uint64),
-		realToTemp:         make(map[uint64]uint64),
-		openCounts:         make(map[uint64]int),
-		externalPins:       make(map[uint64]int),
-		pinnedInos:         make(map[uint64]bool),
-		stagedTempRealInos: make(map[uint64]struct{}),
-		bgCancel:           func() {},
-		bgWake:             make(chan struct{}, 1),
-		streamCh:           make(chan struct{}, 1),
-		bgBatchSem:         make(chan struct{}, min(8, max(1, cfg.UploadConcurrency))),
-		bgUploadSem:        make(chan struct{}, cfg.UploadConcurrency),
-		bgStreamSem:        make(chan struct{}, cfg.streamConcurrency()),
+		inFlightLinks:       make(map[uint64]int),
+		inFlightOpens:       make(map[uint64]int),
+		tempToReal:          make(map[uint64]uint64),
+		realToTemp:          make(map[uint64]uint64),
+		openCounts:          make(map[uint64]int),
+		externalPins:        make(map[uint64]int),
+		pinnedInos:          make(map[uint64]bool),
+		stagedTempRealInos:  make(map[uint64]struct{}),
+		bgCancel:            func() {},
+		bgWake:              make(chan struct{}, 1),
+		streamCh:            make(chan struct{}, 1),
+		bgBatchSem:          make(chan struct{}, min(8, max(1, cfg.UploadConcurrency))),
+		bgUploadSem:         make(chan struct{}, cfg.UploadConcurrency),
+		bgStreamSem:         make(chan struct{}, cfg.streamConcurrency()),
 	}, nil
 }
 
@@ -1573,6 +1579,12 @@ func (w *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 	resParent := w.resolveInoLocked(parent)
 	w.mu.Unlock()
 
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: name})
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	defer releaseNS()
+
 	if err := w.waitPendingUnlinkKey(ctx, resParent, name, w.cfg.commitWaitTimeout()); err != nil {
 		return inofs.Attr{}, err
 	}
@@ -1593,6 +1605,12 @@ func (w *FS) Symlink(ctx context.Context, parent uint64, name, target string) (i
 	w.mu.Lock()
 	resParent := w.resolveInoLocked(parent)
 	w.mu.Unlock()
+
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: name})
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	defer releaseNS()
 
 	if err := w.waitPendingUnlinkKey(ctx, resParent, name, w.cfg.commitWaitTimeout()); err != nil {
 		return inofs.Attr{}, err
@@ -1833,6 +1851,7 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
 	w.mu.Lock()
 	resDir := w.resolveInoLocked(ino)
+	snapUnlinks := w.snapshotPendingUnlinksInDirLocked(resDir)
 	w.mu.Unlock()
 
 	outerReceipt := inofs.LookupPinFrom(ctx)
@@ -1852,7 +1871,7 @@ func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 		innerRealInoByName = make(map[string]uint64, len(entries))
 	}
 	for _, e := range entries {
-		if _, unlinking := w.pendingUnlinks[dentryKey{parent: resDir, name: e.Name}]; unlinking {
+		if w.isEntryFilteredByUnlinkLocked(resDir, e.Name, e.Ino, snapUnlinks) {
 			continue
 		}
 		cp := e
@@ -1927,6 +1946,13 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 	if err := inofs.ValidateName(name); err != nil {
 		return inofs.Attr{}, nil, err
 	}
+
+	resParent := w.resolveIno(parent)
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: name})
+	if err != nil {
+		return inofs.Attr{}, nil, err
+	}
+	defer releaseNS()
 
 	outerReceipt := inofs.LookupPinFrom(ctx)
 	if !w.cfg.canDeferCreate(flags) || !canDeferCreateName(name) {
@@ -2105,7 +2131,17 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		w.mu.Unlock()
 		return &wbFile{fs: w, ino: ino, writable: inofs.IsWriteFlags(flags)}, nil
 	}
+	w.inFlightOpens[resolved]++
 	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		if c := w.inFlightOpens[resolved]; c <= 1 {
+			delete(w.inFlightOpens, resolved)
+		} else {
+			w.inFlightOpens[resolved] = c - 1
+		}
+		w.mu.Unlock()
+	}()
 
 	innerFile, err := w.Inner.Open(ctx, resolved, flags)
 	if err != nil {
@@ -2184,9 +2220,16 @@ func (w *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
+	resParent := w.resolveIno(parent)
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: name})
+	if err != nil {
+		return err
+	}
+	defer releaseNS()
+
 	for {
 		w.mu.Lock()
-		resParent := w.resolveInoLocked(parent)
+		resParent = w.resolveInoLocked(parent)
 		dk := dentryKey{parent: resParent, name: name}
 		tempIno, isPending := w.pendingDentries[dk]
 		if !isPending {
@@ -2254,8 +2297,15 @@ func (w *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 	if err := inofs.ValidateName(name); err != nil {
 		return err
 	}
+	resParent := w.resolveIno(parent)
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: name})
+	if err != nil {
+		return err
+	}
+	defer releaseNS()
+
 	w.mu.Lock()
-	resParent := w.resolveInoLocked(parent)
+	resParent = w.resolveInoLocked(parent)
 	if _, unlinking := w.pendingUnlinks[dentryKey{parent: resParent, name: name}]; unlinking {
 		w.mu.Unlock()
 		return inofs.ErrNotFound
@@ -2307,12 +2357,37 @@ func (w *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 		return inofs.Attr{}, inofs.ErrNotFound
 	}
 	w.mu.Unlock()
+
+	releaseNS, err := w.acquireNSKeys(ctx, dentryKey{parent: resParent, name: newName})
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	defer releaseNS()
+
 	if err := w.waitPendingUnlinkKey(ctx, resParent, newName, w.cfg.commitWaitTimeout()); err != nil {
 		return inofs.Attr{}, err
 	}
-	if w.isUnlinkedIno(resIno) {
+
+	w.mu.Lock()
+	resIno = w.resolveInoLocked(ino)
+	if w.unlinkedInos[resIno] {
+		w.mu.Unlock()
 		return inofs.Attr{}, inofs.ErrNotFound
 	}
+	w.inFlightLinks[resIno]++
+	w.linkGen++
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		if c := w.inFlightLinks[resIno]; c <= 1 {
+			delete(w.inFlightLinks, resIno)
+		} else {
+			w.inFlightLinks[resIno] = c - 1
+		}
+		w.linkGen++
+		w.mu.Unlock()
+	}()
+
 	outerReceipt := inofs.LookupPinFrom(ctx)
 	innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
 	if innerReceipt != nil {

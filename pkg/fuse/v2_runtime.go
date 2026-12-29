@@ -444,13 +444,12 @@ func buildV2MainRuntime(
 		gitFS *inofsgit.FS
 	)
 	if cfg.EnableGitWorkspaces && binding.LayerID == "" {
-		kernelWBCache := cfg.KernelWritebackCache && cfg.Exclusive && !cfg.ReadOnly && (cfg.WritePolicy == "" || cfg.WritePolicy == "writeback")
 		gitFS, err = inofsgit.New(topFS, inofsgit.Config{
 			Client:               cl,
 			LocalRoot:            viewLocalRoot,
 			RemoteRoot:           remoteRoot,
 			SyncPolicy:           cfg.WritePolicy,
-			KernelWritebackCache: kernelWBCache,
+			KernelWritebackCache: kernelWritebackCacheEnabledFor(runtime.GOOS, cfg),
 			OnWorkspaceRefresh:   sharedCounters.RecordGitWorkspaceRefresh,
 			Budget:               memoryBudget,
 			Events:               remoteFS,

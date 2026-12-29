@@ -1950,7 +1950,7 @@ func (f *tornRenameDirFS) Rename(ctx context.Context, oldParent uint64, oldName 
 }
 
 func (f *tornRenameDirFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
-	if ino == f.targetDir && cursor == "" && f.renameInFlight.Load() {
+	if ino == f.targetDir && f.renameInFlight.Load() {
 		f.countReadDir(ino)
 		f.firstTornOnce.Do(func() { close(f.firstTornHit) })
 		// Simulate server-side two-query V2MetaReadDir race returning torn empty []
@@ -2203,6 +2203,393 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 					t.Fatalf("Rename(/busy): %v", err)
 				}
 			})
+		}
+	})
+
+	t.Run("cold_source_lookup_miss_prefetch_discards_torn_listing", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		dirAttr, err := mem.Mkdir(ctx, inofs.RootIno, "src-003", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		payloadAttr, fh, err := mem.Create(ctx, dirAttr.Ino, "payload.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create payload.txt: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		inner := &tornRenameDirFS{
+			BaseFS:        inofs.BaseFS{Inner: mem},
+			targetDir:     dirAttr.Ino,
+			renameEntered: make(chan struct{}),
+			releaseRename: make(chan struct{}),
+			firstTornHit:  make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(inner.releaseRename) }) }
+		t.Cleanup(release)
+
+		c := New(inner, Config{
+			Exclusive:   true,
+			DirTTL:      time.Hour,
+			AttrTTL:     time.Hour,
+			EntryTTL:    time.Hour,
+			NegativeTTL: time.Hour,
+		})
+		t.Cleanup(func() { _ = c.Stop(ctx) })
+
+		// Intentionally do NOT warm src-003 so Rename runs with hasSrc == false.
+		renameDone := make(chan error, 1)
+		go func() {
+			renameDone <- c.Rename(ctx, inofs.RootIno, "src-003", inofs.RootIno, "dst-003", 0)
+		}()
+		<-inner.renameEntered
+
+		// Two distinct lookup misses inside the moved dir trigger lookup-miss
+		// background ReadDir prefetch while Rename is paused.
+		if _, err := c.Lookup(ctx, dirAttr.Ino, "miss-1"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup miss-1 = %v, want ErrNotFound", err)
+		}
+		if _, err := c.Lookup(ctx, dirAttr.Ino, "miss-2"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup miss-2 = %v, want ErrNotFound", err)
+		}
+
+		select {
+		case <-inner.firstTornHit:
+		case <-time.After(2 * time.Second):
+			t.Fatal("lookup-miss prefetch did not issue ReadDir during paused Rename")
+		}
+
+		waitUntil(t, 2*time.Second, "lookup-miss prefetch goroutine exit", func() bool {
+			c.dirPrefetch.mu.Lock()
+			_, busy := c.dirPrefetch.inflight[dirAttr.Ino]
+			c.dirPrefetch.mu.Unlock()
+			return !busy
+		})
+
+		if c.meta.hasFreshDir(dirAttr.Ino, time.Now()) {
+			t.Fatal("torn empty listing from lookup-miss prefetch must not be cached")
+		}
+
+		release()
+		if err := <-renameDone; err != nil {
+			t.Fatalf("Rename: %v", err)
+		}
+
+		gotPayload, err := c.Lookup(ctx, dirAttr.Ino, "payload.txt")
+		if err != nil {
+			t.Fatalf("Lookup(payload.txt) after Rename: %v", err)
+		}
+		if gotPayload.Ino != payloadAttr.Ino {
+			t.Fatalf("Lookup(payload.txt).Ino = %d, want %d", gotPayload.Ino, payloadAttr.Ino)
+		}
+
+		entries, err := c.ReadDir(ctx, dirAttr.Ino)
+		if err != nil {
+			t.Fatalf("ReadDir after Rename: %v", err)
+		}
+		if len(entries) != 1 || entries[0].Name != "payload.txt" {
+			t.Fatalf("ReadDir after Rename = %+v, want [payload.txt]", entries)
+		}
+	})
+
+	t.Run("rename_exchange_regular_src_with_target_dir", func(t *testing.T) {
+		for _, warmDst := range []bool{true, false} {
+			for _, usePage := range []bool{false, true} {
+				dstMode := "cold_dst"
+				if warmDst {
+					dstMode = "warm_dst"
+				}
+				readMode := "ReadDir"
+				if usePage {
+					readMode = "ReadDirPage"
+				}
+				t.Run(dstMode+"_"+readMode, func(t *testing.T) {
+					ctx := context.Background()
+					mem := inofs.NewMemFS()
+					_, rfh, err := mem.Create(ctx, inofs.RootIno, "reg.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+					if err != nil {
+						t.Fatalf("Create reg.txt: %v", err)
+					}
+					_ = rfh.Release(ctx)
+
+					targetDir, err := mem.Mkdir(ctx, inofs.RootIno, "target-dir", 0o755)
+					if err != nil {
+						t.Fatalf("Mkdir target-dir: %v", err)
+					}
+					_, pfh, err := mem.Create(ctx, targetDir.Ino, "payload.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+					if err != nil {
+						t.Fatalf("Create payload.txt: %v", err)
+					}
+					_ = pfh.Release(ctx)
+
+					inner := &tornRenameDirFS{
+						BaseFS:        inofs.BaseFS{Inner: mem},
+						targetDir:     targetDir.Ino,
+						renameEntered: make(chan struct{}),
+						releaseRename: make(chan struct{}),
+						firstTornHit:  make(chan struct{}),
+					}
+					var releaseOnce sync.Once
+					release := func() { releaseOnce.Do(func() { close(inner.releaseRename) }) }
+					t.Cleanup(release)
+
+					c := New(inner, Config{
+						Exclusive: true,
+						DirTTL:    time.Hour,
+						AttrTTL:   time.Hour,
+						EntryTTL:  time.Hour,
+					})
+					t.Cleanup(func() { _ = c.Stop(ctx) })
+
+					// Warm reg.txt as a regular file (hasSrc == true && KindRegular).
+					regAttr, err := c.Lookup(ctx, inofs.RootIno, "reg.txt")
+					if err != nil || regAttr.Kind != inofs.KindRegular {
+						t.Fatalf("Lookup reg.txt = (%+v, %v), want regular file", regAttr, err)
+					}
+					if warmDst {
+						dstAttr, err := c.Lookup(ctx, inofs.RootIno, "target-dir")
+						if err != nil || dstAttr.Kind != inofs.KindDir {
+							t.Fatalf("Lookup target-dir = (%+v, %v), want dir", dstAttr, err)
+						}
+					}
+
+					fenceBefore := c.meta.dirPrefetchSnapshot(targetDir.Ino)
+
+					renameDone := make(chan error, 1)
+					go func() {
+						renameDone <- c.Rename(ctx, inofs.RootIno, "reg.txt", inofs.RootIno, "target-dir", inofs.RenameExchange)
+					}()
+					<-inner.renameEntered
+
+					if warmDst {
+						fenceDuring := c.meta.dirPrefetchSnapshot(targetDir.Ino)
+						if fenceDuring.dirMutGen <= fenceBefore.dirMutGen {
+							t.Fatalf("dirMutGen(target-dir) during RenameExchange = %d, want > %d",
+								fenceDuring.dirMutGen, fenceBefore.dirMutGen)
+						}
+					}
+
+					readDone := make(chan []inofs.DirEntry, 1)
+					readErr := make(chan error, 1)
+					go func() {
+						if usePage {
+							page, err := c.ReadDirPage(ctx, targetDir.Ino, "", 128)
+							if err != nil {
+								readErr <- err
+								return
+							}
+							readDone <- page.Entries
+							return
+						}
+						entries, err := c.ReadDir(ctx, targetDir.Ino)
+						if err != nil {
+							readErr <- err
+							return
+						}
+						readDone <- entries
+					}()
+
+					select {
+					case <-inner.firstTornHit:
+					case <-time.After(2 * time.Second):
+						t.Fatalf("%s did not hit torn snapshot during paused RenameExchange", readMode)
+					}
+					if c.meta.hasFreshDir(targetDir.Ino, time.Now()) {
+						t.Fatal("torn empty listing must not be cached while RenameExchange is in flight")
+					}
+
+					release()
+					if err := <-renameDone; err != nil {
+						t.Fatalf("RenameExchange: %v", err)
+					}
+
+					select {
+					case err := <-readErr:
+						t.Fatalf("concurrent %s failed: %v", readMode, err)
+					case entries := <-readDone:
+						if len(entries) != 1 || entries[0].Name != "payload.txt" {
+							t.Fatalf("concurrent %s = %+v, want [payload.txt]", readMode, entries)
+						}
+						if got := inner.readDirAttempt.Load(); got < 2 {
+							t.Fatalf("concurrent %s readDirAttempt = %d, want >= 2", readMode, got)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatalf("concurrent %s timed out", readMode)
+					}
+
+					// Post-exchange listing must also return payload.txt (never poisoned []).
+					afterEntries, err := c.ReadDir(ctx, targetDir.Ino)
+					if err != nil {
+						t.Fatalf("post-exchange ReadDir: %v", err)
+					}
+					if len(afterEntries) != 1 || afterEntries[0].Name != "payload.txt" {
+						t.Fatalf("post-exchange ReadDir = %+v, want [payload.txt]", afterEntries)
+					}
+					afterPage, err := c.ReadDirPage(ctx, targetDir.Ino, "", 128)
+					if err != nil {
+						t.Fatalf("post-exchange ReadDirPage: %v", err)
+					}
+					if len(afterPage.Entries) != 1 || afterPage.Entries[0].Name != "payload.txt" {
+						t.Fatalf("post-exchange ReadDirPage = %+v, want [payload.txt]", afterPage.Entries)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("paginated_readdirpage_non_empty_cursor_retries_across_dir_rename", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		dirAttr, err := mem.Mkdir(ctx, inofs.RootIno, "src-paginated", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		for _, fname := range []string{"a.txt", "b.txt", "c.txt"} {
+			_, fh, err := mem.Create(ctx, dirAttr.Ino, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create %s: %v", fname, err)
+			}
+			_ = fh.Release(ctx)
+		}
+
+		inner := &tornRenameDirFS{
+			BaseFS:        inofs.BaseFS{Inner: mem},
+			targetDir:     dirAttr.Ino,
+			renameEntered: make(chan struct{}),
+			releaseRename: make(chan struct{}),
+			firstTornHit:  make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(inner.releaseRename) }) }
+		t.Cleanup(release)
+
+		c := New(inner, Config{
+			Exclusive: true,
+			DirTTL:    time.Hour,
+			AttrTTL:   time.Hour,
+			EntryTTL:  time.Hour,
+		})
+		t.Cleanup(func() { _ = c.Stop(ctx) })
+
+		if _, err := c.Lookup(ctx, inofs.RootIno, "src-paginated"); err != nil {
+			t.Fatalf("Lookup src-paginated: %v", err)
+		}
+
+		// Page 1 returns a.txt with backend cursor idx:1 (complete dir not cached).
+		p1, err := c.ReadDirPage(ctx, dirAttr.Ino, "", 1)
+		if err != nil {
+			t.Fatalf("ReadDirPage page 1: %v", err)
+		}
+		if len(p1.Entries) != 1 || p1.Entries[0].Name != "a.txt" || p1.NextCursor != "idx:1" {
+			t.Fatalf("page 1 = (%+v, next=%q), want [a.txt] next=idx:1", p1.Entries, p1.NextCursor)
+		}
+		attemptsBeforePage2 := inner.readDirAttempt.Load()
+
+		renameDone := make(chan error, 1)
+		go func() {
+			renameDone <- c.Rename(ctx, inofs.RootIno, "src-paginated", inofs.RootIno, "dst-paginated", 0)
+		}()
+		<-inner.renameEntered
+
+		page2Done := make(chan inofs.DirPage, 1)
+		page2Err := make(chan error, 1)
+		go func() {
+			p2, err := c.ReadDirPage(ctx, dirAttr.Ino, p1.NextCursor, 10)
+			if err != nil {
+				page2Err <- err
+				return
+			}
+			page2Done <- p2
+		}()
+
+		select {
+		case <-inner.firstTornHit:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ReadDirPage(idx:1) did not hit torn empty page during paused Rename")
+		}
+		release()
+
+		if err := <-renameDone; err != nil {
+			t.Fatalf("Rename: %v", err)
+		}
+		select {
+		case err := <-page2Err:
+			t.Fatalf("ReadDirPage(idx:1) failed: %v", err)
+		case p2 := <-page2Done:
+			if len(p2.Entries) != 2 || p2.Entries[0].Name != "b.txt" || p2.Entries[1].Name != "c.txt" || p2.NextCursor != "" {
+				t.Fatalf("ReadDirPage(idx:1) = (%+v, next=%q), want [b.txt c.txt] next=\"\"", p2.Entries, p2.NextCursor)
+			}
+			if got := inner.readDirAttempt.Load() - attemptsBeforePage2; got < 2 {
+				t.Fatalf("ReadDirPage(idx:1) attempts = %d, want >= 2", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ReadDirPage(idx:1) timed out waiting for dir rename retry")
+		}
+	})
+
+	t.Run("paginated_readdirpage_bounded_wait_returns_erragain", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		dirAttr, err := mem.Mkdir(ctx, inofs.RootIno, "src-paginated-stuck", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		for _, fname := range []string{"a.txt", "b.txt", "c.txt"} {
+			_, fh, err := mem.Create(ctx, dirAttr.Ino, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create %s: %v", fname, err)
+			}
+			_ = fh.Release(ctx)
+		}
+
+		inner := &tornRenameDirFS{
+			BaseFS:        inofs.BaseFS{Inner: mem},
+			targetDir:     dirAttr.Ino,
+			renameEntered: make(chan struct{}),
+			releaseRename: make(chan struct{}),
+			firstTornHit:  make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(inner.releaseRename) }) }
+		t.Cleanup(release)
+
+		c := New(inner, Config{Exclusive: true, DirTTL: time.Hour, AttrTTL: time.Hour})
+		c.dirRenameWaitTimeout = 40 * time.Millisecond
+		t.Cleanup(func() { _ = c.Stop(ctx) })
+
+		if _, err := c.Lookup(ctx, inofs.RootIno, "src-paginated-stuck"); err != nil {
+			t.Fatalf("Lookup: %v", err)
+		}
+		p1, err := c.ReadDirPage(ctx, dirAttr.Ino, "", 1)
+		if err != nil || p1.NextCursor != "idx:1" {
+			t.Fatalf("ReadDirPage page 1 = (%+v, %v), want next=idx:1", p1, err)
+		}
+
+		renameDone := make(chan error, 1)
+		go func() {
+			renameDone <- c.Rename(ctx, inofs.RootIno, "src-paginated-stuck", inofs.RootIno, "dst-paginated-stuck", 0)
+		}()
+		<-inner.renameEntered
+
+		p2, err := c.ReadDirPage(ctx, dirAttr.Ino, p1.NextCursor, 10)
+		if !errors.Is(err, inofs.ErrAgain) {
+			t.Fatalf("ReadDirPage(idx:1) during stuck rename = (%+v, %v), want ErrAgain", p2, err)
+		}
+
+		release()
+		if err := <-renameDone; err != nil {
+			t.Fatalf("Rename: %v", err)
+		}
+
+		// Retrying after rename settles returns the remaining entries cleanly.
+		p2, err = c.ReadDirPage(ctx, dirAttr.Ino, p1.NextCursor, 10)
+		if err != nil {
+			t.Fatalf("ReadDirPage(idx:1) after Rename: %v", err)
+		}
+		if len(p2.Entries) != 2 || p2.Entries[0].Name != "b.txt" || p2.Entries[1].Name != "c.txt" || p2.NextCursor != "" {
+			t.Fatalf("ReadDirPage(idx:1) after Rename = (%+v, next=%q), want [b.txt c.txt] next=\"\"", p2.Entries, p2.NextCursor)
 		}
 	})
 }

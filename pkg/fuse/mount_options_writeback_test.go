@@ -111,3 +111,94 @@ func TestNewGoFuseMountOptionsWritebackAndCaching(t *testing.T) {
 		}
 	})
 }
+
+func TestKernelWritebackCacheEnabledFor(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  MountConfig
+		want map[string]bool
+	}{
+		{
+			name: "opt_in_exclusive_default_policy",
+			cfg: MountConfig{
+				KernelWritebackCache: true,
+				Exclusive:            true,
+			},
+			want: map[string]bool{"linux": true, "darwin": false},
+		},
+		{
+			name: "opt_in_exclusive_writeback_policy",
+			cfg: MountConfig{
+				KernelWritebackCache: true,
+				Exclusive:            true,
+				WritePolicy:          "writeback",
+			},
+			want: map[string]bool{"linux": true, "darwin": false},
+		},
+		{
+			name: "no_opt_in_exclusive_writeback",
+			cfg: MountConfig{
+				KernelWritebackCache: false,
+				Exclusive:            true,
+				WritePolicy:          "writeback",
+			},
+			want: map[string]bool{"linux": false, "darwin": false},
+		},
+		{
+			name: "opt_in_shared_writeback",
+			cfg: MountConfig{
+				KernelWritebackCache: true,
+				Exclusive:            false,
+				WritePolicy:          "writeback",
+			},
+			want: map[string]bool{"linux": false, "darwin": false},
+		},
+		{
+			name: "opt_in_exclusive_readonly",
+			cfg: MountConfig{
+				KernelWritebackCache: true,
+				Exclusive:            true,
+				ReadOnly:             true,
+				WritePolicy:          "writeback",
+			},
+			want: map[string]bool{"linux": false, "darwin": false},
+		},
+		{
+			name: "opt_in_exclusive_write_sync",
+			cfg: MountConfig{
+				KernelWritebackCache: true,
+				Exclusive:            true,
+				WritePolicy:          "write-sync",
+			},
+			want: map[string]bool{"linux": false, "darwin": false},
+		},
+		{
+			name: "opt_in_exclusive_close_sync",
+			cfg: MountConfig{
+				KernelWritebackCache: true,
+				Exclusive:            true,
+				WritePolicy:          "close-sync",
+			},
+			want: map[string]bool{"linux": false, "darwin": false},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, goos := range []string{"linux", "darwin"} {
+			t.Run(goos+"/"+tc.name, func(t *testing.T) {
+				want := tc.want[goos]
+				gotHelper := kernelWritebackCacheEnabledFor(goos, tc.cfg)
+				gotOpts := newGoFuseMountOptionsFor(goos, tc.cfg).EnableWriteback
+				if gotHelper != want {
+					t.Errorf("kernelWritebackCacheEnabledFor(%q, %+v) = %v, want %v", goos, tc.cfg, gotHelper, want)
+				}
+				if gotOpts != want {
+					t.Errorf("newGoFuseMountOptionsFor(%q, %+v).EnableWriteback = %v, want %v", goos, tc.cfg, gotOpts, want)
+				}
+				if gotHelper != gotOpts {
+					t.Errorf("helper (%v) != mount options EnableWriteback (%v)", gotHelper, gotOpts)
+				}
+			})
+		}
+	}
+}

@@ -44,6 +44,79 @@ func (w *FS) hasPendingUnlinkInDirLocked(dirIno uint64) bool {
 	return w.pendingParentUnlink[dirIno] > 0
 }
 
+// snapshotPendingUnlinksInDirLocked snapshots currently pending async unlinks
+// in dirIno (name -> target realIno) before an Inner ReadDir / ReadDirPage
+// call so an unlink that finishes while the inner listing is in flight cannot
+// resurrect a stale deleted entry, while a same-name replacement with a new
+// inode remains visible. Returns nil with zero allocations when dirIno has no
+// pending unlinks.
+func (w *FS) snapshotPendingUnlinksInDirLocked(dirIno uint64) map[string]uint64 {
+	if w.pendingParentUnlink[dirIno] == 0 {
+		return nil
+	}
+	snap := make(map[string]uint64, w.pendingParentUnlink[dirIno])
+	for dk, u := range w.pendingUnlinks {
+		if dk.parent == dirIno {
+			snap[dk.name] = u.realIno
+		}
+	}
+	return snap
+}
+
+func (w *FS) isEntryFilteredByUnlinkLocked(
+	dirIno uint64,
+	name string,
+	realIno uint64,
+	snapUnlinks map[string]uint64,
+) bool {
+	if _, unlinking := w.pendingUnlinks[dentryKey{parent: dirIno, name: name}]; unlinking {
+		return true
+	}
+	if realIno != 0 && w.unlinkedInos[realIno] {
+		return true
+	}
+	if snapIno, wasPending := snapUnlinks[name]; wasPending && (snapIno == 0 || realIno == snapIno) {
+		return true
+	}
+	return false
+}
+
+// retirePendingUnlinkOrderLocked removes completed unlink pointers from
+// pendingUnlinkOrder under w.mu so order tracking cannot leak or alias across
+// same-name unlink cycles.
+func (w *FS) retirePendingUnlinkOrderLocked(done *pendingUnlink) {
+	if len(w.pendingUnlinks) == 0 {
+		w.pendingUnlinkOrder = nil
+		return
+	}
+	for len(w.pendingUnlinkOrder) > 0 {
+		head := w.pendingUnlinkOrder[0]
+		if head == done || w.pendingUnlinks[head.key] != head {
+			w.pendingUnlinkOrder[0] = nil
+			w.pendingUnlinkOrder = w.pendingUnlinkOrder[1:]
+			continue
+		}
+		break
+	}
+	if len(w.pendingUnlinkOrder) == 0 {
+		w.pendingUnlinkOrder = nil
+		return
+	}
+	if len(w.pendingUnlinkOrder) > len(w.pendingUnlinks)*2 {
+		compacted := make([]*pendingUnlink, 0, len(w.pendingUnlinks))
+		for _, u := range w.pendingUnlinkOrder {
+			if u != done && w.pendingUnlinks[u.key] == u {
+				compacted = append(compacted, u)
+			}
+		}
+		if len(compacted) == 0 {
+			w.pendingUnlinkOrder = nil
+		} else {
+			w.pendingUnlinkOrder = compacted
+		}
+	}
+}
+
 // discardBufLocked drops all buffered RAM/spill/metadata state from buf and
 // removes realIno from w.inodes while holding w.mu. Returns any superseded
 // staging WAL filename to be removed after releasing w.mu.
@@ -80,8 +153,9 @@ func dentryKeyLess(a, b dentryKey) bool {
 }
 
 // acquireNSKeys reserves one or more dentries in canonical (parent, name) order
-// without holding w.mu across waits or I/O. This serializes concurrent Rename
-// and async Unlink windows on the same dentry without risking deadlock.
+// without holding w.mu across waits or I/O. This serializes concurrent
+// namespace mutations (Unlink, Create, Mkdir, Symlink, Link, Rmdir, Rename)
+// on the same dentry without risking deadlock.
 func (w *FS) acquireNSKeys(ctx context.Context, rawKeys ...dentryKey) (func(), error) {
 	if len(rawKeys) == 0 {
 		return func() {}, nil
@@ -143,16 +217,65 @@ func (w *FS) acquireNSKeys(ctx context.Context, rawKeys ...dentryKey) (func(), e
 	return func() { release(acquired) }, nil
 }
 
+// syncUnlink performs a synchronous Inner.Unlink fallback and, strictly after
+// Inner.Unlink succeeds, drops any remaining dirty buffer / staged WAL for
+// realIno if it is still single-linked, closed, and untouched by any concurrent
+// Link or Open. A failed Inner.Unlink never discards buffered data.
+func (w *FS) syncUnlink(
+	ctx context.Context,
+	resParent uint64,
+	name string,
+	realIno uint64,
+	linkGenBefore uint64,
+) error {
+	if err := w.Inner.Unlink(ctx, resParent, name); err != nil {
+		return err
+	}
+	if realIno == 0 {
+		return nil
+	}
+	w.mu.Lock()
+	canDrop := w.openCounts[realIno] == 0 &&
+		w.inFlightOpens[realIno] == 0 &&
+		w.inFlightLinks[realIno] == 0 &&
+		w.linkGen == linkGenBefore
+	buf := w.inodes[realIno]
+	w.mu.Unlock()
+	if !canDrop || buf == nil {
+		return nil
+	}
+
+	// Respect lock order: buf.flushMu -> w.mu. Because Inner.Unlink already
+	// committed, a timeout or cancellation here must not fail the Unlink call.
+	buf.flushWaiters.Add(1)
+	lockErr := buf.flushMu.lock(ctx, w.cfg.commitWaitTimeout())
+	buf.flushWaiters.Add(-1)
+	if lockErr != nil {
+		return nil
+	}
+	var stageFile string
+	w.mu.Lock()
+	if w.inodes[realIno] == buf &&
+		w.openCounts[realIno] == 0 &&
+		w.inFlightOpens[realIno] == 0 &&
+		w.inFlightLinks[realIno] == 0 &&
+		w.linkGen == linkGenBefore {
+		stageFile = w.discardBufLocked(realIno, buf)
+	}
+	w.mu.Unlock()
+	buf.flushMu.unlock()
+	if stageFile != "" && w.stage != nil {
+		w.stage.RemoveFile(stageFile)
+	}
+	return nil
+}
+
 // enqueueAsyncUnlink validates and enqueues an asynchronous unlink in exclusive
-// writeback mode. Returns (true, nil) when a concurrent deferred create won the
-// race at (resParent, name) and the caller should retry the Unlink loop.
+// writeback mode. Caller must hold nsBusy[dentryKey{parent: resParent, name: name}].
+// Returns (true, nil) when a concurrent deferred create won the race at
+// (resParent, name) and the caller should retry the Unlink loop.
 func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name string) (bool, error) {
 	dk := dentryKey{parent: resParent, name: name}
-	releaseNS, err := w.acquireNSKeys(ctx, dk)
-	if err != nil {
-		return false, err
-	}
-	defer releaseNS()
 
 	w.mu.Lock()
 	if _, isPending := w.pendingDentries[dk]; isPending {
@@ -163,6 +286,7 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 		w.mu.Unlock()
 		return false, inofs.ErrNotFound
 	}
+	linkGenBefore := w.linkGen
 	w.mu.Unlock()
 
 	attr, err := w.Inner.Lookup(ctx, resParent, name)
@@ -173,29 +297,72 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 		return false, inofs.ErrIsDir
 	}
 	if attr.Nlink > 1 {
-		// Hardlink: fall back to synchronous Inner.Unlink so Nlink accounting stays exact.
+		// Hardlink: fall back to synchronous Inner.Unlink so Nlink accounting stays exact
+		// and buffered data on other live hardlinks is never discarded.
 		return false, w.Inner.Unlink(ctx, resParent, name)
 	}
 
 	var (
 		parentNodeID string
 		targetNodeID string
-		stageFile    string
+		resolverOK   = true
 	)
 	if w.stage != nil {
 		resolver, hasResolver := inofs.As[inofs.NodeIDResolver](w.Inner)
 		if !hasResolver {
-			// Durable WAL staging is enabled, but Inner cannot supply stable
-			// node IDs for crash recovery; fall back to synchronous unlink.
-			return false, w.Inner.Unlink(ctx, resParent, name)
+			resolverOK = false
+		} else {
+			var parentOK, targetOK bool
+			parentNodeID, parentOK = resolver.ResolveNodeID(resParent)
+			targetNodeID, targetOK = resolver.ResolveNodeID(attr.Ino)
+			if !parentOK || parentNodeID == "" || (attr.Ino != 0 && (!targetOK || targetNodeID == "")) {
+				resolverOK = false
+			}
 		}
-		var parentOK, targetOK bool
-		parentNodeID, parentOK = resolver.ResolveNodeID(resParent)
+	} else if resolver, ok := inofs.As[inofs.NodeIDResolver](w.Inner); ok {
+		parentNodeID, _ = resolver.ResolveNodeID(resParent)
+		var targetOK bool
 		targetNodeID, targetOK = resolver.ResolveNodeID(attr.Ino)
-		if !parentOK || (attr.Ino != 0 && !targetOK) {
-			// Cannot build an identity-guarded unlink WAL; fall back to synchronous unlink.
-			return false, w.Inner.Unlink(ctx, resParent, name)
+		if attr.Ino != 0 && (!targetOK || targetNodeID == "") {
+			resolverOK = false
 		}
+	}
+
+	maxPending := w.cfg.CommitQueueMaxPending
+	var (
+		stageFile    string
+		oldStageFile string
+	)
+
+	// Pre-WAL checks under w.mu avoid creating/deleting WAL files when the
+	// inode is open, concurrently linked, missing node IDs, or queue-bounded.
+	w.mu.Lock()
+	if _, isPending := w.pendingDentries[dk]; isPending {
+		w.mu.Unlock()
+		return true, nil
+	}
+	if _, already := w.pendingUnlinks[dk]; already {
+		w.mu.Unlock()
+		return false, inofs.ErrNotFound
+	}
+	if attr.Ino != 0 && w.unlinkedInos[attr.Ino] {
+		w.mu.Unlock()
+		return false, inofs.ErrNotFound
+	}
+	if (attr.Ino != 0 && (w.openCounts[attr.Ino] > 0 || w.inFlightOpens[attr.Ino] > 0 || w.inFlightLinks[attr.Ino] > 0)) ||
+		w.linkGen != linkGenBefore {
+		w.mu.Unlock()
+		return false, w.Inner.Unlink(ctx, resParent, name)
+	}
+	if !resolverOK || (maxPending > 0 && w.pendingCountLocked()+w.inFlightUnlinkEnqueues >= maxPending) {
+		w.mu.Unlock()
+		return false, w.syncUnlink(ctx, resParent, name, attr.Ino, linkGenBefore)
+	}
+
+	if w.stage != nil {
+		w.inFlightUnlinkEnqueues++
+		w.mu.Unlock()
+
 		meta := stageRecordMeta{
 			Kind:         stageKindUnlink,
 			ParentNodeID: parentNodeID,
@@ -206,39 +373,46 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 		var serr error
 		stageFile, serr = w.stage.persistStream(meta, nil, !w.cfg.LazyStaging)
 		if serr != nil {
+			w.mu.Lock()
+			w.inFlightUnlinkEnqueues--
+			w.mu.Unlock()
 			return false, serr
 		}
-	} else if resolver, ok := inofs.As[inofs.NodeIDResolver](w.Inner); ok {
-		parentNodeID, _ = resolver.ResolveNodeID(resParent)
-		var targetOK bool
-		targetNodeID, targetOK = resolver.ResolveNodeID(attr.Ino)
-		if attr.Ino != 0 && !targetOK {
+
+		removeStage := func() {
+			if stageFile != "" {
+				w.stage.RemoveFile(stageFile)
+			}
+		}
+
+		w.mu.Lock()
+		w.inFlightUnlinkEnqueues--
+		if _, isPending := w.pendingDentries[dk]; isPending {
+			w.mu.Unlock()
+			removeStage()
+			return true, nil
+		}
+		if _, already := w.pendingUnlinks[dk]; already {
+			w.mu.Unlock()
+			removeStage()
+			return false, inofs.ErrNotFound
+		}
+		if attr.Ino != 0 && w.unlinkedInos[attr.Ino] {
+			w.mu.Unlock()
+			removeStage()
+			return false, inofs.ErrNotFound
+		}
+		if (attr.Ino != 0 && (w.openCounts[attr.Ino] > 0 || w.inFlightOpens[attr.Ino] > 0 || w.inFlightLinks[attr.Ino] > 0)) ||
+			w.linkGen != linkGenBefore {
+			w.mu.Unlock()
+			removeStage()
 			return false, w.Inner.Unlink(ctx, resParent, name)
 		}
-	}
-
-	var oldStageFile string
-	w.mu.Lock()
-	if _, isPending := w.pendingDentries[dk]; isPending {
-		w.mu.Unlock()
-		if stageFile != "" && w.stage != nil {
-			w.stage.RemoveFile(stageFile)
+		if maxPending > 0 && w.pendingCountLocked() >= maxPending {
+			w.mu.Unlock()
+			removeStage()
+			return false, w.syncUnlink(ctx, resParent, name, attr.Ino, linkGenBefore)
 		}
-		return true, nil
-	}
-	if _, already := w.pendingUnlinks[dk]; already {
-		w.mu.Unlock()
-		if stageFile != "" && w.stage != nil {
-			w.stage.RemoveFile(stageFile)
-		}
-		return false, inofs.ErrNotFound
-	}
-	if attr.Ino != 0 && w.unlinkedInos[attr.Ino] {
-		w.mu.Unlock()
-		if stageFile != "" && w.stage != nil {
-			w.stage.RemoveFile(stageFile)
-		}
-		return false, inofs.ErrNotFound
 	}
 
 	u := &pendingUnlink{
@@ -252,7 +426,7 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 		done:         make(chan struct{}),
 	}
 	w.pendingUnlinks[dk] = u
-	w.pendingUnlinkOrder = append(w.pendingUnlinkOrder, dk)
+	w.pendingUnlinkOrder = append(w.pendingUnlinkOrder, u)
 	w.pendingParentUnlink[resParent]++
 	if attr.Ino != 0 {
 		w.unlinkedInos[attr.Ino] = true
@@ -279,17 +453,18 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 func (w *FS) dispatchPendingUnlinks(bgCtx context.Context, now time.Time) {
 	w.mu.Lock()
 	if len(w.pendingUnlinks) == 0 {
+		w.pendingUnlinkOrder = nil
 		w.mu.Unlock()
 		return
 	}
 	var ready []*pendingUnlink
 	compacted := w.pendingUnlinkOrder[:0]
-	for _, dk := range w.pendingUnlinkOrder {
-		u, ok := w.pendingUnlinks[dk]
-		if !ok {
+	for _, u := range w.pendingUnlinkOrder {
+		cur, ok := w.pendingUnlinks[u.key]
+		if !ok || cur != u {
 			continue
 		}
-		compacted = append(compacted, dk)
+		compacted = append(compacted, u)
 		if u.inFlight {
 			continue
 		}
@@ -298,7 +473,12 @@ func (w *FS) dispatchPendingUnlinks(bgCtx context.Context, now time.Time) {
 		}
 		ready = append(ready, u)
 	}
-	w.pendingUnlinkOrder = compacted
+	clear(w.pendingUnlinkOrder[len(compacted):])
+	if len(compacted) == 0 {
+		w.pendingUnlinkOrder = nil
+	} else {
+		w.pendingUnlinkOrder = compacted
+	}
 	w.mu.Unlock()
 
 	for _, u := range ready {
@@ -382,6 +562,7 @@ func (w *FS) executePendingUnlink(ctx context.Context, u *pendingUnlink, waitTim
 	w.mu.Lock()
 	if cur, ok := w.pendingUnlinks[u.key]; ok && cur == u {
 		delete(w.pendingUnlinks, u.key)
+		w.retirePendingUnlinkOrderLocked(u)
 		if c := w.pendingParentUnlink[u.parentIno]; c <= 1 {
 			delete(w.pendingParentUnlink, u.parentIno)
 		} else {

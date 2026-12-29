@@ -1613,7 +1613,10 @@ func (w *FS) replayWALRecord(
 		}
 		if meta.NodeID != "" {
 			gotNodeID, ok := resolver.ResolveNodeID(attr.Ino)
-			if !ok || gotNodeID != meta.NodeID {
+			if !ok || gotNodeID == "" {
+				return 0, name, fmt.Errorf("resolve unlink target node_id for ino %d: %w", attr.Ino, inofs.ErrStale)
+			}
+			if gotNodeID != meta.NodeID {
 				return 0, name, inofs.ErrNotFound
 			}
 		}

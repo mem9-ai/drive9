@@ -985,6 +985,9 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	}
 	if hasDst {
 		c.meta.bumpInoAttrMut(dstIno)
+		if isPotentialDstDir {
+			c.meta.bumpDirMutGen(dstIno)
+		}
 	}
 	err := c.Inner.Rename(ctx, oldParent, oldName, newParent, newName, flags)
 	c.meta.invalidateAttr(oldParent)
@@ -1000,10 +1003,17 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 		}
 	}
 	if hasDst && (!hasSrc || dstIno != srcIno) {
-		c.bumpInodeExtGen(dstIno)
-		c.meta.invalidateAttr(dstIno)
-		c.meta.invalidateDir(dstIno)
-		c.data.invalidateInode(dstIno)
+		if flags&inofs.RenameExchange != 0 {
+			c.meta.invalidateAttr(dstIno)
+			if isPotentialDstDir {
+				c.meta.invalidateDirListingOnly(dstIno)
+			}
+		} else {
+			c.bumpInodeExtGen(dstIno)
+			c.meta.invalidateAttr(dstIno)
+			c.meta.invalidateDir(dstIno)
+			c.data.invalidateInode(dstIno)
+		}
 	}
 	if err == nil && flags&inofs.RenameExchange == 0 && (oldParent != newParent || oldName != newName) {
 		c.meta.putDentryNegative(oldParent, oldName, time.Now())
@@ -1012,8 +1022,12 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 		if hasSrc && isPotentialDir {
 			c.recordDirParent(srcIno, newParent)
 		}
-		if flags&inofs.RenameExchange != 0 && hasDst && isPotentialDstDir {
-			c.recordDirParent(dstIno, oldParent)
+		if flags&inofs.RenameExchange != 0 {
+			if hasDst && isPotentialDstDir {
+				c.recordDirParent(dstIno, oldParent)
+			}
+		} else if hasDst && (!hasSrc || dstIno != srcIno) {
+			c.deleteDirParent(dstIno)
 		}
 	}
 	c.cacheGen.Add(1)
@@ -1485,15 +1499,13 @@ func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 			if derr != nil {
 				return inofs.DirPage{}, derr
 			}
-			if cursor == "" {
-				if overlapped, nextWait := c.checkDirRenameOverlap(ino, startRenameSeq, affectingBefore); overlapped {
-					waitChans = nextWait
-					if attempt+1 < maxDirRenameRetries {
-						continue
-					}
-					// Never return or cache a potentially torn first page.
-					return inofs.DirPage{}, inofs.ErrAgain
+			if overlapped, nextWait := c.checkDirRenameOverlap(ino, startRenameSeq, affectingBefore); overlapped {
+				waitChans = nextWait
+				if attempt+1 < maxDirRenameRetries {
+					continue
 				}
+				// Never return or cache a potentially torn page.
+				return inofs.DirPage{}, inofs.ErrAgain
 			}
 			if c.cacheGen.Load() == startGen {
 				ts := time.Now()

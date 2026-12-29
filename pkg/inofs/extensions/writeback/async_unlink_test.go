@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,21 +14,22 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/cache"
 )
 
 type asyncUnlinkSpyFS struct {
 	inofs.BaseFS
 	mem *inofs.MemFS
 
-	totalUnlinks          atomic.Int64
-	inFlightUnlinks       atomic.Int64
-	maxConcurrentUnlinks  atomic.Int64
-	totalGetAttrs         atomic.Int64
-	totalSetAttrs         atomic.Int64
-	totalLookups          atomic.Int64
-	totalReadDirPages     atomic.Int64
-	totalWriteSegments    atomic.Int64
-	unlinkDelay           atomic.Int64 // nanoseconds
+	totalUnlinks         atomic.Int64
+	inFlightUnlinks      atomic.Int64
+	maxConcurrentUnlinks atomic.Int64
+	totalGetAttrs        atomic.Int64
+	totalSetAttrs        atomic.Int64
+	totalLookups         atomic.Int64
+	totalReadDirPages    atomic.Int64
+	totalWriteSegments   atomic.Int64
+	unlinkDelay          atomic.Int64 // nanoseconds
 
 	mu              sync.Mutex
 	blockUnlinkCh   chan struct{}
@@ -1736,4 +1738,1692 @@ func TestAsyncUnlinkRecoveryClearsSupersededDataWALError(t *testing.T) {
 			t.Fatalf("expected doomed2.txt unlinked, got %v", err)
 		}
 	})
+}
+
+/* Finding 1: ReadDirPage Cursor Domain Stability With cache.FS */
+
+func TestReadDirPageCursorTransitionsWithCache(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("inner_cursor_survives_mid_pagination_async_unlink", func(t *testing.T) {
+		spy := newAsyncUnlinkSpyFS()
+		createMaterializedFile(t, spy.mem, inofs.RootIno, "a", []byte("a"))
+		createMaterializedFile(t, spy.mem, inofs.RootIno, "b", []byte("b"))
+		createMaterializedFile(t, spy.mem, inofs.RootIno, "c", []byte("c"))
+
+		gate := make(chan struct{})
+		var closeOnce sync.Once
+		releaseGate := func() { closeOnce.Do(func() { close(gate) }) }
+		t.Cleanup(releaseGate)
+		spy.mu.Lock()
+		spy.blockUnlinkCh = gate
+		spy.mu.Unlock()
+
+		cfs := cache.New(spy, cache.Config{
+			Exclusive: true,
+			DirTTL:    time.Minute,
+		})
+		wb, err := New(cfs, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            t.TempDir(),
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseGate()
+			_ = wb.Stop(context.Background())
+		})
+
+		// Warm cache.FS complete directory cache so ReadDirPage issues "cache-idx:".
+		if entries, err := wb.ReadDir(ctx, inofs.RootIno); err != nil || len(entries) != 3 {
+			t.Fatalf("warm ReadDir: len=%d err=%v", len(entries), err)
+		}
+
+		p1, err := wb.ReadDirPage(ctx, inofs.RootIno, "", 1)
+		if err != nil {
+			t.Fatalf("ReadDirPage page 1: %v", err)
+		}
+		if len(p1.Entries) != 1 || p1.Entries[0].Name != "a" || p1.NextCursor != "cache-idx:1" {
+			t.Fatalf("page 1 = (%+v, next=%q), want [a] next=cache-idx:1", p1.Entries, p1.NextCursor)
+		}
+
+		// Queue async unlink of "c" mid-pagination while cache.FS still holds [a, b, c].
+		if err := wb.Unlink(ctx, inofs.RootIno, "c"); err != nil {
+			t.Fatalf("Unlink(c): %v", err)
+		}
+
+		p2, err := wb.ReadDirPage(ctx, inofs.RootIno, p1.NextCursor, 1)
+		if err != nil {
+			t.Fatalf("ReadDirPage page 2 with cache cursor %q failed: %v", p1.NextCursor, err)
+		}
+		if len(p2.Entries) != 1 || p2.Entries[0].Name != "b" {
+			t.Fatalf("page 2 = (%+v, next=%q), want [b]", p2.Entries, p2.NextCursor)
+		}
+
+		// Continue to EOF: filtered "c" must never be returned.
+		var rest []string
+		cursor := p2.NextCursor
+		for cursor != "" {
+			p, perr := wb.ReadDirPage(ctx, inofs.RootIno, cursor, 1)
+			if perr != nil {
+				t.Fatalf("ReadDirPage(%q): %v", cursor, perr)
+			}
+			for _, e := range p.Entries {
+				rest = append(rest, e.Name)
+			}
+			cursor = p.NextCursor
+		}
+		if len(rest) != 0 {
+			t.Fatalf("expected no entries after [a, b] with c unlinked, got %v", rest)
+		}
+	})
+
+	t.Run("inner_cursor_advances_past_empty_filtered_page", func(t *testing.T) {
+		spy := newAsyncUnlinkSpyFS()
+		createMaterializedFile(t, spy.mem, inofs.RootIno, "a", []byte("a"))
+		createMaterializedFile(t, spy.mem, inofs.RootIno, "b", []byte("b"))
+		createMaterializedFile(t, spy.mem, inofs.RootIno, "c", []byte("c"))
+
+		gate := make(chan struct{})
+		var closeOnce sync.Once
+		releaseGate := func() { closeOnce.Do(func() { close(gate) }) }
+		t.Cleanup(releaseGate)
+		spy.mu.Lock()
+		spy.blockUnlinkCh = gate
+		spy.mu.Unlock()
+
+		cfs := cache.New(spy, cache.Config{
+			Exclusive: true,
+			DirTTL:    time.Minute,
+		})
+		wb, err := New(cfs, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            t.TempDir(),
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseGate()
+			_ = wb.Stop(context.Background())
+		})
+
+		if _, err := wb.ReadDir(ctx, inofs.RootIno); err != nil {
+			t.Fatalf("warm ReadDir: %v", err)
+		}
+		p1, err := wb.ReadDirPage(ctx, inofs.RootIno, "", 1)
+		if err != nil || p1.NextCursor != "cache-idx:1" {
+			t.Fatalf("page 1 = (%+v, %v), want next=cache-idx:1", p1, err)
+		}
+
+		// Unlink middle entry "b": page 2 must advance past the empty filtered page to return "c".
+		if err := wb.Unlink(ctx, inofs.RootIno, "b"); err != nil {
+			t.Fatalf("Unlink(b): %v", err)
+		}
+		p2, err := wb.ReadDirPage(ctx, inofs.RootIno, p1.NextCursor, 1)
+		if err != nil {
+			t.Fatalf("ReadDirPage page 2: %v", err)
+		}
+		if len(p2.Entries) != 1 || p2.Entries[0].Name != "c" || p2.NextCursor != "" {
+			t.Fatalf("page 2 = (%+v, next=%q), want [c] next=\"\"", p2.Entries, p2.NextCursor)
+		}
+	})
+
+	t.Run("wb_cursor_survives_drain_without_leaking_to_cache", func(t *testing.T) {
+		spy := newAsyncUnlinkSpyFS()
+		createMaterializedFile(t, spy.mem, inofs.RootIno, "a", []byte("a"))
+		createMaterializedFile(t, spy.mem, inofs.RootIno, "b", []byte("b"))
+		createMaterializedFile(t, spy.mem, inofs.RootIno, "c", []byte("c"))
+
+		gate := make(chan struct{})
+		var closeOnce sync.Once
+		releaseGate := func() { closeOnce.Do(func() { close(gate) }) }
+		t.Cleanup(releaseGate)
+		spy.mu.Lock()
+		spy.blockUnlinkCh = gate
+		spy.mu.Unlock()
+
+		cfs := cache.New(spy, cache.Config{
+			Exclusive: true,
+			DirTTL:    time.Minute,
+		})
+		wb, err := New(cfs, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            t.TempDir(),
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseGate()
+			_ = wb.Stop(context.Background())
+		})
+
+		if err := wb.Unlink(ctx, inofs.RootIno, "c"); err != nil {
+			t.Fatalf("Unlink(c): %v", err)
+		}
+
+		// Listing starts with pending unlink -> issues writeback-owned "wb-idx:1".
+		p1, err := wb.ReadDirPage(ctx, inofs.RootIno, "", 1)
+		if err != nil {
+			t.Fatalf("ReadDirPage page 1: %v", err)
+		}
+		if len(p1.Entries) != 1 || p1.Entries[0].Name != "a" || p1.NextCursor != "wb-idx:1" {
+			t.Fatalf("page 1 = (%+v, next=%q), want [a] next=wb-idx:1", p1.Entries, p1.NextCursor)
+		}
+
+		// Complete and drain the pending unlink before requesting page 2.
+		releaseGate()
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+
+		// Page 2 with "wb-idx:1" must remain on local merged path and never forward "wb-idx:" to cache.FS.
+		p2, err := wb.ReadDirPage(ctx, inofs.RootIno, p1.NextCursor, 1)
+		if err != nil {
+			t.Fatalf("ReadDirPage page 2 (%q) after Drain failed: %v", p1.NextCursor, err)
+		}
+		if len(p2.Entries) != 1 || p2.Entries[0].Name != "b" || p2.NextCursor != "" {
+			t.Fatalf("page 2 = (%+v, next=%q), want [b] next=\"\"", p2.Entries, p2.NextCursor)
+		}
+
+		// Malformed wb-idx cursor returns ErrInvalid.
+		if _, err := wb.ReadDirPage(ctx, inofs.RootIno, "wb-idx:notanint", 1); !errors.Is(err, inofs.ErrInvalid) {
+			t.Fatalf("malformed wb-idx cursor err = %v, want ErrInvalid", err)
+		}
+	})
+}
+
+/* Finding 2: WAL Recovery Retains Unlink WAL When Target NodeID Fails To Resolve */
+
+type emptyOrHiddenResolverFS struct {
+	*asyncUnlinkSpyFS
+	hideIno  uint64
+	emptyIno uint64
+}
+
+func (r *emptyOrHiddenResolverFS) ResolveNodeID(ino uint64) (string, bool) {
+	if ino == r.hideIno {
+		return "", false
+	}
+	if ino == r.emptyIno {
+		return "", true
+	}
+	return fmt.Sprintf("nid-%d", ino), true
+}
+
+func (r *emptyOrHiddenResolverFS) InternNodeID(_ context.Context, nodeID string) (uint64, error) {
+	var ino uint64
+	if _, err := fmt.Sscanf(nodeID, "nid-%d", &ino); err != nil {
+		return 0, inofs.ErrNotFound
+	}
+	return ino, nil
+}
+
+func TestAsyncUnlinkRecoveryUnresolvedTargetIDRetainsWAL(t *testing.T) {
+	ctx := context.Background()
+	spy := newAsyncUnlinkSpyFS()
+	cacheDir := t.TempDir()
+	a := createMaterializedFile(t, spy.mem, inofs.RootIno, "retain.txt", []byte("important"))
+
+	resolver := &emptyOrHiddenResolverFS{asyncUnlinkSpyFS: spy}
+
+	// Do not start background workers so the unlink WAL stays persisted on disk.
+	wb1, err := New(resolver, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		CacheDir:            cacheDir,
+		WriteCacheFreeRatio: -1,
+		StreamingChunkBytes: -1,
+	})
+	if err != nil {
+		t.Fatalf("New wb1: %v", err)
+	}
+	if err := wb1.Unlink(ctx, inofs.RootIno, "retain.txt"); err != nil {
+		t.Fatalf("Unlink: %v", err)
+	}
+	if sc := wb1.StagedCount(); sc != 1 {
+		t.Fatalf("expected 1 staged unlink WAL, got %d", sc)
+	}
+
+	// Restart 1a: resolver hides target inode ID (!ok) -> must return retryable ErrStale and retain WAL.
+	resolver.hideIno = a.Ino
+	wb2, err := New(resolver, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		CacheDir:            cacheDir,
+		WriteCacheFreeRatio: -1,
+		StreamingChunkBytes: -1,
+	})
+	if err != nil {
+		t.Fatalf("New wb2: %v", err)
+	}
+	if err := wb2.Start(ctx); !errors.Is(err, inofs.ErrStale) {
+		t.Fatalf("Start with hidden target node_id = %v, want ErrStale", err)
+	}
+	if sc := wb2.StagedCount(); sc != 1 {
+		t.Fatalf("WAL was wrongly deleted on unresolved target ID: StagedCount=%d, want 1", sc)
+	}
+	if _, err := spy.mem.Lookup(ctx, inofs.RootIno, "retain.txt"); err != nil {
+		t.Fatalf("file should still exist on remote after deferred recovery: %v", err)
+	}
+
+	// Restart 1b: resolver returns ("", true) -> must ALSO return retryable ErrStale and retain WAL.
+	resolver.hideIno = 0
+	resolver.emptyIno = a.Ino
+	wb2b, err := New(resolver, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		CacheDir:            cacheDir,
+		WriteCacheFreeRatio: -1,
+		StreamingChunkBytes: -1,
+	})
+	if err != nil {
+		t.Fatalf("New wb2b: %v", err)
+	}
+	if err := wb2b.Start(ctx); !errors.Is(err, inofs.ErrStale) {
+		t.Fatalf("Start with empty target node_id = %v, want ErrStale", err)
+	}
+	if sc := wb2b.StagedCount(); sc != 1 {
+		t.Fatalf("WAL was wrongly deleted on empty target ID: StagedCount=%d, want 1", sc)
+	}
+
+	// Restart 2: restore mapping -> recovery succeeds, removes WAL, and deletes remote file.
+	resolver.emptyIno = 0
+	wb3, err := New(resolver, Config{
+		Policy:              PolicyWriteBack,
+		Exclusive:           true,
+		CacheDir:            cacheDir,
+		WriteCacheFreeRatio: -1,
+		StreamingChunkBytes: -1,
+	})
+	if err != nil {
+		t.Fatalf("New wb3: %v", err)
+	}
+	if err := wb3.Start(ctx); err != nil {
+		t.Fatalf("Start after restoring resolver: %v", err)
+	}
+	t.Cleanup(func() { _ = wb3.Stop(context.Background()) })
+
+	rs := wb3.RecoverStats()
+	if rs.RecoveredUnlinks != 1 || rs.FailedFiles != 0 || wb3.StagedCount() != 0 {
+		t.Fatalf("unexpected recovery stats = %+v staged=%d", rs, wb3.StagedCount())
+	}
+	if _, err := spy.mem.Lookup(ctx, inofs.RootIno, "retain.txt"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("retain.txt still exists after successful recovery: %v", err)
+	}
+}
+
+/* Finding 3: CommitQueueMaxPending Backpressure & pendingUnlinkOrder Compaction */
+
+func TestAsyncUnlinkBackpressureAndOrderCompaction(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("commit_queue_max_pending_bounds_async_unlinks_and_wals", func(t *testing.T) {
+		spy := newAsyncUnlinkSpyFS()
+		const totalFiles = 10
+		for i := range totalFiles {
+			createMaterializedFile(t, spy.mem, inofs.RootIno, fmt.Sprintf("bp-%02d.txt", i), []byte("data"))
+		}
+
+		gate := make(chan struct{})
+		started := make(chan string, totalFiles*2)
+		var closeOnce sync.Once
+		releaseGate := func() { closeOnce.Do(func() { close(gate) }) }
+		t.Cleanup(releaseGate)
+
+		spy.mu.Lock()
+		spy.blockUnlinkCh = gate
+		spy.unlinkStartedCh = started
+		spy.mu.Unlock()
+
+		wb, err := New(spy, Config{
+			Policy:                PolicyWriteBack,
+			Exclusive:             true,
+			UploadConcurrency:     1,
+			CommitQueueMaxPending: 2,
+			FlushInterval:         time.Hour,
+			FlushDebounce:         time.Hour,
+			CacheDir:              t.TempDir(),
+			WriteCacheFreeRatio:   -1,
+			StreamingChunkBytes:   -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseGate()
+			_ = wb.Stop(context.Background())
+		})
+
+		// First 2 unlinks enqueue asynchronously up to CommitQueueMaxPending=2.
+		for i := range 2 {
+			if err := wb.Unlink(ctx, inofs.RootIno, fmt.Sprintf("bp-%02d.txt", i)); err != nil {
+				t.Fatalf("Unlink bp-%02d: %v", i, err)
+			}
+		}
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for background worker to start first unlink")
+		}
+
+		wb.mu.Lock()
+		pending := len(wb.pendingUnlinks)
+		wb.mu.Unlock()
+		if pending != 2 || wb.StagedCount() != 2 {
+			t.Fatalf("after 2 unlinks: pendingUnlinks=%d staged=%d, want 2/2", pending, wb.StagedCount())
+		}
+
+		// 3rd unlink must fall back synchronously into Inner.Unlink and block until gate opens,
+		// without adding a 3rd pendingUnlink or 3rd WAL file.
+		thirdDone := make(chan error, 1)
+		go func() {
+			thirdDone <- wb.Unlink(ctx, inofs.RootIno, "bp-02.txt")
+		}()
+
+		select {
+		case name := <-started:
+			if name != "bp-02.txt" {
+				t.Fatalf("expected 3rd unlink to enter Inner.Unlink synchronously, got %q", name)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("3rd unlink did not enter synchronous Inner.Unlink fallback")
+		}
+		select {
+		case err := <-thirdDone:
+			t.Fatalf("3rd unlink returned before gate opened: err=%v", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		// Launch remaining 7 unlinks concurrently while gate is still closed:
+		// pendingUnlinks and WAL count must NEVER exceed 2.
+		restErrs := make(chan error, totalFiles-3)
+		for i := 3; i < totalFiles; i++ {
+			name := fmt.Sprintf("bp-%02d.txt", i)
+			go func() {
+				restErrs <- wb.Unlink(ctx, inofs.RootIno, name)
+			}()
+		}
+		time.Sleep(40 * time.Millisecond)
+
+		wb.mu.Lock()
+		pendingWhileBlocked := len(wb.pendingUnlinks)
+		wb.mu.Unlock()
+		stagedWhileBlocked := wb.StagedCount()
+		if pendingWhileBlocked > 2 || stagedWhileBlocked > 2 {
+			t.Fatalf("backpressure violated while blocked: pendingUnlinks=%d staged=%d (max 2)",
+				pendingWhileBlocked, stagedWhileBlocked)
+		}
+
+		releaseGate()
+		if err := <-thirdDone; err != nil {
+			t.Fatalf("3rd unlink failed: %v", err)
+		}
+		for range totalFiles - 3 {
+			if err := <-restErrs; err != nil {
+				t.Fatalf("concurrent fallback unlink failed: %v", err)
+			}
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		if got := spy.totalUnlinks.Load(); got != totalFiles {
+			t.Fatalf("totalUnlinks = %d, want %d", got, totalFiles)
+		}
+		if wb.StagedCount() != 0 {
+			t.Fatalf("StagedCount after Drain = %d, want 0", wb.StagedCount())
+		}
+	})
+
+	t.Run("pending_unlink_order_compacted_across_64_same_name_cycles", func(t *testing.T) {
+		spy := newAsyncUnlinkSpyFS()
+		// Do not call Start() so executePendingUnlink (via FsyncDir) itself must retire pendingUnlinkOrder.
+		wb, err := New(spy, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            t.TempDir(),
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+		for i := range 64 {
+			_, f, cerr := wb.Create(ctx, inofs.RootIno, "cycle.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+			if cerr != nil {
+				t.Fatalf("cycle %d Create: %v", i, cerr)
+			}
+			if err := f.Release(ctx); err != nil {
+				t.Fatalf("cycle %d Release: %v", i, err)
+			}
+			if err := wb.FsyncDir(ctx, inofs.RootIno); err != nil {
+				t.Fatalf("cycle %d FsyncDir(create): %v", i, err)
+			}
+			if err := wb.Unlink(ctx, inofs.RootIno, "cycle.txt"); err != nil {
+				t.Fatalf("cycle %d Unlink: %v", i, err)
+			}
+			if err := wb.FsyncDir(ctx, inofs.RootIno); err != nil {
+				t.Fatalf("cycle %d FsyncDir(unlink): %v", i, err)
+			}
+		}
+
+		wb.mu.Lock()
+		orderLen := len(wb.pendingUnlinkOrder)
+		mapLen := len(wb.pendingUnlinks)
+		wb.mu.Unlock()
+		if orderLen != 0 || mapLen != 0 {
+			t.Fatalf("pendingUnlinkOrder leaked: len(order)=%d len(map)=%d, want 0/0", orderLen, mapLen)
+		}
+	})
+
+	t.Run("sync_fallback_dirty_buf_preserved_on_error_and_dropped_on_success", func(t *testing.T) {
+		spy := newAsyncUnlinkSpyFS()
+		_ = createMaterializedFile(t, spy.mem, inofs.RootIno, "q0.txt", []byte("0"))
+		dirty := createMaterializedFile(t, spy.mem, inofs.RootIno, "dirty.txt", []byte("base"))
+
+		// Do not call Start() so q0.txt stays pending and fills CommitQueueMaxPending=1.
+		wb, err := New(spy, Config{
+			Policy:                PolicyWriteBack,
+			Exclusive:             true,
+			CommitQueueMaxPending: 1,
+			FlushInterval:         time.Hour,
+			FlushDebounce:         time.Hour,
+			CacheDir:              t.TempDir(),
+			WriteCacheFreeRatio:   -1,
+			StreamingChunkBytes:   -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+		if _, err := wb.WriteAt(ctx, dirty.Ino, 0, []byte("unflushed-dirty")); err != nil {
+			t.Fatalf("WriteAt: %v", err)
+		}
+		if err := wb.Flush(ctx, dirty.Ino); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if sc := wb.StagedCount(); sc != 1 {
+			t.Fatalf("expected 1 staged data WAL, got %d", sc)
+		}
+
+		// CommitQueueMaxPending=1 is already reached by dirty.txt's pending write,
+		// so Unlink(dirty.txt) falls back to syncUnlink. Inject an error first:
+		// failed Inner.Unlink must NOT drop dirty.txt's buffered data or WAL.
+		unlinkErr := errors.New("injected unlink failure")
+		spy.mu.Lock()
+		spy.failUnlinkErr = unlinkErr
+		spy.mu.Unlock()
+
+		if err := wb.Unlink(ctx, inofs.RootIno, "dirty.txt"); !errors.Is(err, unlinkErr) {
+			t.Fatalf("Unlink(dirty.txt) with failure = %v, want %v", err, unlinkErr)
+		}
+		buf := make([]byte, 32)
+		n, err := wb.ReadAt(ctx, dirty.Ino, 0, buf)
+		if err != nil || string(buf[:n]) != "unflushed-dirty" {
+			t.Fatalf("failed syncUnlink lost dirty data: %q err=%v", string(buf[:n]), err)
+		}
+		if sc := wb.StagedCount(); sc != 1 {
+			t.Fatalf("failed syncUnlink removed data WAL: StagedCount=%d, want 1", sc)
+		}
+
+		// Clear failure: syncUnlink succeeds and cleanly drops dirty.txt's buffer & WAL.
+		spy.mu.Lock()
+		spy.failUnlinkErr = nil
+		spy.mu.Unlock()
+
+		if err := wb.Unlink(ctx, inofs.RootIno, "dirty.txt"); err != nil {
+			t.Fatalf("Unlink(dirty.txt) after clearing error: %v", err)
+		}
+		wb.mu.Lock()
+		_, stillBuffered := wb.inodes[dirty.Ino]
+		wb.mu.Unlock()
+		if stillBuffered {
+			t.Fatalf("succeeded syncUnlink left dirty buffer behind for ino %d", dirty.Ino)
+		}
+		if sc := wb.StagedCount(); sc != 0 {
+			t.Fatalf("succeeded syncUnlink left stale data WAL: StagedCount=%d, want 0", sc)
+		}
+	})
+}
+
+/* Finding 4: Concurrent Unlink + Link Preserves Dirty Data on Hardlink */
+
+type postLookupGateFS struct {
+	*asyncUnlinkSpyFS
+
+	gateMu           sync.Mutex
+	postLookupName   string
+	postLookupHitCh  chan struct{}
+	postLookupGateCh chan struct{}
+}
+
+func (g *postLookupGateFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+	attr, err := g.asyncUnlinkSpyFS.Lookup(ctx, parent, name)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	g.gateMu.Lock()
+	match := g.postLookupName != "" && g.postLookupName == name
+	hit := g.postLookupHitCh
+	gate := g.postLookupGateCh
+	if match {
+		// One-shot trigger so subsequent lookups (e.g., from test assertions) do not block.
+		g.postLookupName = ""
+	}
+	g.gateMu.Unlock()
+
+	if match {
+		if hit != nil {
+			select {
+			case hit <- struct{}{}:
+			default:
+			}
+		}
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return inofs.Attr{}, ctx.Err()
+			}
+		}
+	}
+	return attr, nil
+}
+
+func TestAsyncUnlinkConcurrentLinkPreservesHardlinkDirtyData(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("link_during_post_lookup_window_preserves_dirty_data", func(t *testing.T) {
+		spy := newAsyncUnlinkSpyFS()
+		a := createMaterializedFile(t, spy.mem, inofs.RootIno, "a", []byte("BASE"))
+
+		hitCh := make(chan struct{}, 1)
+		gateCh := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseGate := func() { releaseOnce.Do(func() { close(gateCh) }) }
+		t.Cleanup(releaseGate)
+
+		inner := &postLookupGateFS{
+			asyncUnlinkSpyFS: spy,
+			postLookupName:   "a",
+			postLookupHitCh:  hitCh,
+			postLookupGateCh: gateCh,
+		}
+
+		wb, err := New(inner, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            t.TempDir(),
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() {
+			releaseGate()
+			_ = wb.Stop(context.Background())
+		})
+
+		// Buffer dirty data in writeback without flushing yet.
+		if _, err := wb.WriteAt(ctx, a.Ino, 0, []byte("DIRTY!")); err != nil {
+			t.Fatalf("WriteAt: %v", err)
+		}
+
+		// Launch Unlink("a"): Lookup sees Nlink==1, then pauses right before enqueue.
+		unlinkErrCh := make(chan error, 1)
+		go func() {
+			unlinkErrCh <- wb.Unlink(ctx, inofs.RootIno, "a")
+		}()
+		select {
+		case <-hitCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Unlink post-Lookup window")
+		}
+
+		// While Unlink("a") is parked after seeing Nlink==1, create hardlink "b".
+		bAttr, err := wb.Link(ctx, a.Ino, inofs.RootIno, "b")
+		if err != nil {
+			t.Fatalf("Link(a -> b): %v", err)
+		}
+		if bAttr.Ino != a.Ino {
+			t.Fatalf("Link returned ino %d, want %d", bAttr.Ino, a.Ino)
+		}
+
+		releaseGate()
+		if err := <-unlinkErrCh; err != nil {
+			t.Fatalf("Unlink(a): %v", err)
+		}
+
+		// "b" must still be readable with "DIRTY!" before Drain (never ENOENT).
+		gotB, err := wb.Lookup(ctx, inofs.RootIno, "b")
+		if err != nil {
+			t.Fatalf("Lookup(b) after concurrent Unlink(a): %v", err)
+		}
+		buf := make([]byte, 16)
+		n, err := wb.ReadAt(ctx, gotB.Ino, 0, buf)
+		if err != nil {
+			t.Fatalf("ReadAt(b) before Drain: %v", err)
+		}
+		if string(buf[:n]) != "DIRTY!" {
+			t.Fatalf("ReadAt(b) before Drain = %q, want %q", string(buf[:n]), "DIRTY!")
+		}
+
+		// After Drain, remote "b" must have "DIRTY!" (never reverted to "BASE") and "a" must be gone.
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		if _, err := spy.mem.Lookup(ctx, inofs.RootIno, "a"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("remote Lookup(a) after Drain = %v, want ErrNotFound", err)
+		}
+		remoteB, err := spy.mem.Lookup(ctx, inofs.RootIno, "b")
+		if err != nil {
+			t.Fatalf("remote Lookup(b) after Drain: %v", err)
+		}
+		n, err = spy.mem.ReadAt(ctx, remoteB.Ino, 0, buf)
+		if err != nil {
+			t.Fatalf("remote ReadAt(b): %v", err)
+		}
+		if string(buf[:n]) != "DIRTY!" {
+			t.Fatalf("remote ReadAt(b) after Drain = %q, want %q", string(buf[:n]), "DIRTY!")
+		}
+	})
+
+	t.Run("concurrent_unlink_and_link_race_stress", func(t *testing.T) {
+		for iter := range 16 {
+			spy := newAsyncUnlinkSpyFS()
+			a := createMaterializedFile(t, spy.mem, inofs.RootIno, "a", []byte("BASE"))
+			wb, err := New(spy, Config{
+				Policy:              PolicyWriteBack,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				CacheDir:            t.TempDir(),
+				WriteCacheFreeRatio: -1,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("iter %d New: %v", iter, err)
+			}
+			if err := wb.Start(ctx); err != nil {
+				t.Fatalf("iter %d Start: %v", iter, err)
+			}
+			if _, err := wb.WriteAt(ctx, a.Ino, 0, []byte("DIRTY!")); err != nil {
+				t.Fatalf("iter %d WriteAt: %v", iter, err)
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var unlinkErr, linkErr error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				unlinkErr = wb.Unlink(ctx, inofs.RootIno, "a")
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, linkErr = wb.Link(ctx, a.Ino, inofs.RootIno, "b")
+			}()
+			close(start)
+			wg.Wait()
+
+			if unlinkErr != nil {
+				t.Fatalf("iter %d Unlink(a): %v", iter, unlinkErr)
+			}
+			if linkErr != nil && !errors.Is(linkErr, inofs.ErrNotFound) {
+				t.Fatalf("iter %d unexpected Link err: %v", iter, linkErr)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("iter %d Drain: %v", iter, err)
+			}
+			if linkErr == nil {
+				bAttr, err := spy.mem.Lookup(ctx, inofs.RootIno, "b")
+				if err != nil {
+					t.Fatalf("iter %d Link succeeded but b missing: %v", iter, err)
+				}
+				buf := make([]byte, 16)
+				n, err := spy.mem.ReadAt(ctx, bAttr.Ino, 0, buf)
+				if err != nil {
+					t.Fatalf("iter %d ReadAt(b): %v", iter, err)
+				}
+				if string(buf[:n]) != "DIRTY!" {
+					t.Fatalf("iter %d b content = %q, want DIRTY!", iter, string(buf[:n]))
+				}
+			}
+			_ = wb.Stop(context.Background())
+		}
+	})
+}
+
+/* Finding 5: Concurrent Unlink + Create/Mkdir/Symlink/Link/Rmdir Serialized via nsBusy */
+
+func TestAsyncUnlinkConcurrentDeferredCreateNeverResurrectsOldRemote(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("deferred_create_waits_for_unlink_lookup_window", func(t *testing.T) {
+		spy := newAsyncUnlinkSpyFS()
+		createMaterializedFile(t, spy.mem, inofs.RootIno, "a", []byte("OLD-REMOTE"))
+
+		wb, err := New(spy, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            t.TempDir(),
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		lookupEntered := make(chan string, 4)
+		lookupGate := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseLookup := func() { releaseOnce.Do(func() { close(lookupGate) }) }
+		t.Cleanup(func() {
+			releaseLookup()
+			_ = wb.Stop(context.Background())
+		})
+
+		spy.mu.Lock()
+		spy.lookupEnteredCh = lookupEntered
+		spy.blockLookupCh = lookupGate
+		spy.mu.Unlock()
+
+		unlinkDone := make(chan error, 1)
+		go func() {
+			unlinkDone <- wb.Unlink(ctx, inofs.RootIno, "a")
+		}()
+		select {
+		case name := <-lookupEntered:
+			if name != "a" {
+				t.Fatalf("unexpected lookup %q", name)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Unlink to enter Inner.Lookup")
+		}
+
+		// Launch deferred Create("a", O_RDWR|O_CREATE|O_TRUNC) writing "NEW-DATA".
+		createDone := make(chan error, 1)
+		go func() {
+			_, f, cerr := wb.Create(ctx, inofs.RootIno, "a", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+			if cerr != nil {
+				createDone <- cerr
+				return
+			}
+			if _, werr := f.WriteAt(ctx, 0, []byte("NEW-DATA")); werr != nil {
+				_ = f.Release(ctx)
+				createDone <- werr
+				return
+			}
+			createDone <- f.Release(ctx)
+		}()
+
+		// Create must block on nsBusy["a"] until Unlink finishes its Lookup/WAL window.
+		select {
+		case cerr := <-createDone:
+			t.Fatalf("Create slipped into Unlink's Lookup/WAL window: err=%v", cerr)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		releaseLookup()
+
+		if err := <-unlinkDone; err != nil {
+			t.Fatalf("Unlink: %v", err)
+		}
+		if err := <-createDone; err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+
+		attr, err := spy.mem.Lookup(ctx, inofs.RootIno, "a")
+		if err != nil {
+			if errors.Is(err, inofs.ErrNotFound) {
+				return
+			}
+			t.Fatalf("Lookup(a): %v", err)
+		}
+		buf := make([]byte, 32)
+		n, err := spy.mem.ReadAt(ctx, attr.Ino, 0, buf)
+		if err != nil {
+			t.Fatalf("ReadAt(a): %v", err)
+		}
+		if got := string(buf[:n]); got != "NEW-DATA" {
+			t.Fatalf("resurrected stale content: got %q, want %q (never OLD-REMOTE)", got, "NEW-DATA")
+		}
+	})
+
+	t.Run("mkdir_symlink_link_rmdir_wait_on_nsbusy_during_unlink", func(t *testing.T) {
+		ops := []struct {
+			name string
+			run  func(ctx context.Context, wb *FS, linkSrc uint64) error
+		}{
+			{
+				name: "Mkdir",
+				run: func(ctx context.Context, wb *FS, _ uint64) error {
+					_, err := wb.Mkdir(ctx, inofs.RootIno, "target", 0o755)
+					return err
+				},
+			},
+			{
+				name: "Symlink",
+				run: func(ctx context.Context, wb *FS, _ uint64) error {
+					_, err := wb.Symlink(ctx, inofs.RootIno, "target", "dest")
+					return err
+				},
+			},
+			{
+				name: "Link",
+				run: func(ctx context.Context, wb *FS, linkSrc uint64) error {
+					_, err := wb.Link(ctx, linkSrc, inofs.RootIno, "target")
+					return err
+				},
+			},
+			{
+				name: "Rmdir",
+				run: func(ctx context.Context, wb *FS, _ uint64) error {
+					return wb.Rmdir(ctx, inofs.RootIno, "target")
+				},
+			},
+		}
+
+		for _, tc := range ops {
+			t.Run(tc.name, func(t *testing.T) {
+				spy := newAsyncUnlinkSpyFS()
+				createMaterializedFile(t, spy.mem, inofs.RootIno, "target", []byte("OLD"))
+				src := createMaterializedFile(t, spy.mem, inofs.RootIno, "src", []byte("SRC"))
+
+				wb, err := New(spy, Config{
+					Policy:              PolicyWriteBack,
+					Exclusive:           true,
+					FlushInterval:       time.Hour,
+					FlushDebounce:       time.Hour,
+					CacheDir:            t.TempDir(),
+					WriteCacheFreeRatio: -1,
+					StreamingChunkBytes: -1,
+				})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				if err := wb.Start(ctx); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+
+				lookupEntered := make(chan string, 4)
+				lookupGate := make(chan struct{})
+				var releaseOnce sync.Once
+				releaseLookup := func() { releaseOnce.Do(func() { close(lookupGate) }) }
+				t.Cleanup(func() {
+					releaseLookup()
+					_ = wb.Stop(context.Background())
+				})
+
+				spy.mu.Lock()
+				spy.lookupEnteredCh = lookupEntered
+				spy.blockLookupCh = lookupGate
+				spy.mu.Unlock()
+
+				unlinkDone := make(chan error, 1)
+				go func() {
+					unlinkDone <- wb.Unlink(ctx, inofs.RootIno, "target")
+				}()
+				select {
+				case <-lookupEntered:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for Unlink lookup")
+				}
+
+				opDone := make(chan error, 1)
+				go func() {
+					opDone <- tc.run(ctx, wb, src.Ino)
+				}()
+
+				select {
+				case err := <-opDone:
+					t.Fatalf("%s bypassed nsBusy during Unlink Lookup window: err=%v", tc.name, err)
+				case <-time.After(40 * time.Millisecond):
+				}
+
+				releaseLookup()
+				if err := <-unlinkDone; err != nil {
+					t.Fatalf("Unlink: %v", err)
+				}
+				opErr := <-opDone
+				if tc.name == "Rmdir" {
+					if !errors.Is(opErr, inofs.ErrNotFound) {
+						t.Fatalf("Rmdir after Unlink = %v, want ErrNotFound", opErr)
+					}
+				} else if opErr != nil {
+					t.Fatalf("%s after Unlink: %v", tc.name, opErr)
+				}
+			})
+		}
+	})
+}
+
+/* Finding 6: Empty NodeID From Resolver Falls Back To Synchronous Unlink */
+
+func TestAsyncUnlinkEmptyNodeIDResolverFallsBackToSync(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name      string
+		withStage bool
+		emptyRoot bool
+	}{
+		{name: "stage_empty_parent_id", withStage: true, emptyRoot: true},
+		{name: "stage_empty_target_id", withStage: true, emptyRoot: false},
+		{name: "nostage_empty_target_id", withStage: false, emptyRoot: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := newAsyncUnlinkSpyFS()
+			a := createMaterializedFile(t, spy.mem, inofs.RootIno, "empty-id.txt", []byte("keep"))
+
+			resolver := &emptyOrHiddenResolverFS{asyncUnlinkSpyFS: spy}
+			if tc.emptyRoot {
+				resolver.emptyIno = inofs.RootIno
+			} else {
+				resolver.emptyIno = a.Ino
+			}
+
+			cfg := Config{
+				Policy:              PolicyWriteBack,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				WriteCacheFreeRatio: -1,
+				StreamingChunkBytes: -1,
+			}
+			if tc.withStage {
+				cfg.CacheDir = t.TempDir()
+			}
+			wb, err := New(resolver, cfg)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			// Do not call Start() so any accidental async enqueue would stay pending (totalUnlinks == 0).
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+			if err := wb.Unlink(ctx, inofs.RootIno, "empty-id.txt"); err != nil {
+				t.Fatalf("Unlink: %v", err)
+			}
+			if got := spy.totalUnlinks.Load(); got != 1 {
+				t.Fatalf("expected synchronous fallback totalUnlinks=1, got %d", got)
+			}
+			if sc := wb.StagedCount(); sc != 0 {
+				t.Fatalf("expected 0 WAL files on sync fallback, got %d", sc)
+			}
+			if _, err := spy.mem.Lookup(ctx, inofs.RootIno, "empty-id.txt"); !errors.Is(err, inofs.ErrNotFound) {
+				t.Fatalf("expected file removed synchronously, got %v", err)
+			}
+		})
+	}
+}
+
+/* Finding 7: Open-Unlinked Files Preserve Buffered State On Standalone writeback.FS */
+
+// openUnlinkedSpyFS emulates a POSIX-capable inner backend that keeps unlinked
+// inodes accessible by inode number until all open handles are released, while
+// reporting Nlink==1 before Unlink (so writeback.FS cannot rely on Nlink > 1).
+type openUnlinkedSpyFS struct {
+	*asyncUnlinkSpyFS
+	orphanDirIno uint64
+
+	openMu        sync.Mutex
+	openCounts    map[uint64]int
+	orphanNames   map[uint64]string
+	openEnteredCh chan uint64
+	blockOpenCh   chan struct{}
+}
+
+type openUnlinkedHandle struct {
+	inofs.File
+	fs  *openUnlinkedSpyFS
+	ino uint64
+}
+
+func (h *openUnlinkedHandle) Release(ctx context.Context) error {
+	relErr := h.File.Release(ctx)
+	var orphanName string
+	h.fs.openMu.Lock()
+	if c := h.fs.openCounts[h.ino]; c <= 1 {
+		delete(h.fs.openCounts, h.ino)
+		orphanName = h.fs.orphanNames[h.ino]
+		delete(h.fs.orphanNames, h.ino)
+	} else {
+		h.fs.openCounts[h.ino] = c - 1
+	}
+	h.fs.openMu.Unlock()
+	if orphanName != "" {
+		_ = h.fs.mem.Unlink(ctx, h.fs.orphanDirIno, orphanName)
+	}
+	return relErr
+}
+
+func newOpenUnlinkedSpyFS(t *testing.T) *openUnlinkedSpyFS {
+	t.Helper()
+	spy := newAsyncUnlinkSpyFS()
+	orphanDir, err := spy.mem.Mkdir(context.Background(), inofs.RootIno, ".test-orphans", 0o755)
+	if err != nil {
+		t.Fatalf("mkdir orphan dir: %v", err)
+	}
+	return &openUnlinkedSpyFS{
+		asyncUnlinkSpyFS: spy,
+		orphanDirIno:     orphanDir.Ino,
+		openCounts:       make(map[uint64]int),
+		orphanNames:      make(map[uint64]string),
+	}
+}
+
+func (o *openUnlinkedSpyFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
+	o.openMu.Lock()
+	entered := o.openEnteredCh
+	blockCh := o.blockOpenCh
+	o.openMu.Unlock()
+
+	if entered != nil {
+		select {
+		case entered <- ino:
+		default:
+		}
+	}
+	if blockCh != nil {
+		select {
+		case <-blockCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	f, err := o.mem.Open(ctx, ino, flags)
+	if err != nil {
+		return nil, err
+	}
+	o.openMu.Lock()
+	o.openCounts[ino]++
+	o.openMu.Unlock()
+	return &openUnlinkedHandle{File: f, fs: o, ino: ino}, nil
+}
+
+func (o *openUnlinkedSpyFS) Unlink(ctx context.Context, parent uint64, name string) error {
+	attr, lerr := o.mem.Lookup(ctx, parent, name)
+	if lerr == nil && attr.Kind != inofs.KindDir {
+		o.openMu.Lock()
+		open := o.openCounts[attr.Ino] > 0
+		_, alreadyOrphan := o.orphanNames[attr.Ino]
+		if open && !alreadyOrphan {
+			oName := fmt.Sprintf("orphan-%d", attr.Ino)
+			if _, err := o.mem.Link(ctx, attr.Ino, o.orphanDirIno, oName); err == nil {
+				o.orphanNames[attr.Ino] = oName
+			}
+		}
+		o.openMu.Unlock()
+	}
+	return o.asyncUnlinkSpyFS.Unlink(ctx, parent, name)
+}
+
+func (o *openUnlinkedSpyFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	attr, err := o.asyncUnlinkSpyFS.GetAttr(ctx, ino)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	o.openMu.Lock()
+	_, isOrphan := o.orphanNames[ino]
+	o.openMu.Unlock()
+	if isOrphan && attr.Nlink > 0 {
+		attr.Nlink--
+	}
+	return attr, nil
+}
+
+func (o *openUnlinkedSpyFS) Lseek(ctx context.Context, ino uint64, offset int64, whence int) (int64, error) {
+	return inofs.ForwardLseek(ctx, o.mem, ino, offset, whence)
+}
+
+func (o *openUnlinkedSpyFS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
+	return inofs.ForwardFallocate(ctx, o.mem, ino, off, length, mode)
+}
+
+func TestAsyncUnlinkOpenFilePreservesBufferedState(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("open_unlinked_standalone_writeback", func(t *testing.T) {
+		inner := newOpenUnlinkedSpyFS(t)
+		workDir, err := inner.mem.Mkdir(ctx, inofs.RootIno, "work", 0o755)
+		if err != nil {
+			t.Fatalf("mkdir work: %v", err)
+		}
+		a := createMaterializedFile(t, inner.mem, workDir.Ino, "open.txt", []byte("OLD"))
+
+		wb, err := New(inner, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            t.TempDir(),
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+		f, err := wb.Open(ctx, a.Ino, uint32(os.O_RDWR))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = f.Release(ctx) }()
+
+		const fresh = "FRESH-OPEN-DATA"
+		if _, err := f.WriteAt(ctx, 0, []byte(fresh)); err != nil {
+			t.Fatalf("WriteAt: %v", err)
+		}
+
+		// Unlink while handle f is still open: must fall back synchronously without
+		// setting unlinkedInos[a.Ino] or discarding dirty buffer.
+		if err := wb.Unlink(ctx, workDir.Ino, "open.txt"); err != nil {
+			t.Fatalf("Unlink(open.txt): %v", err)
+		}
+		if got := inner.totalUnlinks.Load(); got != 1 {
+			t.Fatalf("open-file Unlink should run synchronously: totalUnlinks=%d, want 1", got)
+		}
+		if _, err := wb.Lookup(ctx, workDir.Ino, "open.txt"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup(open.txt) after Unlink = %v, want ErrNotFound", err)
+		}
+
+		// GetAttr, ReadAt, WriteAt, Lseek, Fallocate must all continue working cleanly.
+		attr, err := wb.GetAttr(ctx, a.Ino)
+		if err != nil {
+			t.Fatalf("GetAttr(open-unlinked): %v", err)
+		}
+		if attr.Size != int64(len(fresh)) {
+			t.Fatalf("GetAttr.Size = %d, want %d", attr.Size, len(fresh))
+		}
+
+		buf := make([]byte, 64)
+		n, err := f.ReadAt(ctx, 0, buf)
+		if err != nil {
+			t.Fatalf("ReadAt(open-unlinked): %v", err)
+		}
+		if string(buf[:n]) != fresh {
+			t.Fatalf("ReadAt = %q, want %q", string(buf[:n]), fresh)
+		}
+
+		if _, err := f.WriteAt(ctx, int64(len(fresh)), []byte("-MORE")); err != nil {
+			t.Fatalf("second WriteAt(open-unlinked): %v", err)
+		}
+		wantAfterWrite := fresh + "-MORE"
+		n, err = f.ReadAt(ctx, 0, buf)
+		if err != nil {
+			t.Fatalf("ReadAt after second WriteAt: %v", err)
+		}
+		if string(buf[:n]) != wantAfterWrite {
+			t.Fatalf("ReadAt after second WriteAt = %q, want %q", string(buf[:n]), wantAfterWrite)
+		}
+
+		dataOff, err := wb.Lseek(ctx, a.Ino, 0, inofs.SeekData)
+		if err != nil || dataOff != 0 {
+			t.Fatalf("Lseek(SEEK_DATA) = (%d, %v), want (0, nil)", dataOff, err)
+		}
+		holeOff, err := wb.Lseek(ctx, a.Ino, 0, inofs.SeekHole)
+		if err != nil || holeOff != int64(len(wantAfterWrite)) {
+			t.Fatalf("Lseek(SEEK_HOLE) = (%d, %v), want (%d, nil)", holeOff, err, len(wantAfterWrite))
+		}
+
+		if err := wb.Fallocate(ctx, a.Ino, 0, 64, 0); err != nil {
+			t.Fatalf("Fallocate(open-unlinked): %v", err)
+		}
+		attr, err = wb.GetAttr(ctx, a.Ino)
+		if err != nil || attr.Size != 64 {
+			t.Fatalf("GetAttr after Fallocate = (%+v, %v), want Size=64", attr, err)
+		}
+		n, err = f.ReadAt(ctx, 0, buf[:len(wantAfterWrite)])
+		if err != nil || string(buf[:n]) != wantAfterWrite {
+			t.Fatalf("ReadAt after Fallocate = (%q, %v), want %q", string(buf[:n]), err, wantAfterWrite)
+		}
+	})
+
+	t.Run("concurrent_in_flight_open_blocks_async_unlink_discard", func(t *testing.T) {
+		inner := newOpenUnlinkedSpyFS(t)
+		workDir, err := inner.mem.Mkdir(ctx, inofs.RootIno, "work2", 0o755)
+		if err != nil {
+			t.Fatalf("mkdir work2: %v", err)
+		}
+		a := createMaterializedFile(t, inner.mem, workDir.Ino, "race-open.txt", []byte("OLD"))
+
+		wb, err := New(inner, Config{
+			Policy:              PolicyWriteBack,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			CacheDir:            t.TempDir(),
+			WriteCacheFreeRatio: -1,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		openEntered := make(chan uint64, 1)
+		openGate := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseOpen := func() { releaseOnce.Do(func() { close(openGate) }) }
+		t.Cleanup(func() {
+			releaseOpen()
+			_ = wb.Stop(context.Background())
+		})
+
+		if _, err := wb.WriteAt(ctx, a.Ino, 0, []byte("FRESH-INFLIGHT")); err != nil {
+			t.Fatalf("WriteAt: %v", err)
+		}
+
+		inner.openMu.Lock()
+		inner.openEnteredCh = openEntered
+		inner.blockOpenCh = openGate
+		inner.openMu.Unlock()
+
+		type openResult struct {
+			f   inofs.File
+			err error
+		}
+		openDone := make(chan openResult, 1)
+		go func() {
+			f, oerr := wb.Open(ctx, a.Ino, uint32(os.O_RDWR))
+			openDone <- openResult{f: f, err: oerr}
+		}()
+
+		select {
+		case ino := <-openEntered:
+			if ino != a.Ino {
+				t.Fatalf("unexpected open ino %d", ino)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Open to enter Inner.Open")
+		}
+
+		// Register open handle inside inner so Inner.Unlink retains orphan while Open is in-flight.
+		// More importantly, wb.openCounts[a.Ino] is still 0 here while wb.inFlightOpens[a.Ino] == 1!
+		inner.openMu.Lock()
+		inner.openCounts[a.Ino]++
+		inner.openMu.Unlock()
+		t.Cleanup(func() {
+			inner.openMu.Lock()
+			if c := inner.openCounts[a.Ino]; c <= 1 {
+				delete(inner.openCounts, a.Ino)
+			} else {
+				inner.openCounts[a.Ino] = c - 1
+			}
+			inner.openMu.Unlock()
+		})
+
+		if err := wb.Unlink(ctx, workDir.Ino, "race-open.txt"); err != nil {
+			t.Fatalf("Unlink while Open in-flight: %v", err)
+		}
+		if got := inner.totalUnlinks.Load(); got != 1 {
+			t.Fatalf("Unlink during in-flight Open should fall back synchronously: totalUnlinks=%d", got)
+		}
+
+		releaseOpen()
+		res := <-openDone
+		if res.err != nil {
+			t.Fatalf("Open: %v", res.err)
+		}
+		defer func() { _ = res.f.Release(ctx) }()
+
+		buf := make([]byte, 32)
+		n, err := res.f.ReadAt(ctx, 0, buf)
+		if err != nil {
+			t.Fatalf("ReadAt after concurrent Open+Unlink: %v", err)
+		}
+		if string(buf[:n]) != "FRESH-INFLIGHT" {
+			t.Fatalf("ReadAt = %q, want %q", string(buf[:n]), "FRESH-INFLIGHT")
+		}
+		if _, err := wb.GetAttr(ctx, a.Ino); err != nil {
+			t.Fatalf("GetAttr after concurrent Open+Unlink: %v", err)
+		}
+	})
+}
+
+/* Finding 8: ReadDir & ReadDirPage Pending-Unlink Snapshot Prevents Resurrection */
+
+type readDirHookFS struct {
+	*asyncUnlinkSpyFS
+
+	hookMu       sync.Mutex
+	preReadHit   chan struct{}
+	preReadGate  chan struct{}
+	postReadHit  chan struct{}
+	postReadGate chan struct{}
+}
+
+func (h *readDirHookFS) waitHook(ctx context.Context, hit, gate chan struct{}) error {
+	if hit != nil {
+		select {
+		case hit <- struct{}{}:
+		default:
+		}
+	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (h *readDirHookFS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	h.hookMu.Lock()
+	preHit, preGate := h.preReadHit, h.preReadGate
+	postHit, postGate := h.postReadHit, h.postReadGate
+	h.hookMu.Unlock()
+
+	if err := h.waitHook(ctx, preHit, preGate); err != nil {
+		return nil, err
+	}
+	entries, err := h.mem.ReadDir(ctx, ino)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.waitHook(ctx, postHit, postGate); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func (h *readDirHookFS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	h.hookMu.Lock()
+	preHit, preGate := h.preReadHit, h.preReadGate
+	postHit, postGate := h.postReadHit, h.postReadGate
+	h.hookMu.Unlock()
+
+	if err := h.waitHook(ctx, preHit, preGate); err != nil {
+		return inofs.DirPage{}, err
+	}
+	entries, err := h.mem.ReadDir(ctx, ino)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	page, err := inofs.PaginateDirEntries(entries, cursor, limit)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	if err := h.waitHook(ctx, postHit, postGate); err != nil {
+		return inofs.DirPage{}, err
+	}
+	return page, nil
+}
+
+func TestAsyncUnlinkReadDirSnapshotPreventsStaleResurrection(t *testing.T) {
+	ctx := context.Background()
+
+	entryNames := func(entries []inofs.DirEntry) []string {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name
+		}
+		sort.Strings(names)
+		return names
+	}
+
+	modes := []struct {
+		name string
+		list func(ctx context.Context, wb *FS) ([]inofs.DirEntry, error)
+	}{
+		{
+			name: "ReadDir",
+			list: func(ctx context.Context, wb *FS) ([]inofs.DirEntry, error) {
+				return wb.ReadDir(ctx, inofs.RootIno)
+			},
+		},
+		{
+			name: "ReadDirPage_local_merged",
+			list: func(ctx context.Context, wb *FS) ([]inofs.DirEntry, error) {
+				page, err := wb.ReadDirPage(ctx, inofs.RootIno, "", 16)
+				return page.Entries, err
+			},
+		},
+		{
+			name: "ReadDirPage_inner_cursor",
+			list: func(ctx context.Context, wb *FS) ([]inofs.DirEntry, error) {
+				page, err := wb.ReadDirPage(ctx, inofs.RootIno, "idx:0", 16)
+				return page.Entries, err
+			},
+		},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name+"_stale_deleted_entry_filtered", func(t *testing.T) {
+			spy := newAsyncUnlinkSpyFS()
+			createMaterializedFile(t, spy.mem, inofs.RootIno, "keep.txt", []byte("k"))
+			createMaterializedFile(t, spy.mem, inofs.RootIno, "deleted.txt", []byte("d"))
+
+			unlinkGate := make(chan struct{})
+			var unlinkOnce sync.Once
+			releaseUnlink := func() { unlinkOnce.Do(func() { close(unlinkGate) }) }
+			t.Cleanup(releaseUnlink)
+			spy.mu.Lock()
+			spy.blockUnlinkCh = unlinkGate
+			spy.mu.Unlock()
+
+			postHit := make(chan struct{}, 1)
+			postGate := make(chan struct{})
+			var postOnce sync.Once
+			releasePost := func() { postOnce.Do(func() { close(postGate) }) }
+			t.Cleanup(releasePost)
+
+			inner := &readDirHookFS{
+				asyncUnlinkSpyFS: spy,
+				postReadHit:      postHit,
+				postReadGate:     postGate,
+			}
+
+			wb, err := New(inner, Config{
+				Policy:              PolicyWriteBack,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				CacheDir:            t.TempDir(),
+				WriteCacheFreeRatio: -1,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if err := wb.Start(ctx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() {
+				releaseUnlink()
+				releasePost()
+				_ = wb.Stop(context.Background())
+			})
+
+			// 1. Queue blocked async unlink of deleted.txt.
+			if err := wb.Unlink(ctx, inofs.RootIno, "deleted.txt"); err != nil {
+				t.Fatalf("Unlink: %v", err)
+			}
+
+			// 2. Start listing so Inner captures stale [deleted.txt, keep.txt] before unlink completes.
+			type listRes struct {
+				entries []inofs.DirEntry
+				err     error
+			}
+			resCh := make(chan listRes, 1)
+			go func() {
+				e, lerr := mode.list(ctx, wb)
+				resCh <- listRes{entries: e, err: lerr}
+			}()
+
+			select {
+			case <-postHit:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for inner ReadDir/ReadDirPage capture")
+			}
+
+			// 3. Complete async unlink and Drain so pendingUnlinks is now completely empty!
+			releaseUnlink()
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("Drain: %v", err)
+			}
+
+			// 4. Release stale inner listing: deleted.txt MUST still be filtered out via snapshot!
+			releasePost()
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("%s: %v", mode.name, res.err)
+			}
+			got := entryNames(res.entries)
+			if len(got) != 1 || got[0] != "keep.txt" {
+				t.Fatalf("%s resurrected deleted.txt: got %v, want [keep.txt]", mode.name, got)
+			}
+		})
+
+		t.Run(mode.name+"_replacement_with_new_inode_remains_visible", func(t *testing.T) {
+			spy := newAsyncUnlinkSpyFS()
+			createMaterializedFile(t, spy.mem, inofs.RootIno, "keep.txt", []byte("k"))
+			oldAttr := createMaterializedFile(t, spy.mem, inofs.RootIno, "reborn.txt", []byte("old"))
+
+			unlinkGate := make(chan struct{})
+			var unlinkOnce sync.Once
+			releaseUnlink := func() { unlinkOnce.Do(func() { close(unlinkGate) }) }
+			t.Cleanup(releaseUnlink)
+			spy.mu.Lock()
+			spy.blockUnlinkCh = unlinkGate
+			spy.mu.Unlock()
+
+			preHit := make(chan struct{}, 1)
+			preGate := make(chan struct{})
+			var preOnce sync.Once
+			releasePre := func() { preOnce.Do(func() { close(preGate) }) }
+			t.Cleanup(releasePre)
+
+			inner := &readDirHookFS{
+				asyncUnlinkSpyFS: spy,
+				preReadHit:       preHit,
+				preReadGate:      preGate,
+			}
+
+			wb, err := New(inner, Config{
+				Policy:              PolicyWriteBack,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				CacheDir:            t.TempDir(),
+				WriteCacheFreeRatio: -1,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if err := wb.Start(ctx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() {
+				releaseUnlink()
+				releasePre()
+				_ = wb.Stop(context.Background())
+			})
+
+			// 1. Queue blocked async unlink of reborn.txt (oldAttr.Ino).
+			if err := wb.Unlink(ctx, inofs.RootIno, "reborn.txt"); err != nil {
+				t.Fatalf("Unlink: %v", err)
+			}
+
+			// 2. Start listing so snapshot records reborn.txt -> oldAttr.Ino, then pause BEFORE inner reads.
+			type listRes struct {
+				entries []inofs.DirEntry
+				err     error
+			}
+			resCh := make(chan listRes, 1)
+			go func() {
+				e, lerr := mode.list(ctx, wb)
+				resCh <- listRes{entries: e, err: lerr}
+			}()
+
+			select {
+			case <-preHit:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for pre-read hook")
+			}
+
+			// 3. Complete unlink and create a brand-new replacement reborn.txt with a new inode.
+			releaseUnlink()
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("Drain: %v", err)
+			}
+			newAttr := createMaterializedFile(t, spy.mem, inofs.RootIno, "reborn.txt", []byte("new"))
+			if newAttr.Ino == oldAttr.Ino {
+				t.Fatalf("expected replacement to get a new inode, got same %d", newAttr.Ino)
+			}
+
+			// 4. Let inner read proceed -> new reborn.txt (newAttr.Ino != oldAttr.Ino) MUST be visible!
+			releasePre()
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("%s: %v", mode.name, res.err)
+			}
+			got := entryNames(res.entries)
+			if len(got) != 2 || got[0] != "keep.txt" || got[1] != "reborn.txt" {
+				t.Fatalf("%s hid same-name replacement: got %v, want [keep.txt reborn.txt]", mode.name, got)
+			}
+		})
+	}
 }
