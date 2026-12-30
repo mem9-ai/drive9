@@ -202,7 +202,7 @@ func (w *FS) CopyFileRange(
 
 	if w.cfg.Policy == PolicyWriteSync {
 		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, srcIno, srcOff, dstIno, dstOff, length)
-		if n > 0 {
+		if n > 0 || err != nil {
 			w.mu.Lock()
 			w.recordInodeFlushCommitLocked(dstIno)
 			w.mu.Unlock()
@@ -240,7 +240,7 @@ func (w *FS) CopyFileRange(
 
 	if srcClean && dstClean {
 		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
-		if n > 0 {
+		if n > 0 || err != nil {
 			w.mu.Lock()
 			w.recordInodeFlushCommitLocked(resDst)
 			w.mu.Unlock()
@@ -262,7 +262,7 @@ func (w *FS) CopyFileRange(
 		resDst = w.resolveInoLocked(dstIno)
 		w.mu.Unlock()
 		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
-		if n > 0 {
+		if n > 0 || err != nil {
 			w.mu.Lock()
 			w.recordInodeFlushCommitLocked(resDst)
 			w.mu.Unlock()

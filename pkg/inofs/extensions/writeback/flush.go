@@ -1090,9 +1090,10 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			buf.restoreInFlightTruncateLocked(remoteTruncateApplied)
 			buf.clearInFlightMetaLocked()
 			buf.intervals.restoreUnder(&buf.inFlight)
-			if anyRemoteCommit {
-				w.recordInodeFlushCommitLocked(realIno)
-			}
+			// Advance flushCommitGen even when no commit reply was observed: an
+			// ambiguous RPC error (e.g. lost reply after remote commit) may have
+			// mutated server state, so overlapping metadata reads must retry.
+			w.recordInodeFlushCommitLocked(realIno)
 		}
 		buf.intervalGen++
 		if hasCommittedAttr {

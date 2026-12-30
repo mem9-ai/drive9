@@ -3059,3 +3059,226 @@ func TestReadDirPlusRevalidatesEarlierEntryOutMutatedWhileResolvingLaterEntry(t 
 		}
 	})
 }
+
+type lostReplyAdapterHookFS struct {
+	*inofs.MemFS
+	mu              sync.Mutex
+	onGetAttr       func(ctx context.Context, ino uint64, base func() (inofs.Attr, error)) (inofs.Attr, error)
+	onLookup        func(ctx context.Context, parent uint64, name string, base func() (inofs.Attr, error)) (inofs.Attr, error)
+	onSetAttr       func(ctx context.Context, ino uint64, req inofs.SetAttrRequest, base func() (inofs.Attr, error)) (inofs.Attr, error)
+	onCopyFileRange func(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64, base func() (int64, error)) (int64, error)
+}
+
+func (h *lostReplyAdapterHookFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	h.mu.Lock()
+	fn := h.onGetAttr
+	h.mu.Unlock()
+	base := func() (inofs.Attr, error) { return h.MemFS.GetAttr(ctx, ino) }
+	if fn != nil {
+		return fn(ctx, ino, base)
+	}
+	return base()
+}
+
+func (h *lostReplyAdapterHookFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+	h.mu.Lock()
+	fn := h.onLookup
+	h.mu.Unlock()
+	base := func() (inofs.Attr, error) { return h.MemFS.Lookup(ctx, parent, name) }
+	if fn != nil {
+		return fn(ctx, parent, name, base)
+	}
+	return base()
+}
+
+func (h *lostReplyAdapterHookFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+	h.mu.Lock()
+	fn := h.onSetAttr
+	h.mu.Unlock()
+	base := func() (inofs.Attr, error) { return h.MemFS.SetAttr(ctx, ino, req) }
+	if fn != nil {
+		return fn(ctx, ino, req, base)
+	}
+	return base()
+}
+
+func (h *lostReplyAdapterHookFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+	h.mu.Lock()
+	fn := h.onCopyFileRange
+	h.mu.Unlock()
+	base := func() (int64, error) { return h.MemFS.CopyFileRange(ctx, srcIno, srcOff, dstIno, dstOff, length) }
+	if fn != nil {
+		return fn(ctx, srcIno, srcOff, dstIno, dstOff, length, base)
+	}
+	return base()
+}
+
+func TestAdapterGetAttrAndLookupZeroAttrTimeoutOnOverlappingMutation(t *testing.T) {
+	ctx := context.Background()
+	lostErr := errors.New("simulated lost reply")
+
+	for _, op := range []string{"getattr_setattr_err", "lookup_copyfilerange_err"} {
+		t.Run(op, func(t *testing.T) {
+			fs := &lostReplyAdapterHookFS{MemFS: inofs.NewMemFS()}
+			a := New(fs, Config{
+				FSName:    "drive9-adapter-attr-ttl-fence",
+				Exclusive: true,
+				AttrTTL:   time.Hour,
+				EntryTTL:  time.Hour,
+			})
+			if err := a.Start(ctx); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			t.Cleanup(func() { _ = a.Stop(ctx) })
+
+			srcAttr, sf, err := fs.Create(ctx, inofs.RootIno, "src.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed src: %v", err)
+			}
+			if _, err := sf.WriteAt(ctx, 0, []byte("hello world")); err != nil {
+				t.Fatalf("write src: %v", err)
+			}
+			_ = sf.Release(ctx)
+
+			targetAttr, tf, err := fs.Create(ctx, inofs.RootIno, "target.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed target: %v", err)
+			}
+			if op == "getattr_setattr_err" {
+				if _, err := tf.WriteAt(ctx, 0, []byte("1234567890")); err != nil {
+					t.Fatalf("write target: %v", err)
+				}
+			}
+			_ = tf.Release(ctx)
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var enterOnce, releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+
+			fs.mu.Lock()
+			if op == "getattr_setattr_err" {
+				fs.onGetAttr = func(_ context.Context, ino uint64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+					attr, gerr := base()
+					if gerr == nil && ino == targetAttr.Ino {
+						enterOnce.Do(func() {
+							close(entered)
+							<-release
+						})
+					}
+					return attr, gerr
+				}
+				fs.onSetAttr = func(_ context.Context, ino uint64, _ inofs.SetAttrRequest, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+					if ino == targetAttr.Ino {
+						if _, serr := base(); serr != nil {
+							return inofs.Attr{}, serr
+						}
+						return inofs.Attr{}, lostErr
+					}
+					return base()
+				}
+			} else {
+				fs.onLookup = func(_ context.Context, _ uint64, name string, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+					attr, lerr := base()
+					if lerr == nil && name == "target.bin" {
+						enterOnce.Do(func() {
+							close(entered)
+							<-release
+						})
+					}
+					return attr, lerr
+				}
+				fs.onCopyFileRange = func(_ context.Context, _ uint64, _ int64, dstIno uint64, _ int64, _ int64, base func() (int64, error)) (int64, error) {
+					if dstIno == targetAttr.Ino {
+						if _, cerr := base(); cerr != nil {
+							return 0, cerr
+						}
+						return 0, lostErr
+					}
+					return base()
+				}
+			}
+			fs.mu.Unlock()
+
+			if op == "getattr_setattr_err" {
+				var attrOut gofuse.AttrOut
+				done := make(chan gofuse.Status, 1)
+				go func() {
+					done <- a.GetAttr(nil, &gofuse.GetAttrIn{
+						InHeader: gofuse.InHeader{NodeId: targetAttr.Ino},
+					}, &attrOut)
+				}()
+				<-entered
+
+				var setOut gofuse.AttrOut
+				if st := a.SetAttr(nil, &gofuse.SetAttrIn{
+					SetAttrInCommon: gofuse.SetAttrInCommon{
+						InHeader: gofuse.InHeader{NodeId: targetAttr.Ino},
+						Valid:    gofuse.FATTR_SIZE,
+						Size:     0,
+					},
+				}, &setOut); st == gofuse.OK {
+					unblock()
+					t.Fatalf("expected error status from lost-reply SetAttr, got OK")
+				}
+				unblock()
+
+				if st := <-done; st != gofuse.OK {
+					t.Fatalf("GetAttr status = %v, want OK", st)
+				}
+				if attrOut.AttrValid != 0 || attrOut.AttrValidNsec != 0 {
+					t.Fatalf("overlapping GetAttr returned non-zero AttrValid=%d.%09d, want 0",
+						attrOut.AttrValid, attrOut.AttrValidNsec)
+				}
+
+				// Sequential GetAttr after mutation finished retains normal AttrTTL.
+				var afterOut gofuse.AttrOut
+				if st := a.GetAttr(nil, &gofuse.GetAttrIn{
+					InHeader: gofuse.InHeader{NodeId: targetAttr.Ino},
+				}, &afterOut); st != gofuse.OK {
+					t.Fatalf("post-mutation GetAttr status = %v, want OK", st)
+				}
+				if afterOut.AttrValid == 0 || afterOut.Size != 0 {
+					t.Fatalf("post-mutation GetAttr = (AttrValid=%d Size=%d), want non-zero AttrTTL and Size=0",
+						afterOut.AttrValid, afterOut.Size)
+				}
+				return
+			}
+
+			var entryOut gofuse.EntryOut
+			done := make(chan gofuse.Status, 1)
+			go func() {
+				done <- a.Lookup(nil, &gofuse.InHeader{NodeId: inofs.RootIno}, "target.bin", &entryOut)
+			}()
+			<-entered
+
+			if _, st := a.CopyFileRange(nil, &gofuse.CopyFileRangeIn{
+				InHeader:  gofuse.InHeader{NodeId: srcAttr.Ino},
+				NodeIdOut: targetAttr.Ino,
+				Len:       11,
+			}); st == gofuse.OK {
+				unblock()
+				t.Fatalf("expected error status from lost-reply CopyFileRange, got OK")
+			}
+			unblock()
+
+			if st := <-done; st != gofuse.OK {
+				t.Fatalf("Lookup status = %v, want OK", st)
+			}
+			if entryOut.AttrValid != 0 || entryOut.AttrValidNsec != 0 {
+				t.Fatalf("overlapping Lookup returned non-zero AttrValid=%d.%09d, want 0",
+					entryOut.AttrValid, entryOut.AttrValidNsec)
+			}
+
+			var afterOut gofuse.EntryOut
+			if st := a.Lookup(nil, &gofuse.InHeader{NodeId: inofs.RootIno}, "target.bin", &afterOut); st != gofuse.OK {
+				t.Fatalf("post-mutation Lookup status = %v, want OK", st)
+			}
+			if afterOut.AttrValid == 0 || afterOut.Size != 11 {
+				t.Fatalf("post-mutation Lookup = (AttrValid=%d Size=%d), want non-zero AttrTTL and Size=11",
+					afterOut.AttrValid, afterOut.Size)
+			}
+		})
+	}
+}

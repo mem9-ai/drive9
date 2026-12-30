@@ -563,8 +563,8 @@ func (w *FS) streamFlushBatch(
 		buf.intervalGen++
 		if hasCommittedAttr {
 			updateBufCommittedAttrLocked(buf, committedAttr)
-			w.recordInodeFlushCommitLocked(realIno)
 		}
+		w.recordInodeFlushCommitLocked(realIno)
 		if committedAttr.Revision > 0 {
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {

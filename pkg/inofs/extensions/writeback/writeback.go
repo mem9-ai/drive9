@@ -1719,15 +1719,15 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	// PolicyWriteSync passes straight through (no temp nodes exist in WriteSync).
 	if w.cfg.Policy == PolicyWriteSync {
 		attr, err := w.Inner.SetAttr(ctx, ino, req)
-		if err != nil {
-			return inofs.Attr{}, err
-		}
 		w.mu.Lock()
 		w.recordInodeFlushCommitLocked(ino)
-		if attr.Ino != 0 && attr.Ino != ino {
+		if err == nil && attr.Ino != 0 && attr.Ino != ino {
 			w.recordInodeFlushCommitLocked(attr.Ino)
 		}
 		w.mu.Unlock()
+		if err != nil {
+			return inofs.Attr{}, err
+		}
 		return attr, nil
 	}
 	if w.isUnlinkedIno(ino) {
@@ -1924,6 +1924,9 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		w.mu.Unlock()
 		attr, err := w.Inner.SetAttr(ctx, resolved, req)
 		if err != nil {
+			w.mu.Lock()
+			w.recordInodeFlushCommitLocked(resolved)
+			w.mu.Unlock()
 			return inofs.Attr{}, err
 		}
 		w.mu.Lock()
@@ -1939,6 +1942,9 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 
 	attr, err := w.Inner.SetAttr(ctx, resolved, req)
 	if err != nil {
+		w.mu.Lock()
+		w.recordInodeFlushCommitLocked(resolved)
+		w.mu.Unlock()
 		return inofs.Attr{}, err
 	}
 	w.mu.Lock()
@@ -2882,7 +2888,7 @@ func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 	if w.cfg.Policy == PolicyWriteSync {
 		resolved := w.resolveIno(ino)
 		n, err := w.Inner.WriteAt(ctx, resolved, off, data)
-		if n > 0 {
+		if n > 0 || err != nil {
 			w.mu.Lock()
 			w.recordInodeFlushCommitLocked(resolved)
 			w.mu.Unlock()
@@ -3143,13 +3149,11 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		return inofs.ErrNotSup
 	}
 	if w.cfg.Policy == PolicyWriteSync {
-		if err := inofs.ForwardFallocate(ctx, w.Inner, ino, off, length, mode); err != nil {
-			return err
-		}
+		err := inofs.ForwardFallocate(ctx, w.Inner, ino, off, length, mode)
 		w.mu.Lock()
 		w.recordInodeFlushCommitLocked(ino)
 		w.mu.Unlock()
-		return nil
+		return err
 	}
 	if w.isUnlinkedIno(ino) {
 		return inofs.ErrNotFound
@@ -3195,13 +3199,11 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		w.mu.Unlock()
-		if err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode); err != nil {
-			return err
-		}
+		err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 		w.mu.Lock()
 		w.recordInodeFlushCommitLocked(resolved)
 		w.mu.Unlock()
-		return nil
+		return err
 	}
 
 	end := off + length
@@ -3242,13 +3244,11 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		w.mu.Unlock()
-		if err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode); err != nil {
-			return err
-		}
+		err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 		w.mu.Lock()
 		w.recordInodeFlushCommitLocked(resolved)
 		w.mu.Unlock()
-		return nil
+		return err
 	}
 
 	if mode&inofs.FallocKeepSize == 0 {
@@ -3281,13 +3281,11 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
 	w.mu.Unlock()
-	if err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode); err != nil {
-		return err
-	}
+	err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 	w.mu.Lock()
 	w.recordInodeFlushCommitLocked(resolved)
 	w.mu.Unlock()
-	return nil
+	return err
 }
 
 // ensureNodeStageRewritten guarantees that if ino has already materialized to

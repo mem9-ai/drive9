@@ -2097,6 +2097,7 @@ func (f *FS) copyFileRangeServer(
 				return 0, false, rerr
 			}
 		}
+		f.invalidateReadPlans(dstIno)
 		resp, cerr := f.cfg.Client.V2MetaCopyRange(ctx, client.V2MetaCopyRangeRequest{
 			View:                f.cfg.View,
 			SrcNodeID:           srcMeta.nodeID,

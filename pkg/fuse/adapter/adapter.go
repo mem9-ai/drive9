@@ -622,6 +622,7 @@ func (a *Adapter) notifyEntryLookupWithReceipt(parent, child uint64, name string
 func (a *Adapter) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name string, out *gofuse.EntryOut) gofuse.Status {
 	start := time.Now()
 	snapGen, snapReset, busy := a.snapshotDirMut(header.NodeId)
+	snapWriteSeq, snapWriteReset := a.snapshotInoWrite()
 	receipt := inofs.NewLookupPinReceipt()
 	defer receipt.ReleaseAll(a.pinner)
 	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, header), receipt)
@@ -639,6 +640,9 @@ func (a *Adapter) Lookup(cancel <-chan struct{}, header *gofuse.InHeader, name s
 	a.fillEntryOut(attr, out)
 	if !unchanged {
 		out.SetEntryTimeout(0)
+	}
+	if !a.inoWriteUnchanged(attr.Ino, snapWriteSeq, snapWriteReset) {
+		out.SetAttrTimeout(0)
 	}
 	a.notifyEntryLookupWithReceipt(header.NodeId, attr.Ino, name, receipt)
 	a.record("lookup", start, gofuse.OK, 0)
@@ -665,6 +669,7 @@ func (a *Adapter) Forget(nodeid, nlookup uint64) {
 
 func (a *Adapter) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofuse.AttrOut) gofuse.Status {
 	start := time.Now()
+	snapWriteSeq, snapWriteReset := a.snapshotInoWrite()
 	attr, err := a.fs.GetAttr(reqContextWithHeader(cancel, &input.InHeader), input.NodeId)
 	if err != nil {
 		st := readStatus(cancel, err)
@@ -672,6 +677,9 @@ func (a *Adapter) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *
 		return st
 	}
 	a.fillAttrOut(attr, out)
+	if !a.inoWriteUnchanged(input.NodeId, snapWriteSeq, snapWriteReset) {
+		out.SetTimeout(0)
+	}
 	a.record("getattr", start, gofuse.OK, 0)
 	return gofuse.OK
 }
@@ -929,6 +937,9 @@ func (a *Adapter) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name st
 	mode := (input.Mode &^ input.Umask) & 0o7777
 	attr, f, err := a.fs.Create(ctx, input.NodeId, name, mode, input.Flags)
 	if err != nil {
+		if int(input.Flags)&os.O_TRUNC != 0 && int(input.Flags)&os.O_EXCL == 0 {
+			a.resetInoWrites()
+		}
 		st := toStatus(err)
 		a.record("create", start, st, 0)
 		return st

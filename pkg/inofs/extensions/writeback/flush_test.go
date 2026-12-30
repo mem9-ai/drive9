@@ -33,7 +33,10 @@ type toctouHookFS struct {
 	onReadDir       func(ctx context.Context, ino uint64, callNum int, base func() ([]inofs.DirEntry, error)) ([]inofs.DirEntry, error)
 	onReadDirPage   func(ctx context.Context, ino uint64, cursor string, limit int, callNum int, base func() (inofs.DirPage, error)) (inofs.DirPage, error)
 	onCopyFileRange func(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64, base func() (int64, error)) (int64, error)
+	onSetAttr       func(ctx context.Context, ino uint64, req inofs.SetAttrRequest, base func() (inofs.Attr, error)) (inofs.Attr, error)
+	onFallocate     func(ctx context.Context, ino uint64, off, length int64, mode uint32, base func() error) error
 	onWriteAt       func(ctx context.Context, ino uint64, off int64, data []byte, base func() (int, error)) (int, error)
+	onWriteSegments func(ctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64, base func() (inofs.Attr, error)) (inofs.Attr, error)
 	onBeforeReadAt   func(ctx context.Context, ino uint64, off int64, dstLen int)
 	onAfterCreate    func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr)
 	onAfterCreateErr func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr) error
@@ -44,6 +47,7 @@ var (
 	_ inofs.Filesystem  = (*toctouHookFS)(nil)
 	_ inofs.DirStreamFS = (*toctouHookFS)(nil)
 	_ inofs.CopyRangeFS = (*toctouHookFS)(nil)
+	_ inofs.FallocateFS = (*toctouHookFS)(nil)
 	_ inofs.InodePinner = (*toctouHookFS)(nil)
 )
 
@@ -189,6 +193,32 @@ func (h *toctouHookFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff 
 	return base()
 }
 
+func (h *toctouHookFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+	h.mu.Lock()
+	fn := h.onSetAttr
+	h.mu.Unlock()
+	base := func() (inofs.Attr, error) {
+		return h.mem.SetAttr(ctx, ino, req)
+	}
+	if fn != nil {
+		return fn(ctx, ino, req, base)
+	}
+	return base()
+}
+
+func (h *toctouHookFS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
+	h.mu.Lock()
+	fn := h.onFallocate
+	h.mu.Unlock()
+	base := func() error {
+		return h.mem.Fallocate(ctx, ino, off, length, mode)
+	}
+	if fn != nil {
+		return fn(ctx, ino, off, length, mode, base)
+	}
+	return base()
+}
+
 func (h *toctouHookFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
 	h.mu.Lock()
 	fn := h.onBeforeReadAt
@@ -236,7 +266,16 @@ func (h *toctouHookFS) Create(ctx context.Context, parent uint64, name string, m
 }
 
 func (h *toctouHookFS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
-	return h.mem.WriteSegments(ctx, ino, segments, expectedSize)
+	h.mu.Lock()
+	fn := h.onWriteSegments
+	h.mu.Unlock()
+	base := func() (inofs.Attr, error) {
+		return h.mem.WriteSegments(ctx, ino, segments, expectedSize)
+	}
+	if fn != nil {
+		return fn(ctx, ino, segments, expectedSize, base)
+	}
+	return base()
 }
 
 func (h *toctouHookFS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
@@ -1616,6 +1655,303 @@ func TestPolicyWriteSyncWriteAtAdvancesFlushGenForMetadataReads(t *testing.T) {
 		}
 		if res.attr.Size != 0 {
 			t.Fatalf("GetAttr returned stale Size=%d after lost-reply Create(O_TRUNC), want 0", res.attr.Size)
+		}
+	})
+
+	t.Run("lost_reply_direct_mutations_retry_overlapping_getattr", func(t *testing.T) {
+		lostReplyErr := errors.New("simulated 502 lost reply after remote commit")
+		full54 := append(append([]byte{}, seed27...), append27...)
+
+		newCachedWB := func(t *testing.T, policy Policy) (*toctouHookFS, *FS) {
+			t.Helper()
+			hook := newToctouHookFS()
+			c := cache.New(hook, cache.Config{
+				Exclusive:       true,
+				AttrTTL:         time.Hour,
+				EntryTTL:        time.Hour,
+				DirTTL:          time.Hour,
+				BlockSize:       4096,
+				ReadaheadBlocks: -1,
+			})
+			t.Cleanup(func() { _ = c.Stop(context.Background()) })
+			wbCfg := Config{Policy: policy}
+			if policy == PolicyWriteBack {
+				wbCfg.SyncMode = SyncStrict
+				wbCfg.Exclusive = true
+				wbCfg.FlushInterval = time.Hour
+				wbCfg.StreamingChunkBytes = -1
+			}
+			wb, err := New(c, wbCfg)
+			if err != nil {
+				t.Fatalf("new writeback FS (%v): %v", policy, err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+			return hook, wb
+		}
+
+		for _, tc := range []struct {
+			name     string
+			policy   Policy
+			initData []byte
+			wantSize int64
+			wantMode uint32
+			mutate   func(t *testing.T, ctx context.Context, hook *toctouHookFS, wb *FS, targetIno uint64) error
+		}{
+			{
+				name:     "writesync_setattr_truncate_502",
+				policy:   PolicyWriteSync,
+				initData: full54,
+				wantSize: 0,
+				mutate: func(t *testing.T, ctx context.Context, hook *toctouHookFS, wb *FS, targetIno uint64) error {
+					hook.mu.Lock()
+					hook.onSetAttr = func(_ context.Context, ino uint64, req inofs.SetAttrRequest, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+						if ino == targetIno && req.Size != nil {
+							if _, err := base(); err != nil {
+								return inofs.Attr{}, err
+							}
+							return inofs.Attr{}, lostReplyErr
+						}
+						return base()
+					}
+					hook.mu.Unlock()
+					zero := int64(0)
+					_, err := wb.SetAttr(ctx, targetIno, inofs.SetAttrRequest{Size: &zero})
+					return err
+				},
+			},
+			{
+				name:     "closesync_setattr_truncate_502",
+				policy:   PolicyCloseSync,
+				initData: full54,
+				wantSize: 0,
+				mutate: func(t *testing.T, ctx context.Context, hook *toctouHookFS, wb *FS, targetIno uint64) error {
+					hook.mu.Lock()
+					hook.onSetAttr = func(_ context.Context, ino uint64, req inofs.SetAttrRequest, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+						if ino == targetIno && req.Size != nil {
+							if _, err := base(); err != nil {
+								return inofs.Attr{}, err
+							}
+							return inofs.Attr{}, lostReplyErr
+						}
+						return base()
+					}
+					hook.mu.Unlock()
+					zero := int64(0)
+					_, err := wb.SetAttr(ctx, targetIno, inofs.SetAttrRequest{Size: &zero})
+					return err
+				},
+			},
+			{
+				name:     "writeback_clean_setattr_mode_502",
+				policy:   PolicyWriteBack,
+				initData: full54,
+				wantSize: int64(len(full54)),
+				wantMode: 0o600,
+				mutate: func(t *testing.T, ctx context.Context, hook *toctouHookFS, wb *FS, targetIno uint64) error {
+					curAttr, err := hook.mem.GetAttr(ctx, targetIno)
+					if err != nil {
+						t.Fatalf("seed GetAttr: %v", err)
+					}
+					hook.mu.Lock()
+					hook.onSetAttr = func(_ context.Context, ino uint64, req inofs.SetAttrRequest, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+						if ino == targetIno && req.Mode != nil {
+							if _, err := base(); err != nil {
+								return inofs.Attr{}, err
+							}
+							return inofs.Attr{}, lostReplyErr
+						}
+						return base()
+					}
+					hook.mu.Unlock()
+					mode := uint32(0o600)
+					_, err = wb.SetAttr(ctx, targetIno, inofs.SetAttrRequest{Mode: &mode, ExpectedRevision: curAttr.Revision})
+					return err
+				},
+			},
+			{
+				name:     "writeback_clean_copyfilerange_502",
+				policy:   PolicyWriteBack,
+				initData: nil,
+				wantSize: int64(len(full54)),
+				mutate: func(t *testing.T, ctx context.Context, hook *toctouHookFS, wb *FS, targetIno uint64) error {
+					srcAttr, sf, err := hook.mem.Create(ctx, inofs.RootIno, "cfr_src_wb.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+					if err != nil {
+						t.Fatalf("seed src: %v", err)
+					}
+					if _, err := sf.WriteAt(ctx, 0, full54); err != nil {
+						t.Fatalf("write src: %v", err)
+					}
+					_ = sf.Release(ctx)
+
+					hook.mu.Lock()
+					hook.onCopyFileRange = func(_ context.Context, _ uint64, _ int64, dstIno uint64, _ int64, _ int64, base func() (int64, error)) (int64, error) {
+						if dstIno == targetIno {
+							if _, err := base(); err != nil {
+								return 0, err
+							}
+							return 0, lostReplyErr
+						}
+						return base()
+					}
+					hook.mu.Unlock()
+					_, err = wb.CopyFileRange(ctx, srcAttr.Ino, 0, targetIno, 0, int64(len(full54)))
+					return err
+				},
+			},
+			{
+				name:     "writesync_copyfilerange_502",
+				policy:   PolicyWriteSync,
+				initData: nil,
+				wantSize: int64(len(full54)),
+				mutate: func(t *testing.T, ctx context.Context, hook *toctouHookFS, wb *FS, targetIno uint64) error {
+					srcAttr, sf, err := hook.mem.Create(ctx, inofs.RootIno, "cfr_src_sync.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+					if err != nil {
+						t.Fatalf("seed src: %v", err)
+					}
+					if _, err := sf.WriteAt(ctx, 0, full54); err != nil {
+						t.Fatalf("write src: %v", err)
+					}
+					_ = sf.Release(ctx)
+
+					hook.mu.Lock()
+					hook.onCopyFileRange = func(_ context.Context, _ uint64, _ int64, dstIno uint64, _ int64, _ int64, base func() (int64, error)) (int64, error) {
+						if dstIno == targetIno {
+							if _, err := base(); err != nil {
+								return 0, err
+							}
+							return 0, lostReplyErr
+						}
+						return base()
+					}
+					hook.mu.Unlock()
+					_, err = wb.CopyFileRange(ctx, srcAttr.Ino, 0, targetIno, 0, int64(len(full54)))
+					return err
+				},
+			},
+			{
+				name:     "writesync_writeat_502",
+				policy:   PolicyWriteSync,
+				initData: seed27,
+				wantSize: int64(len(full54)),
+				mutate: func(t *testing.T, ctx context.Context, hook *toctouHookFS, wb *FS, targetIno uint64) error {
+					hook.mu.Lock()
+					hook.onWriteAt = func(_ context.Context, ino uint64, _ int64, _ []byte, base func() (int, error)) (int, error) {
+						if ino == targetIno {
+							if _, err := base(); err != nil {
+								return 0, err
+							}
+							return 0, lostReplyErr
+						}
+						return base()
+					}
+					hook.onWriteSegments = func(_ context.Context, ino uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+						if ino == targetIno {
+							if _, err := base(); err != nil {
+								return inofs.Attr{}, err
+							}
+							return inofs.Attr{}, lostReplyErr
+						}
+						return base()
+					}
+					hook.mu.Unlock()
+					_, err := wb.WriteAt(ctx, targetIno, int64(len(seed27)), append27)
+					return err
+				},
+			},
+			{
+				name:     "writesync_fallocate_502",
+				policy:   PolicyWriteSync,
+				initData: seed27,
+				wantSize: 100,
+				mutate: func(t *testing.T, ctx context.Context, hook *toctouHookFS, wb *FS, targetIno uint64) error {
+					hook.mu.Lock()
+					hook.onFallocate = func(_ context.Context, ino uint64, _, _ int64, _ uint32, base func() error) error {
+						if ino == targetIno {
+							if err := base(); err != nil {
+								return err
+							}
+							return lostReplyErr
+						}
+						return base()
+					}
+					hook.mu.Unlock()
+					return wb.Fallocate(ctx, targetIno, 0, 100, 0)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				hook, wb := newCachedWB(t, tc.policy)
+
+				attr0, f0, err := hook.mem.Create(ctx, inofs.RootIno, tc.name+".bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+				if err != nil {
+					t.Fatalf("seed create: %v", err)
+				}
+				if len(tc.initData) > 0 {
+					if _, err := f0.WriteAt(ctx, 0, tc.initData); err != nil {
+						t.Fatalf("seed write: %v", err)
+					}
+				}
+				_ = f0.Release(ctx)
+
+				staleCaptured := make(chan struct{})
+				mutDone := make(chan struct{})
+				var doneOnce sync.Once
+				unblock := func() { doneOnce.Do(func() { close(mutDone) }) }
+				t.Cleanup(unblock)
+
+				hook.mu.Lock()
+				hook.getAttrCalls[attr0.Ino] = 0
+				hook.onGetAttr = func(_ context.Context, ino uint64, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+					if ino != attr0.Ino || callNum != 1 {
+						return base()
+					}
+					staleAttr, gerr := base()
+					if gerr != nil {
+						return inofs.Attr{}, gerr
+					}
+					close(staleCaptured)
+					<-mutDone
+					return staleAttr, nil
+				}
+				hook.mu.Unlock()
+
+				type resT struct {
+					attr inofs.Attr
+					err  error
+				}
+				resCh := make(chan resT, 1)
+				go func() {
+					a, gerr := wb.GetAttr(ctx, attr0.Ino)
+					resCh <- resT{attr: a, err: gerr}
+				}()
+
+				<-staleCaptured
+				mutErr := tc.mutate(t, ctx, hook, wb, attr0.Ino)
+				if !errors.Is(mutErr, lostReplyErr) {
+					unblock()
+					t.Fatalf("%s mutate err = %v, want %v", tc.name, mutErr, lostReplyErr)
+				}
+				unblock()
+
+				res := <-resCh
+				if res.err != nil {
+					t.Fatalf("GetAttr failed: %v", res.err)
+				}
+				if res.attr.Size != tc.wantSize {
+					t.Fatalf("GetAttr returned stale Size=%d after lost-reply %s, want %d", res.attr.Size, tc.name, tc.wantSize)
+				}
+				if tc.wantMode != 0 && res.attr.Mode&0o777 != tc.wantMode {
+					t.Fatalf("GetAttr returned stale Mode=%#o after lost-reply %s, want %#o", res.attr.Mode&0o777, tc.name, tc.wantMode)
+				}
+				after, err := wb.GetAttr(ctx, attr0.Ino)
+				if err != nil || after.Size != tc.wantSize {
+					t.Fatalf("post-mutation GetAttr = (%+v, %v), want Size=%d", after, err, tc.wantSize)
+				}
+				if tc.wantMode != 0 && after.Mode&0o777 != tc.wantMode {
+					t.Fatalf("post-mutation GetAttr Mode=%#o, want %#o", after.Mode&0o777, tc.wantMode)
+				}
+			})
 		}
 	})
 }
