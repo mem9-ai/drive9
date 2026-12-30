@@ -11629,9 +11629,10 @@ func (h *bufferingHandle) commitReaderOptHook(
 	verifyCreate := func() (int64, error) {
 		return verifySelfLanding(ctx, w.opts.Client, rp, size, streamSum, create.created.Revision, create.created.ResourceID, &create.mode)
 	}
-	if create != nil && size > 0 && create.created.Revision > 0 && create.created.ModeApplied(remoteChmodMode(create.mode)) {
-		// If the buffer changed after a lost PUT reply, only the attempted
-		// image on the reserved inode can establish a new conditional base.
+	if create != nil && create.created.Revision > 0 && create.created.ModeApplied(remoteChmodMode(create.mode)) {
+		// If the buffer changed after a lost PUT reply (including a truncate
+		// to zero), only the attempted image on the reserved inode can
+		// establish a new conditional base.
 		if resID := create.created.ResourceID; resID != "" && create.sentValid && (size != create.sentSize || streamSum != create.sentSum) {
 			rev, err := verifySelfLanding(ctx, w.opts.Client, rp, create.sentSize, create.sentSum, create.created.Revision, resID, &create.mode)
 			if err != nil {
@@ -11641,13 +11642,19 @@ func (h *bufferingHandle) commitReaderOptHook(
 				h.mu.Lock()
 				h.baseRev, h.resourceID = rev, resID
 				h.isNew, h.create = false, nil
+				if h.modeSeq == create.seq {
+					h.pendingMode, h.hasPendingMode, h.retryMode = 0, false, false
+				}
 				h.mu.Unlock()
 				create = nil
+				emptyCreate = false
 				expectedRev = rev
 				ctx = client.WithExpectedResource(ctx, resID)
 			}
-		} else if rev, err := verifyCreate(); rev > 0 || errors.Is(err, client.ErrResourceMismatch) || errors.Is(err, client.ErrConflict) {
-			return rev, err
+		} else if size > 0 {
+			if rev, err := verifyCreate(); rev > 0 || errors.Is(err, client.ErrResourceMismatch) || errors.Is(err, client.ErrConflict) {
+				return rev, err
+			}
 		}
 	}
 	if create != nil {

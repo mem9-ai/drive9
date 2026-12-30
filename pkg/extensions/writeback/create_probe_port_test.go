@@ -3936,11 +3936,14 @@ func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 		{"server-upgrade", false, 1, nil},
 		{"setattr-retry", false, 2, client.ErrResourceMismatch},
 		{"legacy-after-chmod", true, 0, client.ErrResourceMismatch},
+		{"legacy-empty-0644-replacement", true, 0, client.ErrResourceMismatch},
+		{"legacy-empty-0600-replacement", true, 0, client.ErrResourceMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := testbackend.NewBackend()
 			rec := &methodRecorder{}
 			var setattrs atomic.Int32
+			legacyResumedPut := tc.name == "legacy-after-chmod" || tc.name == "legacy-empty-0644-replacement" || tc.name == "legacy-empty-0600-replacement"
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1/views/"+layerID)
 				switch {
@@ -3956,7 +3959,7 @@ func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 					if !tc.noID {
 						result["resource_id"] = b.ObjectID("/file")
 					}
-					if tc.name == "legacy-after-chmod" {
+					if legacyResumedPut {
 						result["mode"] = 0o600
 					}
 					_ = json.NewEncoder(w).Encode(result)
@@ -3971,7 +3974,7 @@ func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
-				case r.Method == http.MethodPut && tc.name == "legacy-after-chmod" && rec.count("PUT") == 1:
+				case r.Method == http.MethodPut && legacyResumedPut && rec.count("PUT") == 1:
 					w.WriteHeader(http.StatusServiceUnavailable)
 					return
 				}
@@ -3990,20 +3993,26 @@ func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 			entry := stageQueuedCreate(t, q, []byte("private"), false)
 			err := q.CommitNow(t.Context(), entry)
 			foreign := "" // Same revision and size, only the ID differs.
+			wantMode := uint32(0o644)
 			wantCreates, wantPuts, wantHeads := 1, 0, 0
-			switch tc.name {
-			case "setattr-retry":
+			switch {
+			case tc.name == "setattr-retry":
 				var me *client.V2MetaError
 				if !errors.As(err, &me) || me.StatusCode != http.StatusServiceUnavailable {
 					t.Fatalf("first commit = %v, want transient setattr failure", err)
 				}
-			case "legacy-after-chmod":
+			case legacyResumedPut:
 				var se *client.StatusError
 				if !errors.As(err, &se) || se.StatusCode != http.StatusServiceUnavailable {
 					t.Fatalf("first commit = %v, want transient PUT failure", err)
 				}
-				foreign = "foreign"
-				wantPuts, wantHeads = 1, 1
+				if tc.name == "legacy-after-chmod" {
+					foreign = "foreign"
+				}
+				if tc.name == "legacy-empty-0600-replacement" {
+					wantMode = 0o600
+				}
+				wantPuts, wantHeads = 1, 0
 			default:
 				if !errors.Is(err, syscall.EOPNOTSUPP) {
 					t.Fatalf("first commit = %v, want EOPNOTSUPP", err)
@@ -4025,11 +4034,14 @@ func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 				return
 			}
 			b.Seed("/file", []byte(foreign))
+			if wantMode != 0o644 {
+				b.SetNodeMode("/file", wantMode)
+			}
 			id := b.ObjectID("/file")
 			err = q.CommitNow(t.Context(), entry)
 			n, _ := b.Node("/file")
 			if !errors.Is(err, tc.wantErr) || !q.index.HasPending("/file") || !q.shadows.Has("/file") ||
-				n.ResourceID != id || n.Mode != 0o644 || string(n.Data) != foreign || setattrs.Load() != tc.wantSetattrs ||
+				n.ResourceID != id || n.Mode != wantMode || string(n.Data) != foreign || setattrs.Load() != tc.wantSetattrs ||
 				rec.count("CREATE") != wantCreates || rec.count("CHMOD") != 0 || rec.count("PUT") != wantPuts || rec.count("HEAD") != wantHeads {
 				t.Fatalf("retry = %v, replacement = %+v, setattrs = %d, requests = %v", err, n, setattrs.Load(), rec.snapshot())
 			}
@@ -4192,16 +4204,16 @@ func testReservedUploadLostAck(t *testing.T, path string) {
 	for _, tc := range []struct {
 		name      string
 		spill     bool
+		wantPuts  int
 		wantHeads int
 		wantErr   error
 	}{
-		{"landed", false, 2, nil},
-		{"legacy", false, 3, nil}, // Preflight plus both sides of the read-back.
-		{"legacy-mode-changed-during-read", false, 3, client.ErrConflict},
-		{"landed-spill", true, 2, nil},
-		{"same-size-edit", true, 1, client.ErrConflict},
-		{"replacement", false, 1, client.ErrConflict},
-		{"resource-mismatch", false, 0, client.ErrResourceMismatch},
+		{"landed", false, 2, 2, nil},
+		{"legacy-no-id", false, 1, 0, client.ErrResourceMismatch},
+		{"landed-spill", true, 2, 2, nil},
+		{"same-size-edit", true, 2, 1, client.ErrConflict},
+		{"replacement", false, 2, 1, client.ErrConflict},
+		{"resource-mismatch", false, 2, 0, client.ErrResourceMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := []byte("private")
@@ -4328,8 +4340,8 @@ func testReservedUploadLostAck(t *testing.T, path string) {
 			if path != "uploadOne" && !errors.Is(err, tc.wantErr) {
 				t.Fatalf("outcome = %v, want %v", err, tc.wantErr)
 			}
-			if rec.count("CREATE") != 1 || rec.count("PUT") != 2 || rec.count("HEAD") != tc.wantHeads {
-				t.Fatalf("want one create, two PUTs and %d HEADs, requests = %v", tc.wantHeads, rec.snapshot())
+			if rec.count("CREATE") != 1 || rec.count("PUT") != tc.wantPuts || rec.count("HEAD") != tc.wantHeads {
+				t.Fatalf("want one create, %d PUTs and %d HEADs, requests = %v", tc.wantPuts, tc.wantHeads, rec.snapshot())
 			}
 			if n.Rev <= 1 || !bytes.Equal(n.Data, wantData) || (n.ResourceID != id) != (tc.name == "replacement") {
 				t.Fatalf("unexpected remote file after retry: revision=%d id=%q size=%d", n.Rev, n.ResourceID, len(n.Data))
@@ -4943,13 +4955,17 @@ func checkSettledCreate(t *testing.T, h fs.Handle, rev int64, resourceID string)
 func TestCloseSyncLegacyCreateWithoutResourceID(t *testing.T) {
 	for _, tc := range []struct {
 		name, data  string
+		failFirst   bool
 		omitMode    bool
 		replacement []byte
+		replaceMode uint32
+		wantErr     error
 	}{
-		{"size=0", "", false, nil},
-		{"size=7", "private", false, nil},
-		{"missing-mode-empty-replacement", "private", true, nil},
-		{"missing-mode-nonempty", "private", true, []byte("foreign")},
+		{"size=0", "", false, false, nil, 0, nil},
+		{"size=7", "private", false, false, nil, 0, nil},
+		{"missing-mode-empty-replacement", "private", true, true, nil, 0o644, client.ErrConflict},
+		{"missing-mode-nonempty", "private", true, true, []byte("foreign"), 0o644, client.ErrConflict},
+		{"same-mode-empty-replacement", "private", true, false, nil, 0o600, client.ErrResourceMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := testbackend.NewBackend()
@@ -4972,7 +4988,7 @@ func TestCloseSyncLegacyCreateWithoutResourceID(t *testing.T) {
 					if n.Mode != 0o600 || r.Header.Get("X-Dat9-Expected-Revision") != "1" || len(r.Header.Values("X-Dat9-Expected-Resource")) != 0 {
 						t.Errorf("legacy PUT without private reservation or with wrong preconditions: mode=%o headers=%v", n.Mode, r.Header)
 					}
-					if tc.omitMode && rec.count("PUT") == 1 {
+					if tc.failFirst && rec.count("PUT") == 1 {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
@@ -4989,15 +5005,18 @@ func TestCloseSyncLegacyCreateWithoutResourceID(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tc.omitMode {
+			if tc.failFirst {
 				if err := h.Flush(ctx); err == nil || rec.count("PUT") != 1 {
 					t.Fatalf("first PUT = %v, requests = %v", err, rec.snapshot())
 				}
-				b.Seed("/file", tc.replacement) // Same revision, no mode or identity on HEAD.
+				b.Seed("/file", tc.replacement)
+				if tc.replaceMode != 0o644 {
+					b.SetNodeMode("/file", tc.replaceMode)
+				}
 				err := h.Flush(ctx)
 				_ = h.Release(ctx)
-				if n, _ := b.Node("/file"); !errors.Is(err, client.ErrConflict) || n.Mode != 0o644 || !bytes.Equal(n.Data, tc.replacement) || rec.count("PUT") != 1 || rec.count("CHMOD") != 0 {
-					t.Fatalf("retry = %v, file = %+v, requests = %v", err, n, rec.snapshot())
+				if n, _ := b.Node("/file"); !errors.Is(err, tc.wantErr) || n.Mode != tc.replaceMode || !bytes.Equal(n.Data, tc.replacement) || rec.count("PUT") != 1 || rec.count("CHMOD") != 0 {
+					t.Fatalf("retry = %v, want %v, file = %+v, requests = %v", err, tc.wantErr, n, rec.snapshot())
 				}
 				return
 			}
@@ -5031,6 +5050,8 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 		{"stale-head", nil, 2},
 		{"append-after-lost-put", nil, 2},
 		{"append-after-lost-put-foreign-edit", client.ErrConflict, 1},
+		{"truncate-zero-after-lost-put", nil, 2},
+		{"truncate-zero-after-lost-put-foreign-edit", client.ErrConflict, 1},
 		{"replacement", client.ErrResourceMismatch, 1},
 		{"missing-id", client.ErrResourceMismatch, 1},
 		{"replacement-during-read", client.ErrResourceMismatch, 1},
@@ -5056,7 +5077,7 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: n.Rev, ResourceID: n.ResourceID, Mode: &n.Mode})
 				case r.Method == http.MethodPut:
 					expected := int64(1)
-					if tc.name == "append-after-lost-put" && rec.count("PUT") == 2 {
+					if (tc.name == "append-after-lost-put" || tc.name == "truncate-zero-after-lost-put") && rec.count("PUT") == 2 {
 						expected = 2
 					}
 					if r.Header.Get("X-Dat9-Expected-Revision") != fmt.Sprint(expected) || r.Header.Get("X-Dat9-Expected-Resource") != reservedID {
@@ -5115,7 +5136,7 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 				n.ResourceID = "replacement"
 			case "missing-id":
 				n.ResourceID = ""
-			case "same-size-edit", "append-after-lost-put-foreign-edit":
+			case "same-size-edit", "append-after-lost-put-foreign-edit", "truncate-zero-after-lost-put-foreign-edit":
 				n.Data = []byte("foreign")
 			case "legacy-same-bytes-replacement":
 				n = testbackend.Node{Rev: 2, Mode: 0o644, Data: []byte(data)}
@@ -5123,8 +5144,14 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 			mu.Unlock()
 
 			wantRev := int64(2)
-			if strings.HasPrefix(tc.name, "append-after-lost-put") {
+			switch {
+			case strings.HasPrefix(tc.name, "append-after-lost-put"):
 				if err := h.Write(ctx, int64(len(data)), []byte("-more!")); err != nil {
+					t.Fatal(err)
+				}
+				wantRev = 3
+			case strings.HasPrefix(tc.name, "truncate-zero-after-lost-put"):
+				if err := writebackHandleOf(h).truncateLocal(ctx, 0); err != nil {
 					t.Fatal(err)
 				}
 				wantRev = 3
@@ -5154,7 +5181,10 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 			if tc.name == "append-after-lost-put" && (n.Rev != 3 || string(n.Data) != "private-more!") {
 				t.Errorf("appended file = %+v", n)
 			}
-			if tc.name == "append-after-lost-put-foreign-edit" && (n.Rev != 2 || string(n.Data) != "foreign") {
+			if tc.name == "truncate-zero-after-lost-put" && (n.Rev != 3 || len(n.Data) != 0) {
+				t.Errorf("truncated file = %+v", n)
+			}
+			if (tc.name == "append-after-lost-put-foreign-edit" || tc.name == "truncate-zero-after-lost-put-foreign-edit") && (n.Rev != 2 || string(n.Data) != "foreign") {
 				t.Errorf("foreign edit overwritten: %+v", n)
 			}
 		})

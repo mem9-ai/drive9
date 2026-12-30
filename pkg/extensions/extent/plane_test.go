@@ -4435,7 +4435,9 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 		{"sparse", sparse, sparse, 2, 1, nil},
 		{"appended-after-lost-patch", "data", "datamore", 3, 2, nil},
 		{"shrink-then-grow", padded, "\x00da\x00\x00\x00", 4, 3, nil},
+		{"truncate-zero-then-regrow", "data", "\x00\x00\x00\x00", 4, 3, nil},
 		{"edit-after-verification", "data", "edit", 3, 3, client.ErrConflict},
+		{"transient-after-verification", "data", "edit", 3, 2, client.ErrConflict},
 		{"replacement-during-read", padded, padded, 2, 1, client.ErrResourceMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4468,13 +4470,16 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			}
 			f.mu.Unlock()
 			switch tc.name {
-			case "appended-after-lost-patch", "edit-after-verification":
+			case "appended-after-lost-patch", "edit-after-verification", "transient-after-verification":
 				sum := sha256Hex([]byte("more"))
 				b.StageBlockForTest(sum, []byte("more"))
 				b.AddPendingForTest(ino, 0, 4, sum, 4, 8)
 			case "shrink-then-grow":
 				b.recordTruncate(ino, 3)
 				b.recordTruncate(ino, 6)
+			case "truncate-zero-then-regrow":
+				b.recordTruncate(ino, 0)
+				b.recordTruncate(ino, 4)
 			}
 			var read atomic.Bool
 			onRead := func(string, string, context.Context) {
@@ -4485,6 +4490,11 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 						f.afterHead = nil
 						f.createRev, f.extent[path] = 3, "edit"
 					})
+				case "transient-after-verification":
+					f.setAfterHead(func(string) {
+						f.afterHead = nil
+						f.failStatus.Store(http.StatusServiceUnavailable)
+					})
 				case "replacement-during-read":
 					f.mu.Lock()
 					f.ids["/tmp"] = "replacement"
@@ -4493,6 +4503,16 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			}
 			f.onGetObj.Store(&onRead)
 			err := b.FlushFile(ctx, ino)
+			if tc.name == "transient-after-verification" {
+				if err == nil || !read.Load() || !b.HasUncommitted(ino) {
+					t.Fatalf("transient follow-up = %v, read = %t, uncommitted = %t", err, read.Load(), b.HasUncommitted(ino))
+				}
+				f.failStatus.Store(0)
+				f.mu.Lock()
+				f.createRev, f.extent["/tmp"] = 3, "edit"
+				f.mu.Unlock()
+				err = b.FlushFile(ctx, ino)
+			}
 			if !errors.Is(err, tc.wantErr) || !read.Load() || b.HasUncommitted(ino) != (tc.wantErr != nil) {
 				t.Fatalf("retry = %v, read = %t, uncommitted = %t", err, read.Load(), b.HasUncommitted(ino))
 			}

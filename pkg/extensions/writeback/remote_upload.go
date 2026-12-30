@@ -163,19 +163,13 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 		}
 	}
 	if modeApplied {
+		if resumed && created.ResourceID == "" {
+			// Without an inode identity, a resumed upload cannot distinguish
+			// our empty reservation from a replacement at the same revision.
+			return client.ErrResourceMismatch
+		}
 		if resumed && empty {
 			return verifyEmptyReservation(ctx, c, path, *created)
-		}
-		if resumed && created.ResourceID == "" {
-			// A legacy PUT can overwrite a non-empty replacement at the
-			// same revision. A newer revision may be our own lost reply.
-			st, err := statReservation(ctx, c, path)
-			if err != nil {
-				return err
-			}
-			if st.Revision == created.Revision && st.Size != 0 {
-				return client.ErrResourceMismatch
-			}
 		}
 		return nil
 	}

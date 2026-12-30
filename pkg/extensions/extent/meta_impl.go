@@ -1437,10 +1437,8 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 			}
 		}
 		base, firstPatch = after, false
-		if len(pending) > 0 {
-			if err := b.applyTruncateFloor(ctx, ino, path, base, size); err != nil {
-				return 0, err
-			}
+		if err := b.applyTruncateFloor(ctx, ino, path, base, size); err != nil {
+			return 0, err
 		}
 	}
 	blocks, err := b.assemblePatchBlocks(ctx, path, pending)
@@ -1473,11 +1471,7 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 		return landedRev, nil
 	}
 	if !firstPatch && expRes != "" && b.isLayoutPending(ino) {
-		// A writer can race the follow-up PATCH after the final HEAD.
-		// Keep later flushes bound to the verified revision on conflict.
-		if errors.Is(err, client.ErrConflict) {
-			b.setVerifyBase(ino, base.Revision, expRes)
-		}
+		// Never rebase a reserved create's follow-up PATCH onto a newer HEAD.
 		return 0, err
 	}
 	if errors.Is(err, client.ErrResourceMismatch) {
@@ -1572,6 +1566,9 @@ func (b *Bridge) verifyReservedPatch(ctx context.Context, ino meta.Ino, path str
 		return nil, client.ErrConflict
 	}
 	b.recordLandedRevisionWithSize(ino, st.Revision, st.Size)
+	// Bind every follow-up retry (conflict, transient error, or cancel)
+	// to the verified revision before dropping the reservation.
+	b.setVerifyBase(ino, st.Revision, reserved.created.ResourceID)
 	b.mu.Lock()
 	delete(b.reservedCreate, ino)
 	b.mu.Unlock()
@@ -1598,6 +1595,9 @@ func (b *Bridge) applyTruncateFloor(ctx context.Context, ino meta.Ino, path stri
 	}
 	st.Revision = nextRev
 	st.Size = truncLow
+	if v, bounded := b.peekVerifyBase(ino); bounded {
+		b.setVerifyBase(ino, nextRev, v.resID)
+	}
 	b.mu.Lock()
 	if cur, ok := b.truncs[ino]; ok && cur == truncLow {
 		b.truncs[ino] = size
@@ -2005,6 +2005,10 @@ func (b *Bridge) flushTruncateOnly(ctx context.Context, ino meta.Ino, size int64
 		return err
 	}
 	if st.Size == size {
+		if bounded || b.isFreshCreate(ino) {
+			b.finishSparseCreate(ino, size, snapTruncSeq)
+			return nil
+		}
 		b.mu.Lock()
 		if b.truncSeq[ino] == snapTruncSeq {
 			delete(b.truncs, ino)
@@ -2017,6 +2021,10 @@ func (b *Bridge) flushTruncateOnly(ctx context.Context, ino meta.Ino, size int64
 	// and sparse grow without downloading existing content or synthesizing blocks.
 	if _, err := b.commitWithRetry(ctx, ino, path, nil, size, st); err != nil {
 		return err // marker retained: the truncate has NOT landed
+	}
+	if bounded || b.isFreshCreate(ino) {
+		b.finishSparseCreate(ino, size, snapTruncSeq)
+		return nil
 	}
 	b.mu.Lock()
 	if b.truncSeq[ino] == snapTruncSeq {
