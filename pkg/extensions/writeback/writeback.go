@@ -7938,6 +7938,10 @@ func (w *Writeback) pendingMetaTrack(path string) (*staging.WriteBackMeta, pendi
 // or rename has already changed the metadata generation.
 func (h *bufferingHandle) bindPendingImage(meta *staging.WriteBackMeta, track pendingGenSource) {
 	h.modeImage = stagedImageID{track, meta.ImageGen()}
+	if meta.HasMode {
+		// A mode copied on reopen is already part of this image.
+		h.modeAppliedImage = h.modeImage
+	}
 	if h.resourceID == "" {
 		h.resourceID = meta.ResourceID
 	}
@@ -10411,15 +10415,34 @@ func (w *Writeback) objLandedMutSeq(objGen uint64) uint64 {
 	return seq
 }
 
-// Until the first landing, a sibling may hold the only copy of a chmod,
-// including on a retry. For an existing inode only carry changes since the
-// snapshot, so a previously settled sibling mode cannot be replayed.
+// Before the first stage of a create, a sibling may hold the only copy of
+// a chmod. Once staged, the image also records chmods from closed handles.
 func (h *bufferingHandle) stageModeLocked() (uint32, bool, uint64) {
-	seq := h.w.mutEpoch.Load()
-	if h.isNew {
-		seq = h.modeSeq
+	prev := h.modeImage
+	if prev.gen == 0 && h.isNew {
+		return h.pendingMode, h.hasPendingMode, h.modeSeq
 	}
-	return h.pendingMode, h.hasPendingMode, seq
+	// setHandleMode edits the image before advancing the epoch. Take the
+	// cutoff first so bindStagedImage catches any chmod the read misses.
+	seq := h.w.mutEpoch.Load()
+	if prev.gen == 0 || h.hasPendingMode && h.modeAppliedImage != prev {
+		return h.pendingMode, h.hasPendingMode, seq
+	}
+	var meta *staging.WriteBackMeta
+	switch prev.source {
+	case pendingGenQueue:
+		meta, _ = h.w.opts.Staging.Pending.GetMeta(h.path)
+	case pendingGenCache:
+		meta, _ = h.w.wbCache.GetMeta(h.path)
+	}
+	if meta == nil || meta.ImageGen() != prev.gen || meta.Kind == staging.PendingConflict || meta.LayerClean || !meta.HasMode {
+		return h.pendingMode, h.hasPendingMode, seq
+	}
+	if h.hasPendingMode {
+		// A sibling may have superseded our applied mode. Keep retries in sync.
+		h.pendingMode = meta.Mode
+	}
+	return meta.Mode, true, seq
 }
 
 // Capture co-open handles before the mode snapshot. Even a sibling that
@@ -10479,6 +10502,11 @@ func (h *bufferingHandle) bindStagedImage(path string, id stagedImageID, snapsho
 			sameObject = resource == sib.resourceID
 		}
 		if sameObject && sib.path == path && !sib.unlinked {
+			// The replacement carries or supersedes modes applied to prev.
+			// Don't leave one looking unapplied if this sibling writes next.
+			if prev.gen != 0 && sib.modeAppliedImage == prev && sib.modeSeq <= snapshotSeq {
+				sib.pendingMode, sib.hasPendingMode = 0, false
+			}
 			sib.modeImage = id
 			if sib.hasPendingMode && sib.modeSeq > seq {
 				seq, mode = sib.modeSeq, sib.pendingMode

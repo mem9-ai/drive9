@@ -435,6 +435,144 @@ func TestFchmodDuringStaging(t *testing.T) {
 	}
 }
 
+func TestRestagePreservesSiblingChmod(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, second pendingGenSource
+		closeSibling  bool
+		olderWriter   bool
+		newFile       bool
+	}{
+		{name: "cache/open", first: pendingGenCache, second: pendingGenCache},
+		{name: "cache/closed", first: pendingGenCache, second: pendingGenCache, closeSibling: true},
+		{name: "cache/older-writer-mode", first: pendingGenCache, second: pendingGenCache, closeSibling: true, olderWriter: true},
+		{name: "queue", first: pendingGenQueue, second: pendingGenQueue},
+		{name: "cache-to-queue", first: pendingGenCache, second: pendingGenQueue},
+		{name: "cache/new-with-older-sibling", first: pendingGenCache, second: pendingGenCache, closeSibling: true, newFile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			const path = "/chmod-restage"
+			b := testbackend.NewBackend()
+			opts := Options{Policy: PolicyWriteBack, SyncMode: "interactive"}
+			if tc.first == pendingGenCache {
+				opts.WriteCacheDir = t.TempDir()
+			}
+			ch, wb := newUploadStack(t, b, opts)
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+			// Hold queued uploads before they acquire the lock needed to restage.
+			allowUpload := make(chan struct{})
+			resume := sync.OnceFunc(func() { close(allowUpload) })
+			defer resume()
+			wb.queue.PathLock = func(path string) func() {
+				<-allowUpload
+				return wb.pathLocks.lock(path)
+			}
+			staged := func(want pendingGenSource) *staging.WriteBackMeta {
+				t.Helper()
+				meta, track := wb.pendingMetaTrack(path)
+				if meta == nil || track != want {
+					t.Fatalf("expected staging on track %d, got track %d, meta %+v", want, track, meta)
+				}
+				return meta
+			}
+			chmod := func(fd fs.Handle, mode uint32) {
+				t.Helper()
+				if _, err := ch.Dispatch(ctx, &fs.Op{
+					Kind: fs.OpSetAttr, Path: path, Handle: fd, Size: -1, Mode: mode, HasMode: true,
+				}); err != nil {
+					t.Fatalf("fchmod(%04o): %v", mode, err)
+				}
+			}
+			release := func(fd fs.Handle) {
+				t.Helper()
+				h := writebackHandleOf(fd)
+				h.mu.Lock()
+				if h.hasPendingMode && h.pendingMode != 0o600 {
+					t.Errorf("stale pending mode %04o on close", h.pendingMode)
+				}
+				h.mu.Unlock()
+				if err := fd.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var writer fs.Handle
+			if tc.newFile {
+				writer = createModeFile(t, ch, path, 0o644)
+			} else {
+				b.Seed(path, []byte("v0"))
+				writer = openExisting(t, ch, path)
+			}
+			if err := writer.Write(ctx, 0, []byte("v1")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.olderWriter {
+				chmod(writer, 0o700)
+			}
+			if err := writer.Flush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			first := staged(tc.first)
+			var older fs.Handle
+			if tc.olderWriter {
+				if !first.HasMode || first.Mode != 0o700 {
+					t.Fatalf("first stage did not carry the writer's chmod: %+v", first)
+				}
+				// A writable reopen also copies the old mode from this image.
+				older = openAppend(t, ch, path)
+			}
+			if tc.newFile {
+				// The older descriptor stays open after the latest chmod's owner closes.
+				older = openRO(t, ch, path)
+				chmod(older, 0o700)
+			}
+			sibling := openRO(t, ch, path)
+			chmod(sibling, 0o600)
+			if m := staged(tc.first); m.ImageGen() != first.ImageGen() || !m.HasMode || m.Mode != 0o600 {
+				t.Fatalf("fchmod did not update the first image: %+v", m)
+			}
+			if tc.closeSibling {
+				release(sibling)
+			}
+
+			if err := writer.Write(ctx, 0, []byte("v2")); err != nil {
+				t.Fatal(err)
+			}
+			flush := writer.Flush
+			if tc.first != tc.second {
+				// Interactive fsync moves even a small cache image to the queue.
+				flush = writer.Sync
+			}
+			if err := flush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			second := staged(tc.second)
+			if tc.first == tc.second && second.ImageGen() == first.ImageGen() {
+				t.Fatal("second flush did not replace the first image")
+			}
+			if !second.HasMode || second.Mode != 0o600 {
+				t.Errorf("restaged mode = %+v, want 0600", second)
+			}
+			if !tc.closeSibling {
+				release(sibling)
+			}
+			if older != nil {
+				release(older)
+			}
+			release(writer)
+			resume()
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n, ok := b.Node(path); !ok || string(n.Data) != "v2" || n.Mode&0o777 != 0o600 {
+				t.Errorf("remote file = %+v, want data %q and mode 0600", n, "v2")
+			}
+		})
+	}
+}
+
 func TestChmodAfterStagedModeRetired(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
