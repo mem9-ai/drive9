@@ -186,85 +186,114 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 	if repo != "" {
 		remote += repo + ".git"
 	}
-	// Native credential fill applies all matching entries in file order.
-	// A single --get-urlmatch over the entire config would incorrectly
-	// prefer an earlier, more specific repository setting.
-	var scopes strings.Builder
-	key := "credential." + prefix + ".helper"
-	reset, found := false, false
+	// Native Git applies matching entries in file order. A reset clears
+	// helpers only. Username and useHttpPath retain their last matching value.
+	ownKey := "credential." + prefix + ".helper"
+	ownHelper := gitHelperCommand(exe, prefix)
+	started, found, conflict := false, false, false
+	username, pathFlag := "", ""
+	matches := make(map[string]bool)
 	for _, entry := range bytes.Split(data, []byte{0}) {
-		k, v, _ := strings.Cut(string(entry), "\n")
+		k, v, explicit := strings.Cut(string(entry), "\n")
 		if k == "" {
 			continue
 		}
-		if k == key && v == "" {
-			reset = true
-			found = false
+		if k == ownKey && v == "" && explicit {
+			started = true
+		}
+		if !started && strings.HasSuffix(k, ".helper") {
 			continue
 		}
-		if reset && k == key && v == gitHelperCommand(exe, prefix) {
-			found = true
-			continue
+		dot := strings.LastIndexByte(k, '.')
+		if dot < 0 {
+			return invalid
 		}
-		if !reset {
-			continue
-		}
-		// A later reset removes our helper. Disabling path matching
-		// prevents Git from sending the repository to the helper.
-		if strings.HasSuffix(k, ".username") {
-			if v == "drive9" {
+		section, field := k[:dot], k[dot+1:]
+		if section != "credential" && k != ownKey && section != "credential."+prefix {
+			scope := strings.TrimPrefix(section, "credential.")
+			// Helpers also receive store requests containing the issued username.
+			target := remote
+			if field == "helper" {
+				target = strings.Replace(remote, "https://", "https://drive9@", 1)
+			}
+			cacheKey := target + "\x00" + scope
+			match, ok := matches[cacheKey]
+			if !ok {
+				match, err = gitCredentialScopeMatches(scope, target)
+				if err != nil {
+					return invalid
+				}
+				matches[cacheKey] = match
+			}
+			if !match {
 				continue
 			}
-			k = strings.TrimSuffix(k, ".username") + ".helper"
 		}
-		if strings.HasSuffix(k, ".usehttppath") {
-			switch strings.ToLower(v) {
-			case "true", "yes", "on", "1":
-				continue
+		switch field {
+		case "username":
+			username = v
+		case "usehttppath":
+			pathFlag = v
+			if !explicit {
+				pathFlag = "true"
 			}
-			k = strings.TrimSuffix(k, ".usehttppath") + ".helper"
-		}
-		if k == "credential.helper" {
-			return invalid
-		}
-		scope := strings.TrimSuffix(strings.TrimPrefix(k, "credential."), ".helper")
-		if strings.ContainsAny(scope, "\r\n\t") {
-			return invalid
-		}
-		hasScheme := strings.Contains(scope, "://")
-		raw := scope
-		if !hasScheme {
-			raw = "https://" + scope
-		}
-		u, err := url.Parse(raw)
-		if err != nil || u.Scheme == "" || u.Opaque != "" || strings.ContainsAny(u.Path+u.User.Username(), "\x00\r\n") {
-			return invalid
-		}
-		if !hasScheme || u.Host == "" {
-			if partialGitScopeMatches(u, remote) {
+		case "helper":
+			switch {
+			case !explicit:
 				return invalid
+			case v == "":
+				found, conflict = false, false
+			case k == ownKey && v == ownHelper:
+				found = true
+			default:
+				conflict = true
 			}
-			continue
 		}
-		// Only copy the URL patterns, never the configured helper commands.
-		fmt.Fprintf(&scopes, "[credential %q]\nhelper = conflict\n", scope)
 	}
-	if !found {
-		return invalid
-	}
-	if scopes.Len() == 0 {
-		return nil
-	}
-	// Let Git normalize default ports, usernames and path components. Query
-	// only later scopes so a more specific earlier entry cannot hide a store.
-	remote = strings.Replace(remote, "https://", "https://drive9@", 1)
-	match := exec.Command("git", "config", "--file", "-", "--no-includes", "--get-urlmatch", "credential.helper", remote)
-	match.Stdin = io.MultiReader(strings.NewReader("[credential]\nhelper = clear\n"), strings.NewReader(scopes.String()))
-	result, err := match.Output()
-	if err != nil || strings.TrimSpace(string(result)) != "clear" {
+	if !found || conflict || !gitUsernameAllowed(username) || !gitPathEnabled(pathFlag) {
 		return invalid
 	}
 	return nil
+}
+
+func gitUsernameAllowed(username string) bool { return username == "" || username == "drive9" }
+
+func gitPathEnabled(value string) bool {
+	if value == "true" {
+		return true
+	}
+	// Delegate numeric values and Git's other boolean spellings to Git.
+	out, err := exec.Command("git", "config", "--file", "-", "--no-includes", "--type=bool", "--default="+value, "--get", "credential.usehttppath").Output()
+	return err == nil && string(out) == "true\n"
+}
+
+func gitCredentialScopeMatches(scope, remote string) (bool, error) {
+	if strings.ContainsAny(scope, "\r\n\t") {
+		return false, errors.New("invalid credential scope")
+	}
+	hasScheme := strings.Contains(scope, "://")
+	raw := scope
+	if !hasScheme {
+		raw = "https://" + scope
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Opaque != "" || strings.ContainsAny(u.Path+u.User.Username(), "\x00\r\n") {
+		return false, errors.New("invalid credential scope")
+	}
+	if !hasScheme || u.Host == "" {
+		if u.User != nil && !strings.HasPrefix(remote, "https://drive9@") {
+			return false, nil
+		}
+		return partialGitScopeMatches(u, strings.Replace(remote, "https://drive9@", "https://", 1)), nil
+	}
+	// Ask Git about one URL pattern at a time. Never pass helper commands.
+	cmd := exec.Command("git", "config", "--file", "-", "--no-includes", "--get-urlmatch", "credential.match", remote)
+	cmd.Stdin = strings.NewReader(fmt.Sprintf("[credential]\nmatch = no\n[credential %q]\nmatch = yes\n", scope))
+	out, err := cmd.Output()
+	if err != nil {
+		return false, err
+	}
+	return string(out) == "yes\n", nil
 }
 
 // git credential falls back to exact component comparison for partial
@@ -350,7 +379,7 @@ func (g gitAccess) fill(prefix string, r io.Reader, w io.Writer, check func(stri
 			return invalid
 		}
 	}
-	if scanner.Err() != nil || fields["protocol"] != "https" || "https://"+fields["host"] != g.origin || (fields["username"] != "" && fields["username"] != "drive9") {
+	if scanner.Err() != nil || fields["protocol"] != "https" || "https://"+fields["host"] != g.origin || !gitUsernameAllowed(fields["username"]) {
 		return invalid
 	}
 	path := fields["path"]

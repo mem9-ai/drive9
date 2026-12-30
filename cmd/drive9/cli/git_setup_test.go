@@ -158,7 +158,7 @@ func TestGitSetupScopedConfig(t *testing.T) {
 	err := os.WriteFile(exe, []byte(`#!/bin/sh
 [ "$1 $2 $3 $4" = "git credential https://example.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/ get" ] || exit 1
 input=$(cat)
-printf "%s\n" "$input" | grep -qx 'username=drive9' || exit 1
+printf "%s\n" "$input" | grep -Eq '^username=(drive9)?$' || exit 1
 printf "%s\n" "$input" | grep -qx 'path=git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/shop.git' || exit 1
 printf 'username=drive9\npassword=fake\n\n'
 `), 0700)
@@ -230,6 +230,60 @@ printf 'username=drive9\npassword=fake\n\n'
 	if err := checkGitHelperChain(d.Prefix, "shop", exe); err != nil {
 		t.Fatal(err)
 	}
+	for _, tc := range []struct {
+		field, first, last, override string
+		valid                        bool
+	}{
+		{"username", "alice", "drive9", d.Prefix, true},
+		{"username", "drive9", "alice", d.Prefix, false},
+		{"username", "alice", "drive9", "https://elsewhere.invalid/", false},
+		{"username", "", "", "", true},
+		{"useHttpPath", "false", "true", d.Prefix, true},
+		{"useHttpPath", "true", "false", d.Prefix, false},
+		{"useHttpPath", "false", "true", "https://elsewhere.invalid/", false},
+		{"useHttpPath", "2", "", "", true},
+		{"useHttpPath", "0", "", "", false},
+	} {
+		key := "credential." + tc.field
+		scoped := "credential." + tc.override + "." + tc.field
+		run("", "config", "--local", key, tc.first)
+		if tc.override != "" {
+			run("", "config", "--local", scoped, tc.last)
+		}
+		if err := checkGitHelperChain(d.Prefix, "shop", exe); (err == nil) != tc.valid {
+			t.Errorf("config %+v: %v", tc, err)
+		}
+		if tc.valid && !strings.Contains(run(in, "credential", "fill"), "password=fake") {
+			t.Errorf("native Git disagreed: %+v", tc)
+		}
+		if tc.override != "" {
+			run("", "config", "--local", "--unset", scoped)
+		}
+		run("", "config", "--local", "--unset", key)
+	}
+	for field, bad := range map[string]string{"username": "alice", "useHttpPath": "false"} {
+		scoped := "credential." + d.Prefix + "." + field
+		key := "credential." + field
+		good := "true"
+		if field == "username" {
+			good = "drive9"
+		}
+		run("", "config", "--local", scoped, good)
+		run("", "config", "--local", key, bad)
+		if checkGitHelperChain(d.Prefix, "shop", exe) == nil {
+			t.Errorf("later default ignored for %s", field)
+		}
+		run("", "config", "--local", "--unset", scoped)
+		run("", "config", "--local", "--unset", key)
+	}
+	run("", "config", "--local", "credential.helper", "store")
+	run("", "config", "--local", "--add", "credential.helper", "")
+	run("", "config", "--local", "--add", "credential."+d.Prefix+".helper", gitHelperCommand(exe, d.Prefix))
+	if err := checkGitHelperChain(d.Prefix, "shop", exe); err != nil {
+		t.Errorf("reset should discard store: %v", err)
+	}
+	run("", "config", "--local", "--unset-all", "credential.helper")
+	run("", "config", "--local", "--unset-all", "credential."+d.Prefix+".helper")
 	other := gitDiscovery{Space: "gabbbbbbbbbbbbb", Prefix: "https://example.invalid/git/gabbbbbbbbbbbbb/"}
 	if err := installGitHelper(other, exe); err != nil {
 		t.Fatal(err)

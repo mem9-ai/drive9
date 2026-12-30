@@ -12,7 +12,7 @@ Select your workspace with `drive9 ctx use <context>`, then run this once per en
 drive9 git setup --json
 ```
 
-Omit `--space` for the default space. To select another space on the same workspace, run `drive9 git setup --space team-a --json` with its alias or ID. Run setup once per space. Each gets a separate credential configuration and existing remotes stay unchanged. Use the returned prefix even when you selected an alias. Hosted Git requires the main filesystem view.
+Omit `--space` for the default space. To select another space on the same workspace, run `drive9 git setup --space team-a --json` with its alias or ID. If you have permission to create a space, setup can create an unknown alias during discovery. Check the spelling before running setup. Run setup once per space. Each gets a separate credential configuration and existing remotes stay unchanged. Use the returned prefix even when you selected an alias. Hosted Git requires the main filesystem view.
 
 On success, stdout contains only `space` and `remote_prefix`. The prefix ends in `/`. On failure, stop on the nonzero exit status and read stderr. Do not guess a region or construct a workspace ID from an API key.
 
@@ -25,7 +25,7 @@ Start with a commit on a named branch. Check `git remote -v` first. If `origin` 
 ```sh
 git remote add origin "${prefix}shop.git"
 git push -u origin HEAD
-git push
+git push origin HEAD
 ```
 
 To preserve an existing remote or upstream, choose an unused name such as `drive9` and omit `-u`.
@@ -35,7 +35,7 @@ git remote add drive9 "${prefix}shop.git"
 git push drive9 HEAD
 ```
 
-For a platform-provisioned working tree with tracking already set, just run `git push`. Creating a new repository requires creation permission. The first push should contain a single branch. A probe or dry run cannot provision a repository.
+For a platform-provisioned working tree, check the destination with `git remote -v` and name it explicitly when pushing. Creating a new repository requires creation permission. The first push should contain a single branch. A probe or dry run cannot provision a repository.
 
 ## Hand off to another agent
 
@@ -47,7 +47,7 @@ git -C handoff checkout --detach "$sha"
 test "$(git -C handoff rev-parse HEAD)" = "$sha"
 ```
 
-After a disconnect, set `remote` to the destination you pushed to (for example, `remote=drive9`) and `branch` to the destination branch. Compare `git ls-remote "$remote" "refs/heads/$branch"` with `git rev-parse HEAD` before retrying. Never force-push to recover an ambiguous result. If Apple Git 2.39.3 disconnects on a large push, retry with a newer Git client. On a 2 MiB test push, `git -c http.postBuffer=4194304 push "$remote" HEAD` also worked. This is a per-command workaround, not a repository size limit.
+After a disconnect, set `remote` to the destination you pushed to (for example, `remote=drive9`) and `branch` to the destination branch. Compare `git ls-remote "$remote" "refs/heads/$branch"` with `git rev-parse HEAD` before retrying. Never force-push to recover an ambiguous result. If Apple Git 2.39.3 disconnects on a large push, retry with a newer Git client. On a 2 MiB test push, `git -c http.postBuffer=4194304 push "$remote" "HEAD:refs/heads/$branch"` also worked. This is a per-command workaround, not a repository size limit.
 
 ## Credentials and troubleshooting
 
