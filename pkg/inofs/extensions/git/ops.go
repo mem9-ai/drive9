@@ -22,9 +22,8 @@ import (
 /* Core inofs.Filesystem Operations */
 
 func (g *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
-	// Without the local overlay, Lookup can precede any RoutesLocalCtx call.
-	if name == ".git" && g.cfg.IndexAbsentAtMount && !g.hasWorkspaces.Load() && g.maybeArmFromIndex(ctx) {
-		g.ensureLoaded(ctx)
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
+		return inofs.Attr{}, err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		if g.localRoot != "" && name != "." && name != ".." {
@@ -469,6 +468,9 @@ func (g *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 }
 
 func (g *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
+		return nil, err
+	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		if g.localRoot != "" {
 			if dirPath, ok := g.dirPathOf(ino); ok {
@@ -766,6 +768,9 @@ func (g *FS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 }
 
 func (g *FS) Create(ctx context.Context, parent uint64, name string, mode, flags uint32) (inofs.Attr, inofs.File, error) {
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
+		return inofs.Attr{}, nil, err
+	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		if g.localRoot != "" && name != "." && name != ".." {
 			if parentPath, ok := g.dirPathOf(parent); ok {
@@ -914,6 +919,9 @@ func (g *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 }
 
 func (g *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
+		return inofs.Attr{}, err
+	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		if g.localRoot != "" && name != "." && name != ".." {
 			if parentPath, ok := g.dirPathOf(parent); ok {
@@ -991,6 +999,9 @@ workspaceAware:
 }
 
 func (g *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
+		return inofs.Attr{}, err
+	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		if g.localRoot != "" && name != "." && name != ".." {
 			if parentPath, ok := g.dirPathOf(parent); ok {
@@ -1062,6 +1073,9 @@ workspaceAware:
 }
 
 func (g *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
+		return inofs.Attr{}, err
+	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) && !IsGitIno(newParent) {
 		return g.BaseFS.Link(ctx, ino, newParent, newName)
 	}
@@ -1084,6 +1098,9 @@ func (g *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 }
 
 func (g *FS) Unlink(ctx context.Context, parent uint64, name string) error {
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
+		return err
+	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		if g.localRoot != "" && name != "." && name != ".." {
 			if parentPath, ok := g.dirPathOf(parent); ok {
@@ -1168,6 +1185,9 @@ workspaceAware:
 }
 
 func (g *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
+		return err
+	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		if g.localRoot != "" && name != "." && name != ".." {
 			if parentPath, ok := g.dirPathOf(parent); ok {
@@ -1284,6 +1304,9 @@ workspaceAware:
 }
 
 func (g *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
+		return err
+	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(oldParent) && !IsGitIno(newParent) {
 		oldParentPath, hasOld := g.dirPathOf(oldParent)
 		newParentPath, hasNew := g.dirPathOf(newParent)
@@ -2521,6 +2544,9 @@ func (g *FS) RemoveXattr(ctx context.Context, ino uint64, name string) error {
 }
 
 func (g *FS) Mknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
+		return inofs.Attr{}, err
+	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		if g.localRoot != "" && name != "." && name != ".." {
 			if parentPath, ok := g.dirPathOf(parent); ok {
@@ -2781,6 +2807,9 @@ func (g *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dst
 }
 
 func (g *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
+		return inofs.DirPage{}, err
+	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
 		if g.localRoot != "" {
 			if dirPath, ok := g.dirPathOf(ino); ok {

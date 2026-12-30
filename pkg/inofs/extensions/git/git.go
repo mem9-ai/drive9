@@ -513,6 +513,9 @@ type FS struct {
 
 	// hasWorkspaces gates the zero-overhead fast path.
 	hasWorkspaces atomic.Bool
+	// bootstrapPending guards namespace routing until a fresh index miss
+	// or a fully loaded workspace list supersedes the bootstrap hint.
+	bootstrapPending atomic.Bool
 	// hasPendingRoots is true while at least one mount-local workspace root has
 	// been observed with a pre-registration pending marker and is not yet
 	// loaded in workspaces.
@@ -631,6 +634,7 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 		bgRestoreSem:  make(chan struct{}, 2),
 		blobCache:     make(map[string][]byte),
 	}
+	g.bootstrapPending.Store(cfg.IndexAbsentAtMount)
 	if g.localRoot != "" {
 		g.checkpoints = debounce.NewFlushDebouncer(cfg.CheckpointDebounce)
 	}
@@ -736,6 +740,9 @@ func (g *FS) RoutesLocal(viewPath string) bool {
 // workspaces immediately even while a pending marker remains present.
 func (g *FS) RoutesLocalCtx(ctx context.Context, viewPath string) bool {
 	if g == nil || !pathHasGitDirSegment(viewPath) {
+		return false
+	}
+	if err := g.resolveBootstrapIndex(ctx); err != nil {
 		return false
 	}
 	if !g.hasWorkspaces.Load() && g.localRoot == "" {
@@ -849,9 +856,9 @@ func (g *FS) Start(ctx context.Context) error {
 	g.mu.RLock()
 	armed := g.armed
 	g.mu.RUnlock()
-	// A workspace may have appeared between bootstrap and Start. Leave
-	// dormancy unconfirmed so RoutesLocalCtx checks the first .git path.
-	if !armed && !g.cfg.IndexAbsentAtMount {
+	// A workspace may have appeared between bootstrap and Start. Defer
+	// the probe only until the first operation that needs to route a name.
+	if !armed && !g.bootstrapPending.Load() {
 		armed = g.maybeArmFromIndex(probeCtx)
 	}
 	if armed {
@@ -872,15 +879,14 @@ func (g *FS) Start(ctx context.Context) error {
 				g.mu.RLock()
 				isArmed := g.armed
 				g.mu.RUnlock()
-				indexAdvanced := false
-				if isArmed {
-					indexAdvanced = g.maybeRescanRemoteIndex(tickCtx)
-				} else if g.cfg.IndexAbsentAtMount && g.maybeArmFromIndex(tickCtx) {
-					// Exclusive mounts may never get an SSE reset or a local marker.
-					g.ensureLoaded(tickCtx)
-				}
-				if isArmed && (localArmed || indexAdvanced || g.hasWorkspaces.Load()) {
-					g.refreshWorkspaces(tickCtx, localArmed || indexAdvanced)
+				if g.bootstrapPending.Load() {
+					// Also cover idle mounts without an SSE reset or local marker.
+					_ = g.resolveBootstrapIndex(tickCtx)
+				} else if isArmed {
+					indexAdvanced := g.maybeRescanRemoteIndex(tickCtx)
+					if localArmed || indexAdvanced || g.hasWorkspaces.Load() {
+						g.refreshWorkspaces(tickCtx, localArmed || indexAdvanced)
+					}
 				}
 				tickCancel()
 			}
@@ -1002,6 +1008,33 @@ func (g *FS) tryArmFromLocalSignals(bypassThrottle bool) bool {
 	return false
 }
 
+// resolveBootstrapIndex runs before a namespace operation can bypass the
+// workspace overlay. Serialize the probe with refreshes so concurrent first
+// requests all see the loaded trees, even if the index was already read.
+func (g *FS) resolveBootstrapIndex(ctx context.Context) error {
+	if !g.bootstrapPending.Load() {
+		return nil
+	}
+	return g.runForeground(ctx, func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, defaultStartProbeTimeout)
+		defer cancel()
+		g.ensureMu.Lock()
+		if g.bootstrapPending.Load() && g.maybeArmFromIndex(ctx) {
+			g.refreshWorkspacesLocked(ctx, false) // releases ensureMu
+		} else {
+			g.ensureMu.Unlock()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if g.bootstrapPending.Load() {
+			// An index or list failure is not proof that a base write is safe.
+			return inofs.ErrAgain
+		}
+		return nil
+	})
+}
+
 // maybeArmFromIndex probes the remote workspace index once while dormant: an
 // entry rooted under RemoteRoot arms discovery; an absent (404) or
 // root-empty index confirms dormancy so ordinary traffic emits zero
@@ -1049,6 +1082,7 @@ func (g *FS) maybeArmFromIndex(ctx context.Context) bool {
 	}
 	if !g.armed {
 		g.dormantConfirmed = true
+		g.bootstrapPending.Store(false)
 	}
 	return g.armed
 }
@@ -1340,9 +1374,17 @@ func (g *FS) refreshWorkspacesLocked(ctx context.Context, forced bool) {
 	}
 	g.mu.Unlock()
 
+	ready := true
 	for _, w := range ws {
 		g.loadRemoteOverlay(ctx, w)
 		g.refreshTree(ctx, w, forced)
+		if g.bootstrapPending.Load() {
+			// The first caller may have been canceled mid-refresh. Retry
+			// incomplete metadata before allowing lookups or mutations.
+			w.mu.RLock()
+			ready = ready && w.remoteOverlayLoaded && (w.headCommit == "" || w.treeLoaded == w.headCommit)
+			w.mu.RUnlock()
+		}
 	}
 
 	var invalidations []inofs.CacheEvent
@@ -1364,6 +1406,9 @@ func (g *FS) refreshWorkspacesLocked(ctx context.Context, forced bool) {
 	}
 
 	g.hasWorkspaces.Store(len(ws) > 0)
+	if ready {
+		g.bootstrapPending.Store(false)
+	}
 	g.ensureMu.Unlock()
 
 	for _, ev := range invalidations {

@@ -48,7 +48,7 @@ const (
 // Config configures the inode-native git workspace extension.
 type Config struct {
 	// IndexAbsentAtMount defers the synchronous startup probe until the
-	// first .git access or rescan. Only a fresh read can confirm dormancy.
+	// first namespace operation or rescan. Only a fresh read can confirm dormancy.
 	IndexAbsentAtMount bool
 	Client             *client.Client
 

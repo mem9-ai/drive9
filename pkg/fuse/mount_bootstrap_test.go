@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +25,10 @@ func TestMountBootstrapExplicitFsyncSingleRequest(t *testing.T) {
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		if r.Method == http.MethodHead && r.URL.Path == "/v1/fs"+client.GitWorkspaceIndexPath {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path != "/v1/mounts:bootstrap" || r.Method != "POST" {
 			t.Errorf("extra startup request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -55,12 +60,27 @@ func TestMountBootstrapExplicitFsyncSingleRequest(t *testing.T) {
 	if err := v2.StartErr(); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := v2.posix.ReadDir(t.Context(), inofs.RootIno)
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("startup requests=%d, want only bootstrap", got)
+	}
+	// Concurrent first lookups must share the deferred index check. A
+	// confirmed miss then leaves the seeded listing and attributes usable.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			attr, err := v2.git.Lookup(t.Context(), inofs.RootIno, "hello")
+			if err != nil || attr.Size != 5 {
+				t.Errorf("lookup=%+v err=%v", attr, err)
+			}
+		})
+	}
+	wg.Wait()
+	entries, err := v2.git.ReadDir(t.Context(), inofs.RootIno)
 	if err != nil || len(entries) != 1 || entries[0].Name != "hello" {
 		t.Fatalf("listing=%+v err=%v", entries, err)
 	}
-	attr, err := v2.posix.GetAttr(t.Context(), entries[0].Ino)
-	if err != nil || attr.Size != 5 || requests.Load() != 1 {
+	attr, err := v2.git.GetAttr(t.Context(), entries[0].Ino)
+	if err != nil || attr.Size != 5 || requests.Load() != 2 {
 		t.Fatalf("attr=%+v err=%v requests=%d", attr, err, requests.Load())
 	}
 }
