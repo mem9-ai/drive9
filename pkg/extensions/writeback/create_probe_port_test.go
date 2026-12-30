@@ -3486,8 +3486,13 @@ func TestDrainFlushRetargetDuringPausedCacheUploadSettlesUploadedPath(t *testing
 }
 
 func TestScopedExclusiveCreateAndChmod(t *testing.T) {
-	for _, policy := range []Policy{PolicyWriteBack, PolicyCloseSync, PolicyWriteSync} {
-		t.Run(policy.String(), func(t *testing.T) {
+	for _, opts := range []Options{
+		{Policy: PolicyWriteBack},
+		{Policy: PolicyWriteBack, Exclusive: true},
+		{Policy: PolicyCloseSync},
+		{Policy: PolicyWriteSync},
+	} {
+		t.Run(fmt.Sprintf("%s/exclusive=%t", opts.Policy, opts.Exclusive), func(t *testing.T) {
 			ctx := t.Context()
 			b := testbackend.NewBackend()
 			var chmods atomic.Int32
@@ -3498,7 +3503,7 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 				}
 				if r.URL.Query().Has("chmod") {
 					chmods.Add(1)
-					if r.URL.Path == "/v1/fs/private" {
+					if strings.HasPrefix(r.URL.Path, "/v1/fs/private") {
 						http.Error(w, "chmod denied", http.StatusForbidden)
 						return
 					}
@@ -3507,12 +3512,13 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 			}))
 			t.Cleanup(ts.Close)
 			cl := client.New(ts.URL, "")
-			wb, err := New(Options{Policy: policy, Client: cl})
+			opts.Client = cl
+			wb, err := New(opts)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
-			terminal, err := core.New(cl, core.Options{})
+			terminal, err := core.New(cl, core.Options{Exclusive: opts.Exclusive})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3520,7 +3526,18 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, path := range []string{"/private", "/temp", "/config.lock"} {
+			for _, tc := range []struct {
+				path string
+				data string
+				mode uint32
+			}{
+				{"/private", "", 0o600},
+				{"/private-written", "private", 0o600},
+				{"/temp", "edited", 0o644},
+				{"/config.lock", "", 0o755},
+			} {
+				path := tc.path
+				before := chmods.Load()
 				res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: path,
 					Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, Kernel: &gofuse.CreateIn{}, Mode: 0o600, HasMode: true})
 				if err != nil {
@@ -3529,17 +3546,13 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 				if n, ok := b.Node(path); !ok || n.Mode != 0o600 {
 					t.Fatalf("initial %s = %+v", path, n)
 				}
-				want := uint32(0o600)
-				if path != "/private" {
-					if path == "/config.lock" {
-						want = 0o755
-					} else {
-						if err := res.Handle.Write(ctx, 0, []byte("edited")); err != nil {
-							t.Fatal(err)
-						}
-						want = 0o644
+				if tc.data != "" {
+					if err := res.Handle.Write(ctx, 0, []byte(tc.data)); err != nil {
+						t.Fatal(err)
 					}
-					if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: path, Handle: res.Handle, HasMode: true, Mode: want, Size: -1}); err != nil {
+				}
+				if tc.mode != 0o600 {
+					if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: path, Handle: res.Handle, HasMode: true, Mode: tc.mode, Size: -1}); err != nil {
 						t.Fatalf("fchmod %s: %v", path, err)
 					}
 				}
@@ -3552,8 +3565,8 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 				if err := wb.Drain(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if path == "/private" && chmods.Load() != 0 {
-					t.Fatal("mktemp issued a chmod")
+				if tc.mode == 0o600 && chmods.Load() != before {
+					t.Fatalf("mktemp issued a chmod for %s", path)
 				}
 				if path == "/temp" {
 					b.Seed("/document", []byte("old"))
@@ -3562,8 +3575,8 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 					}
 					path = "/document"
 				}
-				if n, ok := b.Node(path); !ok || n.Mode != want || (path == "/document" && string(n.Data) != "edited") {
-					t.Fatalf("final %s = %+v, want mode %o", path, n, want)
+				if n, ok := b.Node(path); !ok || n.Mode != tc.mode || string(n.Data) != tc.data {
+					t.Fatalf("final %s = %+v, want mode %o and data %q", path, n, tc.mode, tc.data)
 				}
 			}
 		})

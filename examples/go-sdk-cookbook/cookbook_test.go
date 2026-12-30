@@ -98,6 +98,9 @@ func ExampleClient_filesystemCRUDAndMetadata() {
 
 	_, _ = c.CreateFile("/workspace/empty.txt")
 	_, _ = c.CreateFileCtx(ctx, "/workspace/empty-ctx.txt")
+	mode := uint32(0o600)
+	created, _ := c.CreateFileWithModeCtx(ctx, "/workspace/private.txt", drive9.ContentLayoutSingle, &mode)
+	_ = created.ModeApplied(mode)
 	// The identity echo is optional: a server that reports it lets a caller
 	// bind later writes to the object THIS create produced.
 	_, _, _ = c.CreateFileCreatedCtx(ctx, "/workspace/empty-created.txt")
@@ -1143,6 +1146,7 @@ var coveredClientMethods = map[string]bool{
 	"CreateFile":                             true,
 	"CreateFileCtx":                          true,
 	"CreateFileCreatedCtx":                   true,
+	"CreateFileWithModeCtx":                  true,
 	"CachedCompletionIdentitySupported":      true,
 	"WarmCompletionIdentity":                 true,
 	"CreateLayer":                            true,

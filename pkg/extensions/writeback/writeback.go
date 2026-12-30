@@ -1269,14 +1269,12 @@ func (w *Writeback) wasRecentlyPromoted(path string) bool {
 // probeExisting / EEXIST. Default multi-mount mode, O_SYNC/O_DSYNC opens, and
 // write-sync mounts always keep synchronous server arbitration.
 func (w *Writeback) canDeferExclusiveCreate(flags, mode uint32) bool {
-	// A deferred upload would need a separate chmod grant to set this mode.
-	if mode&0o7777 != 0o644 {
-		return false
-	}
 	if w == nil || !w.opts.Exclusive || w.opts.Policy == PolicyWriteSync || hasSyncOpenFlag(flags) {
 		return false
 	}
-	return true
+	// Without batch mode upload, keep non-default O_EXCL creates synchronous so
+	// creation-time mode can be applied atomically without a follow-up chmod.
+	return mode&posixPermissionModeMask == defaultRegularFileMode || w.opts.Client.CachedBatchWriteModeSupported()
 }
 
 // SetMemoryBudget wires the process-wide memory budget the handle write
@@ -3272,21 +3270,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			}
 			return res, nil
 		}
-		// v1 createInputMode: a create mode other than the server default
-		// (0644) rides as a pending chmod from birth, so the commit boundary
-		// publishes it. The full 0o7777 range keeps SUID/SGID at create
-		// (chmod/12: 04777); the kernel's killpriv clears them on write.
-		// Mode 0 is a legitimate create (open/26) — never coerce it locally,
-		// and unlike an EXPLICIT chmod(000) it means "no create-mode
-		// override": the remote keeps its server default (v1), while an
-		// explicit zero-mode SetAttr still publishes (applyPendingMode keys
-		// on the presence bit alone).
-		mode := op.Mode & 0o7777
+		// Carry non-default permissions through staging, including an explicit
+		// 0000. Synthesized creates with no mode keep the server default.
+		mode := op.Mode & posixPermissionModeMask
 		h := &bufferingHandle{w: w, path: op.Path, flags: op.Flags, isNew: true, baseRev: 0,
 			objGen:      w.nextObjGen.Add(1),
 			landedEpoch: probeEpoch,
 			forceSync:   hasSyncOpenFlag(op.Flags)}
-		if mode != 0o644 && mode != 0 {
+		if mode != defaultRegularFileMode && (mode != 0 || op.HasMode) {
 			h.pendingMode = mode
 			h.hasPendingMode = true
 		}
