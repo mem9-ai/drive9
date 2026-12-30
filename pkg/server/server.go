@@ -2658,12 +2658,9 @@ func (s *Server) handleWrite(w http.ResponseWriter, r *http.Request, path string
 		// and the caller declared none either. Two things go wrong if that is read anyway —
 		// the 413 check below compares -1 against the limit and passes, and the large-file
 		// branch is skipped, so the whole body is buffered in memory before its size is
-		// known. Require the length up front instead, with the answer fs already gives for a
-		// length-less body: handleAppendLog refuses r.ContentLength < 0 as a 400
-		// ("Content-Length is required", fs/pkg/server/server.go:4187; the same rule stated as
-		// "Content-Length or X-Dat9-Content-Length is required" at :3764). A policy is needed
-		// here and there is no 411 precedent in fs to copy, so the code the sibling path uses
-		// wins over inventing a new status this service never returned.
+		// known. Require the length up front instead, returning 400
+		// ("Content-Length or X-Dat9-Content-Length is required") consistently with
+		// the upstream fs server's policy (there is no 411 precedent in fs to copy).
 		logger.Warn(r.Context(), "server_event", eventFields(r.Context(), "write_missing_length", "path", path)...)
 		metricEvent(r.Context(), "fs_write", "result", "error")
 		errJSON(w, http.StatusBadRequest, "Content-Length or X-Dat9-Content-Length is required")

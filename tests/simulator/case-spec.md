@@ -99,7 +99,7 @@ window [--expect C] [--timeout D] -- <payload…>
 ```
 
 - **Anchors** (specify exactly one):
-  - `--pattern P [--count N]`: matches HTTP requests through the proxy (`N` defaults to `1`). `P` may be `"<METHOD> <PATH>"` (e.g. `'PUT /v1/fs/'`, `'PUT|POST /v1/uploads/*'`), `"* <PATH>"`, or a path prefix/glob `"/s3/*"`. Note: the built-in server routes presigned V1/V2/extent `/s3/*` and `/v1/uploads/*` URLs through the proxy `Host` automatically, so wire faults cover both metadata and presigned data-plane traffic.
+  - `--pattern P [--count N]`: matches HTTP requests through the proxy (`N` defaults to `1`). `P` may be a single clause or a comma-separated list of clauses (matching if any non-empty trimmed clause matches), where each clause is `"<METHOD> <PATH>"` (e.g. `'PUT /v1/fs/'`, `'PUT|POST /v1/uploads/*'`, `'PUT,POST /v2/meta/commit-write,POST /v2/meta/alloc-write'`), `"* <PATH>"`, a method list (`'PUT|POST'`), or a path prefix/glob `"/s3/*"`. Note: the built-in server routes presigned V1/V2/extent `/s3/*` and `/v1/uploads/*` URLs through the proxy `Host` automatically, and the proxy rewrites external presigned upload URLs from `/v1/uploads*`, `/v2/uploads*`, `/v2/meta/alloc-write*`, and `PATCH /v1/fs/*`, so wire faults cover both metadata and presigned data-plane traffic.
   - `--phase mount`: fires only while `Runner::mount` is actively mounting/remounting.
   - `--after D`: fires `D` after `arm <name>`.
 - **Lifetime**: every armed fault MUST be bounded by `--hold D` or an explicit `disarm <name>` (enforced by `validate`).

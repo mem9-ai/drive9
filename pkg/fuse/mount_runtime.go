@@ -12,7 +12,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mem9-ai/drive9/pkg/client"
-	"github.com/mem9-ai/drive9/pkg/extensions/appendlog"
 	"github.com/mem9-ai/drive9/pkg/extensions/cache"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
 	"github.com/mem9-ai/drive9/pkg/extensions/extent"
@@ -35,6 +34,7 @@ type mountRuntime struct {
 	binding    mountstate.SwitchBinding
 	layerLease *layerMountBinding
 	fs         *FS
+	rfs        runtimeFS
 	readCache  *cache.Cache
 	writeback  *writeback.Writeback
 	extent     *extent.Handler
@@ -42,6 +42,42 @@ type mountRuntime struct {
 	syncMode   string
 	policy     writeback.Policy
 	stopped    bool
+}
+
+func (r *mountRuntime) runtimeFS() runtimeFS {
+	if r == nil {
+		return nil
+	}
+	if !isNilRuntimeFS(r.rfs) {
+		return r.rfs
+	}
+	if r.fs != nil {
+		return r.fs
+	}
+	return nil
+}
+
+func (r *mountRuntime) queueStats() *perf.QueueStats {
+	rfs := r.runtimeFS()
+	if rfs == nil {
+		return nil
+	}
+	stats := rfs.QueueStats()
+	if stats == nil {
+		stats = &perf.QueueStats{
+			OpenFileHandles:      rfs.HandleCount(),
+			OpenDirectoryHandles: rfs.DirCount(),
+		}
+	}
+	if r.writeback != nil {
+		if q := r.writeback.Queue(); q != nil {
+			stats.CommitPending = q.Pending()
+			_, stats.CommitPendingBytes = q.PendingStats()
+		}
+		stats.UploaderQueued, stats.UploaderInFlight = r.writeback.UploaderSnapshot()
+		stats.DirtyInodes = r.writeback.DirtyHandleCount()
+	}
+	return stats
 }
 
 func (r *mountRuntime) closeStaging() {
@@ -61,14 +97,10 @@ func (r *mountRuntime) stop(ctx context.Context) error {
 	if r.stopped {
 		return nil
 	}
-	if r.fs != nil {
-		if err := r.fs.chain.Stop(ctx); err != nil {
+	if rfs := r.runtimeFS(); rfs != nil {
+		if err := rfs.Stop(ctx); err != nil {
 			return err
 		}
-		if err := r.fs.notifications.wait(ctx); err != nil {
-			return err
-		}
-		r.fs.inodes.ReleaseMemoryBudget()
 	}
 	r.closeStaging()
 	r.stopped = true
@@ -122,6 +154,13 @@ func buildViewRuntime(
 	sharedCounters *perf.Counters,
 	sharedExtent **extent.Engine,
 ) (_ *mountRuntime, retErr error) {
+	startup := cfg.startupState()
+	readOnly := startup.readOnly.Active()
+	localCfg := cfg
+	localCfg.startup = startup
+	localCfg.ReadOnly = readOnly
+	binding.ReadOnly = readOnly
+
 	extOrder, err := parseExtensionOrder(cfg.Extensions)
 	if err != nil {
 		return nil, err
@@ -133,10 +172,11 @@ func buildViewRuntime(
 	for _, name := range extOrder {
 		wantExt[name] = true
 	}
-	localCfg := cfg
 	localCfg.RemoteRoot = remoteRoot
-	applyExtentCapabilityGate(&localCfg, cl, wantExt)
-	built := map[string]fs.Handler{}
+	viewLocalRoot, err := mountstate.ViewLocalRoot(localCfg.LocalRoot, binding)
+	if err != nil {
+		return nil, err
+	}
 
 	cacheBase := localCfg.CacheDir
 	if cacheBase == "" {
@@ -151,10 +191,31 @@ func buildViewRuntime(
 			return nil, err
 		}
 	}
-	viewLocalRoot, err := mountstate.ViewLocalRoot(localCfg.LocalRoot, binding)
+
+	caps, useV2, err := resolveV2Startup(context.Background(), localCfg, cl, remoteRoot, cacheBase, mountHash, binding)
 	if err != nil {
 		return nil, err
 	}
+	if useV2 {
+		return buildV2MainRuntime(
+			localCfg,
+			cl,
+			remoteRoot,
+			actorID,
+			viewLocalRoot,
+			cacheBase,
+			mountHash,
+			readCacheHash,
+			binding,
+			caps,
+			memoryBudget,
+			sharedCounters,
+			startup.readOnly,
+		)
+	}
+
+	applyExtentCapabilityGate(&localCfg, cl, wantExt)
+	built := map[string]fs.Handler{}
 
 	var coreExt *core.Core
 	if wantExt["core"] {
@@ -373,23 +434,6 @@ func buildViewRuntime(
 		}
 	}
 
-	var appendExt *appendlog.AppendLog
-	if wantExt["appendlog"] && len(localCfg.AppendLogPatterns) > 0 && binding.LayerID == "" {
-		var aerr error
-		appendExt, aerr = appendlog.New(appendlog.Options{
-			Patterns:   localCfg.AppendLogPatterns,
-			Client:     cl,
-			RemoteRoot: remoteRoot,
-			Events:     bus,
-			TempDir:    appendLogSnapshotDir(cacheBase, mountHash),
-			SyncPolicy: string(localCfg.WritePolicy),
-		})
-		if aerr != nil {
-			return nil, fmt.Errorf("fuse: appendlog extension: %w", aerr)
-		}
-		built["appendlog"] = appendExt
-	}
-
 	if wantExt["specials"] {
 		specialsExt, sperr := specials.New(specials.Options{Events: bus})
 		if sperr != nil {
@@ -453,9 +497,6 @@ func buildViewRuntime(
 		extentPlane.SetNamespaceWaiter(wb.WaitAsyncNamespacePath)
 		extentPlane.SetTombstoneClearer(wb.ClearAsyncNamespaceTombstone)
 	}
-	if appendExt != nil && wb != nil {
-		appendExt.SetNamespaceWaiter(wb.WaitAsyncNamespacePath)
-	}
 	if extentPlane != nil && classicCacheEnabled {
 		if coreExt != nil {
 			coreExt.SetStatObserver(extentPlane.ClassicEpoch, extentPlane.ObserveRemoteStat)
@@ -470,13 +511,6 @@ func buildViewRuntime(
 			}
 			wb.SetClassicTargetChecker(extentPlane.IsKnownClassic)
 		}
-	}
-	if wb != nil && len(localCfg.AppendLogPatterns) > 0 {
-		// Append-log targets must never be overwritten via classic PUT during
-		// exclusive-mode rename coalescing (both with and without extentPlane),
-		// even when recently written or landed locally.
-		matcher := appendlog.NewAppendLogMatcher(localCfg.AppendLogPatterns)
-		wb.SetDisallowClassicOverwrite(matcher.Matches)
 	}
 	var sseExt *sse.SSE
 	// Exclusive single-mount mode assumes no concurrent external writers, so
@@ -594,6 +628,7 @@ func buildViewRuntime(
 		binding:    binding,
 		layerLease: layerLease,
 		fs:         f,
+		rfs:        f,
 		readCache:  readCache,
 		writeback:  wb,
 		extent:     extentPlane,

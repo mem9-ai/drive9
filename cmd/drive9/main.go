@@ -18,7 +18,7 @@
 //	git     git-aware drive9 workflows
 //	region list provisioning regions
 //	profile show mount profile configuration
-//	exec    run a command in a sandbox with the workspace mounted at /workspace
+//	exec    run a command remotely with the workspace at /workspace
 //	mount   mount drive9 as a local filesystem, or mount vault secrets
 //	umount  unmount a drive9 local mount
 //	mcp     run a stdio Model Context Protocol (MCP) server for AI agents
@@ -29,6 +29,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"runtime/pprof"
 	"strings"
@@ -387,6 +388,12 @@ func runFS(args []string) {
 	if topLayerRef != "" && sub == "layer" {
 		fatal("fs layer", fmt.Errorf("--layer cannot be combined with 'drive9 fs layer' control commands"))
 	}
+	if topLayerRef != "" && (sub == "bind" || sub == "binding" || sub == "unbind") {
+		fatal("fs "+sub, fmt.Errorf("--layer cannot be combined with 'drive9 fs %s' control commands; switch to the main view first", sub))
+	}
+	if (sub == "bind" || sub == "binding" || sub == "unbind") && hasLayerViewFlag(rest) {
+		fatal("fs "+sub, fmt.Errorf("--layer and --fence cannot be combined with 'drive9 fs %s'; switch to the main view first", sub))
+	}
 
 	// Only commands that may upload pay the /v1/status warm RTT. Read-only
 	// commands (cat/ls/stat/tasks/rm/grep/find) and namespace-only writes (mv,
@@ -444,6 +451,8 @@ func runFS(args []string) {
 		err = cli.Archive(c, rest)
 	case "layer":
 		err = cli.Layer(c, rest)
+	case "bind", "binding", "unbind":
+		err = cli.FSBinding(sub, rest)
 	case "-h", "-help", "--help", "help":
 		fsUsage(0)
 	default:
@@ -453,6 +462,18 @@ func runFS(args []string) {
 	if err != nil {
 		fatal("fs "+sub, err)
 	}
+}
+
+func hasLayerViewFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--layer" || arg == "--fence" || strings.HasPrefix(arg, "--layer=") || strings.HasPrefix(arg, "--fence=") {
+			return true
+		}
+	}
+	return false
 }
 
 func fatal(cmd string, err error) {
@@ -472,7 +493,16 @@ func fatal(cmd string, err error) {
 		return
 	}
 	msg := err.Error()
-	if strings.Contains(strings.ToLower(msg), "usage quota") {
+	quota := strings.Contains(strings.ToLower(msg), "usage quota")
+	if cmd == "exec" {
+		// Stream diagnostics can mention quota without proving the command was refused.
+		start, ok := err.(*client.RuntimeStartError)
+		quota = quota && ok && start.StatusCode != nil && *start.StatusCode == http.StatusPaymentRequired
+		if ok && start.ExecutionID != "" && !strings.HasSuffix(msg, "("+start.ExecutionID+")") {
+			msg += " (" + start.ExecutionID + ")"
+		}
+	}
+	if quota {
 		if m := cli.QuotaExceededMessageForCurrentContext(); m != "" {
 			msg = m
 		}
@@ -527,8 +557,8 @@ func usage(code int) {
 			"                         restore a drive9 pack archive to a local overlay\n"+
 			"  profile show [profile]\n"+
 			"                         print mount profile configuration\n"+
-			"  exec [flags] [--] command [arg...] | 'shell line'\n"+
-			"                         run a command in a sandbox with the workspace at /workspace\n"+
+			"  exec [--sandbox PROVIDER] [--deps ID] [flags] [--] command [arg...] | 'shell line'\n"+
+			"                         run remotely with the workspace at /workspace (deps: Main, AgentCore only)\n"+
 			"  mount [flags] [:/remote|s3://bucket/prefix/|gs://bucket/prefix/|az://container/prefix/] <mountpoint>\n"+
 			"                         mount drive9 or an object prefix (background FUSE by default)\n"+
 			"  mount drain [--timeout duration] [--json] <mountpoint>\n"+
@@ -619,6 +649,12 @@ commands:
     --stdout             write archive to stdout (pipe-friendly)
     --flat               strip directory hierarchy; archive basenames only
     --output <path>      output file path
+  bind --mount <mountpoint> --fs-id ID --path <path> [--json]
+                       bind one read-only Published FS into a main FUSE mount
+  binding --mount <mountpoint> [--json]
+                       show the Published FS bound to a main FUSE mount
+  unbind --mount <mountpoint> --path <path> [--expected-fs-id ID] [--json]
+                       remove a Published FS binding from a main FUSE mount
   layer <command>      manage filesystem layers
     create [flags] <base-root>
     ls [--after ID] [--limit N] [--json]

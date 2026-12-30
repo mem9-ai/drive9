@@ -1605,7 +1605,20 @@ func (e *engineHandle) Sync(ctx context.Context) error {
 		}
 		return err
 	}
-	return e.plane.opts.Engine.Bridge.MaterializeEmpty(ctx, e.ino)
+	if err := e.plane.opts.Engine.Bridge.MaterializeEmpty(ctx, e.ino); err != nil {
+		return err
+	}
+	if e.plane.waitNamespace != nil {
+		e.plane.mu.Lock()
+		syncPath := e.path
+		e.plane.mu.Unlock()
+		if syncPath != "" {
+			if err := e.plane.waitNamespace(ctx, syncPath); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (e *engineHandle) Flush(ctx context.Context) error {

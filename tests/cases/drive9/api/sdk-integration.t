@@ -43,7 +43,7 @@ fi
 have_toolchain() {
     case "$1" in
         go) command -v go >/dev/null 2>&1 ;;
-        ts) command -v node >/dev/null 2>&1 && { command -v npx >/dev/null 2>&1 || command -v pnpm >/dev/null 2>&1; } ;;
+        ts) command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && command -v npx >/dev/null 2>&1 ;;
         rs) command -v cargo >/dev/null 2>&1 ;;
         py) command -v python3 >/dev/null 2>&1 ;;
         kt) command -v gradle >/dev/null 2>&1 ;;
@@ -101,11 +101,11 @@ for sdk in $SELECTED_SDKS; do
                 set +e
                 cd "$REPO_ROOT/clients/drive9-js" || { echo 1 > "$RC_FILE"; exit 1; }
                 if [ ! -d node_modules ]; then
-                    if command -v pnpm >/dev/null 2>&1; then
-                        pnpm install --frozen-lockfile || pnpm install
-                    else
-                        npm install
-                    fi
+                    # npm 10 needs legacy resolution for the Vitest 4 optional Vite peer set.
+                    case "$(npm -v)" in
+                        10.*) npm install --legacy-peer-deps ;;
+                        *) npm install ;;
+                    esac || { rc=$?; echo "$rc" > "$RC_FILE"; exit "$rc"; }
                 fi
                 npx vitest run tests/integration.test.ts tests/just-bash.integration.test.ts
                 rc=$?

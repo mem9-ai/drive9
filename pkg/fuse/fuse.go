@@ -150,7 +150,11 @@ type FS struct {
 	// not when event-stream continuity is lost and caches need revalidation.
 	readViewGen atomic.Uint64
 	viewMu      sync.RWMutex
-	pathLocks   *lockTable
+	// modeRevertMu serializes async-chmod revert callbacks against FS.SetAttr's
+	// per-inode modeRevertGen check + UpdateMode + DirCache update so a
+	// rejected chmod can never re-publish its optimistic mode after a revert.
+	modeRevertMu sync.Mutex
+	pathLocks     *lockTable
 	events      *fs.EventBus
 
 	nextFh atomic.Uint64
@@ -508,6 +512,48 @@ func (f *FS) onRemovedPath(e fs.Event) {
 	if e.Path == "" {
 		return
 	}
+	if e.Kind == fs.EventInvalidated && e.ClearMode {
+		var invalidateIno uint64
+		var invalidateParentIno uint64
+		var invalidateBase string
+		f.modeRevertMu.Lock()
+		if ino, ok := f.inodes.GetInode(e.Path); ok {
+			f.inodes.RecordModeRevert(ino, e.Epoch)
+			f.inodes.InvalidateRevision(ino)
+			if e.TargetNotFound {
+				if entry, eok := f.inodes.GetEntry(ino); eok && entry.IsDir && ino != 1 {
+					// Retire the vanished directory binding so localDirAttrs
+					// stops serving the deleted directory as existing without
+					// issuing a remote directory HEAD.
+					f.inodes.RemoveDirLink(e.Path)
+				} else {
+					f.inodes.ClearMode(ino)
+				}
+				if pIno, pok := f.inodes.GetInode(parentDirOf(e.Path)); pok {
+					if base := pathpkg.Base(e.Path); base != "" && base != "/" && base != "." {
+						invalidateParentIno = pIno
+						invalidateBase = base
+					}
+				}
+			} else if e.HasRestoreMode {
+				f.inodes.RestoreMode(ino, e.RestoreMode)
+			} else {
+				f.inodes.ClearMode(ino)
+			}
+			invalidateIno = ino
+		}
+		if f.Ctx.DirCache != nil {
+			f.Ctx.DirCache.Invalidate(parentDirOf(e.Path))
+			f.Ctx.DirCache.InvalidatePrefix(e.Path)
+		}
+		f.modeRevertMu.Unlock()
+		if invalidateParentIno != 0 {
+			f.InvalidateEntry(invalidateParentIno, invalidateBase)
+		} else if invalidateIno != 0 {
+			f.InvalidateAttr(invalidateIno)
+		}
+		return
+	}
 	if e.Kind == fs.EventInvalidated {
 		if ino, ok := f.inodes.GetInode(e.Path); ok {
 			// Clear the cached revision and record an invalidation sequence so
@@ -600,6 +646,35 @@ func (f *FS) dirCacheUpsert(child string, attr *fs.Attr) {
 			ResourceID:    attr.ResourceID,
 		})
 	}
+}
+
+type dirCacheModeUpdater interface {
+	UpdateMode(parentPath, name string, mode uint32, mtime time.Time) bool
+}
+
+// dirCacheUpdateMode updates an already-cached DirCache entry's permission bits
+// (and optional explicit mtime) in place without promoting listing-derived rows
+// to LocalMutation or stripping their FreshUntil deadline.
+func (f *FS) dirCacheUpdateMode(child string, attr *fs.Attr, explicitMtime time.Time) {
+	if attr == nil || f.Ctx.DirCache == nil {
+		return
+	}
+	parent := parentDirOf(child)
+	name := pathpkg.Base(child)
+	if name == "" || name == "/" || name == "." {
+		return
+	}
+	mode := attr.Mode & 0o7777
+	if attr.Mode&syscall.S_IFMT != 0 && attr.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		mode = attr.Mode
+	} else if attr.Kind == fs.KindSymlink {
+		mode = uint32(syscall.S_IFLNK) | mode&0o777
+	}
+	if updater, ok := f.Ctx.DirCache.(dirCacheModeUpdater); ok {
+		updater.UpdateMode(parent, name, mode, explicitMtime)
+		return
+	}
+	f.dirCacheUpsert(child, attr)
 }
 
 // stampOwner records the creating caller's identity on a freshly created
@@ -1883,6 +1958,7 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 	}
 	ctx, cf := fuseCtx(cancel)
 	defer cf()
+	preModeRevertGen := f.inodes.ModeRevertGen(input.NodeId)
 	var res fs.Result
 	var st gofuse.Status
 	deadline := time.Now().Add(namespaceViewQuietWait)
@@ -1963,20 +2039,26 @@ func (f *FS) GetAttr(cancel <-chan struct{}, input *gofuse.GetAttrIn, out *gofus
 			mode |= syscall.S_IFREG
 		}
 	}
-	f.inodes.UpdateMode(input.NodeId, mode)
+	f.modeRevertMu.Lock()
+	modeReverted := f.inodes.ModeRevertGen(input.NodeId) != preModeRevertGen
+	if !modeReverted {
+		f.inodes.UpdateMode(input.NodeId, mode)
+	}
 	if f.tools != nil && res.Attr.IsDir() {
 		f.inodes.setProjectedDir(input.NodeId, res.Attr.IsProjectedDirectory())
 	}
 	if res.Attr.ResourceID != "" || res.Attr.Nlink > 0 {
 		f.inodes.SetIdentityWithKind(input.NodeId, res.Attr.ResourceID, res.Attr.Nlink, res.Attr.IsDir())
 	}
-	if cachePathAttrs {
+	if cachePathAttrs && !modeReverted {
 		f.rememberPublishedAttrsLocked(path, input.NodeId, res.Attr)
 	}
+	f.modeRevertMu.Unlock()
 	f.fillAttr(*res.Attr, input.NodeId, &out.Attr)
-	out.SetTimeout(f.attrTTL)
-	if routed {
+	if routed || modeReverted {
 		out.SetTimeout(0)
+	} else {
+		out.SetTimeout(f.attrTTL)
 	}
 	return gofuse.OK
 }
@@ -2196,6 +2278,29 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		}
 	}
 	op := &fs.Op{Kind: fs.OpSetAttr, Path: path, Ino: input.NodeId, Fh: input.Fh, Kernel: input, Caller: fs.CallerFrom(input.InHeader), Size: -1}
+	if !guarded && entry != nil && !entry.Unlinked && !entry.Detached && !entry.ProjectedDir && !client.IsPublishedResourceID(entry.ResourceID) {
+		kind := fs.KindFile
+		if entry.IsDir {
+			kind = fs.KindDir
+		} else if entry.HasMode && entry.Mode&syscall.S_IFMT == syscall.S_IFLNK {
+			kind = fs.KindSymlink
+		}
+		nlink := entry.Nlink
+		if nlink == 0 {
+			nlink = uint32(len(entry.Paths))
+		}
+		op.KnownAttr = &fs.Attr{
+			Kind:       kind,
+			Size:       entry.Size,
+			Mode:       entry.Mode,
+			HasMode:    entry.HasMode,
+			Mtime:      entry.Mtime,
+			Rev:        entry.Revision,
+			Nlink:      nlink,
+			ResourceID: entry.ResourceID,
+			ExtentIno:  entry.ExtentIno,
+		}
+	}
 	if owner := f.openHandle(input.Fh); owner != nil {
 		// The owning plane's guards key on op.Handle; leaving it unset
 		// classified the local plane's own open files as foreign and
@@ -2302,13 +2407,22 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 	// cacheEntryForPath): the inode entry and the cached listing entry must
 	// carry the new mode/size immediately, or the next GetAttr inside the
 	// attr TTL serves the pre-setattr values from the namespace cache.
-	f.inodes.UpdateMode(input.NodeId, res.Attr.Mode)
-	if input.Valid&gofuse.FATTR_MODE != 0 {
-		// A successful chmod advances ctime only (v1): bumping the entry
-		// mtime made a pure permission change look like a content change
-		// (backup/build tools re-copy on mtime) and clobbered an mtime the
-		// caller had just set in the same request.
-		f.inodes.UpdateCtime(input.NodeId, time.Now().Truncate(time.Second))
+	// Serialize the per-inode revert check, inode mode write, and DirCache
+	// update under modeRevertMu so a concurrent async chmod revert callback
+	// for this inode cannot revert between the check and publication. Comparing
+	// by AsyncChmodSeq guarantees an earlier chmod's rollback never suppresses
+	// a subsequent synchronous or newer async chmod.
+	f.modeRevertMu.Lock()
+	modeReverted := op.HasMode && !op.HasSize && res.AsyncChmodSeq > 0 && f.inodes.ModeRevertSeq(input.NodeId) >= res.AsyncChmodSeq
+	if !modeReverted {
+		f.inodes.UpdateMode(input.NodeId, res.Attr.Mode)
+		if input.Valid&gofuse.FATTR_MODE != 0 {
+			// A successful chmod advances ctime only (v1): bumping the entry
+			// mtime made a pure permission change look like a content change
+			// (backup/build tools re-copy on mtime) and clobbered an mtime the
+			// caller had just set in the same request.
+			f.inodes.UpdateCtime(input.NodeId, time.Now().Truncate(time.Second))
+		}
 	}
 	if input.Valid&gofuse.FATTR_SIZE != 0 {
 		f.inodes.UpdateSize(input.NodeId, res.Attr.Size)
@@ -2317,11 +2431,20 @@ func (f *FS) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *gofus
 		// (v1 updates ctime on truncate).
 		f.inodes.UpdateMtime(input.NodeId, time.Now().Truncate(time.Second))
 	}
-	if !guarded {
-		f.dirCacheUpsert(path, res.Attr)
+	if !guarded && !modeReverted {
+		if op.HasMode && !op.HasSize && !op.HasSetUID && !op.HasSetGID {
+			f.dirCacheUpdateMode(path, res.Attr, op.Mtime)
+		} else {
+			f.dirCacheUpsert(path, res.Attr)
+		}
 	}
+	f.modeRevertMu.Unlock()
 	f.fillAttr(*res.Attr, input.NodeId, &out.Attr)
-	out.SetTimeout(f.attrTTL)
+	if modeReverted {
+		out.SetTimeout(0)
+	} else {
+		out.SetTimeout(f.attrTTL)
+	}
 	return gofuse.OK
 }
 
@@ -4962,6 +5085,16 @@ func (f *FS) invalidateAlternateUnicodeSpellings(parentIno uint64, rawName, cano
 	}
 	for sp := range recorded {
 		notify(sp)
+	}
+}
+
+// InvalidateAttr drops the kernel's cached attributes for ino without
+// evicting its page cache.
+func (f *FS) InvalidateAttr(ino uint64) {
+	if s := f.currentServer(); s != nil {
+		f.notifications.run(func() {
+			_ = s.InodeNotify(ino, -1, 0)
+		})
 	}
 }
 

@@ -1002,7 +1002,6 @@ func TestPackAuthFromMountStateUsesCredentialSnapshot(t *testing.T) {
 }
 
 func TestMountCmdUnpacksBeforeFuseMount(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 
@@ -1054,7 +1053,6 @@ func TestMountCmdUnpacksBeforeFuseMount(t *testing.T) {
 }
 
 func TestMountCmdAutoUnpacksCodingAgentPackBeforeFuseMount(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMountFuse := mountFuse
 	t.Cleanup(func() { mountFuse = oldMountFuse })
 	writeTestProfile(t, "with-pack", "[pack]\n.git\n")
@@ -1615,7 +1613,6 @@ func TestPackPathWithinUsesFilesystemIdentity(t *testing.T) {
 }
 
 func TestLayerMountUnpacksIntoSelectedOverlay(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	oldMount := mountFuse
 	t.Cleanup(func() { mountFuse = oldMount })
 	writeTestProfile(t, "layer-pack", "[pack]\n.git\n")
@@ -1749,7 +1746,6 @@ func TestLayerUnmountPacksOnlyTheLayerOverlay(t *testing.T) {
 }
 
 func TestSupervisedLayerPinsResolvedArchiveIdentity(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	const id = "layer_01j8z6kh2m9q7w3r5t6y8v0p1a"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/layers/task=auth" {
@@ -1792,7 +1788,6 @@ func TestSupervisedLayerPinsResolvedArchiveIdentity(t *testing.T) {
 }
 
 func TestLayerDefaultRootUsesResolvedRemoteRoot(t *testing.T) {
-	stubMountProfileAppendLogProbe(t)
 	const id = "layer_01j8z6kh2m9q7w3r5t6y8v0p1a"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/layers/work" {

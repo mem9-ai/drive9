@@ -21,6 +21,7 @@ pub struct SuiteCase {
     pub fstest: Option<String>,
     #[serde(default)]
     pub allow_other: bool,
+    pub exclusive: Option<bool>,
     #[serde(default)]
     pub no_mount: bool,
     #[serde(default)]
@@ -262,6 +263,7 @@ pub fn run_suite(a: RunSuiteArgs) -> Result<i32> {
             overlay: c.overlay.clone(),
             write_cache_size_mb: c.write_cache_size_mb,
             allow_other: c.allow_other,
+            exclusive: c.exclusive,
             tidbcloud_public_key: tidb_pub.clone(),
             tidbcloud_private_key: tidb_priv.clone(),
             fstest: c.fstest.clone().or_else(|| a.fstest.clone()),

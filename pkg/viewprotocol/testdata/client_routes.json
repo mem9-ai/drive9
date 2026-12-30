@@ -33,7 +33,6 @@
   {"method": "GET", "target": "/v1/fs/dir?find=1", "action": "unsupported", "mutates": false},
   {"method": "GET", "target": "/v1/fs/file?tasks=1", "action": "unsupported", "mutates": false},
   {"method": "POST", "target": "/v1/fs/file?append=1", "action": "unsupported", "mutates": false},
-  {"method": "POST", "target": "/v1/fs/file?append-log=1", "action": "unsupported", "mutates": false},
   {"method": "GET", "target": "/v1/events", "action": "unsupported", "mutates": false},
   {"method": "POST", "target": "/v1/sql", "action": "unsupported", "mutates": false},
   {"method": "POST", "target": "/v1/fs:batch-upload", "action": "unsupported", "mutates": false},

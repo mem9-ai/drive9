@@ -32,11 +32,12 @@ func TestDecodeMountInfoField(t *testing.T) {
 func TestParseMountInfoMountPoints(t *testing.T) {
 	data := []byte("36 35 98:0 /mnt1 /mnt/drive9 rw,relatime - fuse.drive9 fuse.drive9 rw,user_id=1000,group_id=1000\n" +
 		"37 36 0:31 / /mnt/with\\040space rw - fuse.drive9 fuse.drive9 rw\n" +
+		"39 36 0:33 / /mnt/my\u00a0drive\u3000dir rw - fuse.drive9 drive9 rw\n" +
 		"malformed line\n" +
 		"\n" +
 		"38 35 0:32 / /mnt/other rw - ext4 /dev/sda1 rw\n")
 	got := parseMountInfoMountPoints(data)
-	want := []string{"/mnt/drive9", "/mnt/with space", "/mnt/other"}
+	want := []string{"/mnt/drive9", "/mnt/with space", "/mnt/my\u00a0drive\u3000dir", "/mnt/other"}
 	if len(got) != len(want) {
 		t.Fatalf("parsed %d mount points (%v), want %d (%v)", len(got), got, len(want), want)
 	}

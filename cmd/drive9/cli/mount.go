@@ -59,8 +59,6 @@ const (
 	EnvMountLocalGitignoreAwarePatterns = "DRIVE9_MOUNT_LOCAL_GITIGNORE_AWARE_PATTERNS"
 	// EnvMountRemoteOnlyPatterns adds newline-delimited remote-only mount rules.
 	EnvMountRemoteOnlyPatterns = "DRIVE9_MOUNT_REMOTE_ONLY_PATTERNS"
-	// EnvMountAppendLogPatterns adds newline-delimited append-log mount rules.
-	EnvMountAppendLogPatterns = "DRIVE9_MOUNT_APPEND_LOG_PATTERNS"
 	// EnvMountExtentPatterns adds newline-delimited extent mount rules.
 	EnvMountExtentPatterns = "DRIVE9_MOUNT_EXTENT_PATTERNS"
 )
@@ -81,7 +79,6 @@ type mountBackgroundRequest struct {
 var startMountBackground = startMountBackgroundImpl
 var startMountSupervisedBackground = startMountSupervisedBackgroundImpl
 var runSuperviseForeground = runSuperviseForegroundImpl
-var mountProfileAppendLogSupported = probeMountProfileAppendLogSupport
 
 // MountCmd handles the "drive9 mount" command.
 //
@@ -208,6 +205,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	flushDebounce := fs.Duration("flush-debounce", -1, "debounce window for small-file flush coalescing (default 2s, 0 disables)")
 	lookupRetryCount := fs.Int("lookup-retry-count", defaultFuseLookupRetryCount, "detached retries after transient Lookup/GetAttr stat failures (set 0 to disable)")
 	lookupRetryTimeout := fs.Duration("lookup-retry-timeout", defaultFuseLookupRetryTimeout, "timeout per detached Lookup/GetAttr stat retry (must be > 0 when set)")
+	readAhead := fs.String("read-ahead-kb", "", "Linux FUSE read-ahead in KiB for files opened after tuning (page-size multiple, 0 disables, omit to inherit, requires writable sysfs)")
 	readConcurrency := fs.Int("read-concurrency", defaultFuseReadConcurrency, "maximum concurrent backend reads issued by FUSE")
 	parallelReadConcurrency := fs.Int("parallel-read-concurrency", defaultFuseParallelReadConcurrency, "maximum concurrent block reads for one large FUSE read")
 	parallelReadBlockSize := fs.Int64("parallel-read-block-size-mb", defaultFuseParallelReadBlockSizeMB, "block size in MB for parallel large-file reads")
@@ -222,7 +220,10 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	prefetchMaxBytes := fs.Int64("readdir-prefetch-max-bytes", 1<<20, "maximum aggregate bytes prefetched per directory read")
 	prefetchTimeout := fs.Duration("readdir-prefetch-timeout", time.Second, "timeout for one readdir prefetch batch")
 	trustProcessLocalEvents := fs.Bool("trust-process-local-events", false, "allow revision-bound GetAttr dir-cache hits using process-local SSE freshness; only safe for single-server/sticky routing or cluster-wide event streams")
-	exclusive := fs.Bool("exclusive", false, "single-mount sole-writer mode: extends cache TTLs, disables remote SSE, enables readdir prefetch, and skips multi-mount open/create probes (unsafe with concurrent external writers)")
+	exclusive := fs.Bool("exclusive", true, "single-mount sole-writer mode (default true; pass --exclusive=false for multi-mount shared mode): extends cache TTLs, disables remote SSE, enables readdir prefetch, and skips multi-mount open/create probes (unsafe with concurrent external writers)")
+	kernelWritebackCache := fs.Bool("kernel-writeback-cache", false, "opt-in Linux FUSE kernel writeback cache (FUSE_CAP_WRITEBACK_CACHE); requires --exclusive and writeback policy")
+	blockCacheDirs := fs.String("block-cache-dirs", "", "optional OS path-list-separated directories (e.g. /nvme0:/nvme1) for striped immutable 4 MiB BlockKey L2 read cache")
+	blockCacheVerifyCRC := fs.Bool("block-cache-verify-crc", false, "verify Castagnoli CRC32C checksums on immutable 4 MiB BlockKey L2 read cache files (auto-heals corrupt blocks from object storage)")
 	durability := fs.String("durability", string(fuseDurabilityAuto), "write durability: auto, interactive, fsync, close-sync, or write-sync")
 	extensions := fs.String("extensions", "", "comma-separated fs extensions in build-up order (core first, each entry wrapping the previous ones; chain assembly is the reverse, core the terminal; default: the full set). e.g. --extensions core for a minimal write-sync fs, or --extensions core,sse,cache,writeback for the durability stack")
 	wbSyncWindow := fs.String("writeback-sync-window", "1s", "write-back close staging durability: a duration bounds the power-loss window via a background WAL syncer (default 1s); \"0\"/\"off\" defers all fsyncs to fsync(2)/umount; \"close\" restores fsync-at-close staging (legacy power-loss-safe behavior; see issue #964)")
@@ -260,14 +261,12 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	var localOnlyPatterns stringListFlag
 	var localGitignoreAwarePatterns stringListFlag
 	var remoteOnlyPatterns stringListFlag
-	var appendLogPatterns stringListFlag
 	var extentPatterns stringListFlag
 	var unpackArchives stringListFlag
 	noAutoUnpack := fs.Bool("no-auto-unpack", false, "disable automatic profile pack restore before mounting")
 	fs.Var(&localOnlyPatterns, "local-only", "route matching paths to the local-only overlay unconditionally; adds to profile rules; repeatable; env $DRIVE9_MOUNT_LOCAL_ONLY_PATTERNS uses one pattern per line")
 	fs.Var(&localGitignoreAwarePatterns, "local-only-gitignore-aware", "route matching paths to the local-only overlay only when the repository's Git ignore rules also ignore them; adds to profile rules; repeatable; env $DRIVE9_MOUNT_LOCAL_GITIGNORE_AWARE_PATTERNS uses one pattern per line")
 	fs.Var(&remoteOnlyPatterns, "remote-only", "force matching paths to remote-persistent storage; overrides local-only routing; repeatable; env $DRIVE9_MOUNT_REMOTE_ONLY_PATTERNS uses one pattern per line")
-	fs.Var(&appendLogPatterns, "append-log", "use append-log sync optimization for matching remote-persistent files; repeatable; env $DRIVE9_MOUNT_APPEND_LOG_PATTERNS uses one pattern per line")
 	fs.Var(&extentPatterns, "extent", "create matching files with content_layout=extent (JuiceFS data plane); repeatable; env $DRIVE9_MOUNT_EXTENT_PATTERNS uses one pattern per line")
 	fs.Var(&unpackArchives, "unpack", "restore a drive9 pack archive into --local-root before mounting (repeatable)")
 	uploadConcurrency := fs.Int("upload-concurrency", 16, "maximum concurrent background uploads issued by FUSE")
@@ -361,12 +360,9 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		os.Exit(2)
 	}
 
-	envAppendLogPatterns, err := consumeMountPolicyPatternsEnv(EnvMountAppendLogPatterns)
-	if err != nil {
-		return err
+	if mountPoint == "" {
+		return fmt.Errorf("drive9 mount: empty mountpoint")
 	}
-	explicitAppendLogPatterns := mergeProfileValues(envAppendLogPatterns, appendLogPatterns)
-	effectiveAppendLogPatterns := explicitAppendLogPatterns
 
 	envExtentPatterns, err := consumeMountPolicyPatternsEnv(EnvMountExtentPatterns)
 	if err != nil {
@@ -376,14 +372,14 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	effectiveExtentPatterns := explicitExtentPatterns
 
 	if objectLoc != nil {
+		if flagProvided(fs, "read-ahead-kb") {
+			return fmt.Errorf("drive9 mount: --read-ahead-kb is only supported with Drive9 FUSE mounts")
+		}
 		if *enableTools || publishedTools != nil {
 			return fmt.Errorf("published tools require a main-view FUSE mount")
 		}
 		if *noPersistCredentials {
 			return fmt.Errorf("drive9 mount: --no-persist-credentials is only supported with Drive9 FUSE mounts")
-		}
-		if len(effectiveAppendLogPatterns) > 0 {
-			return fmt.Errorf("drive9 mount: --append-log is only supported with Drive9 FUSE mounts")
 		}
 		if len(effectiveExtentPatterns) > 0 {
 			return fmt.Errorf("drive9 mount: --extent is only supported with Drive9 FUSE mounts")
@@ -458,10 +454,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	if err != nil {
 		return err
 	}
-	policyEnvArgs := make([]string, 0, len(envAppendLogPatterns)+len(envExtentPatterns)+len(envLocalOnlyPatterns)+len(envLocalGitignoreAwarePatterns)+len(envRemoteOnlyPatterns))
-	for _, pattern := range envAppendLogPatterns {
-		policyEnvArgs = append(policyEnvArgs, "--append-log="+pattern)
-	}
+	policyEnvArgs := make([]string, 0, len(envExtentPatterns)+len(envLocalOnlyPatterns)+len(envLocalGitignoreAwarePatterns)+len(envRemoteOnlyPatterns))
 	for _, pattern := range envExtentPatterns {
 		policyEnvArgs = append(policyEnvArgs, "--extent="+pattern)
 	}
@@ -503,6 +496,21 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	perfAddrGiven := flagProvided(fs, "perf-addr")
 	if err := validateLookupRetryFlags(*lookupRetryCount, *lookupRetryTimeout, lookupRetryCountGiven, lookupRetryTimeoutGiven); err != nil {
 		return err
+	}
+	var readAheadKB *uint32
+	if flagProvided(fs, "read-ahead-kb") {
+		n, err := strconv.ParseUint(*readAhead, 10, 32)
+		if err != nil {
+			return fmt.Errorf("drive9 mount: --read-ahead-kb must be a non-negative 32-bit integer")
+		}
+		if runtime.GOOS == "linux" {
+			pageKB := uint64(os.Getpagesize() / 1024)
+			if n%pageKB != 0 {
+				return fmt.Errorf("drive9 mount: --read-ahead-kb must be a multiple of the kernel page size (%d KiB)", pageKB)
+			}
+		}
+		kb := uint32(n)
+		readAheadKB = &kb
 	}
 	if *readConcurrency <= 0 {
 		return fmt.Errorf("drive9 mount: --read-concurrency must be > 0")
@@ -588,12 +596,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	if *noPersistCredentials && resolved != MountModeFUSE {
 		return fmt.Errorf("drive9 mount: --no-persist-credentials is only supported with Drive9 FUSE mounts")
 	}
-	if len(effectiveAppendLogPatterns) > 0 && resolved != MountModeFUSE {
-		return fmt.Errorf("drive9 mount: --append-log is only supported with Drive9 FUSE mounts")
-	}
-	if err := validateMountPolicyPatterns(effectiveAppendLogPatterns); err != nil {
-		return err
-	}
 	if len(effectiveExtentPatterns) > 0 && resolved != MountModeFUSE {
 		return fmt.Errorf("drive9 mount: --extent is only supported with Drive9 FUSE mounts")
 	}
@@ -617,10 +619,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		}
 	}
 	*profile = profileCfg.Name
-	if err := validateMountPolicyPatterns(profileCfg.AppendLogPatterns); err != nil {
-		return err
-	}
-	effectiveAppendLogPatterns = mergeProfileValues(profileCfg.AppendLogPatterns, effectiveAppendLogPatterns)
 	if err := validateMountPolicyPatterns(profileCfg.ExtentPatterns); err != nil {
 		return err
 	}
@@ -726,6 +724,17 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 	if resolved == MountModeWebDAV && exclusiveGiven {
 		return fmt.Errorf("drive9 mount: --exclusive is only supported with --mode=fuse")
 	}
+	if *kernelWritebackCache {
+		if resolved == MountModeWebDAV {
+			return fmt.Errorf("drive9 mount: --kernel-writeback-cache is only supported with --mode=fuse")
+		}
+		if !*exclusive {
+			return fmt.Errorf("drive9 mount: --kernel-writeback-cache requires --exclusive")
+		}
+	}
+	if resolved == MountModeWebDAV && readAheadKB != nil {
+		return fmt.Errorf("drive9 mount: --read-ahead-kb is only supported with --mode=fuse")
+	}
 	if resolved == MountModeWebDAV && readCacheTTLGiven {
 		return fmt.Errorf("drive9 mount: --read-cache-ttl is only supported with --mode=fuse")
 	}
@@ -756,18 +765,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		}
 		if !overlayProfile {
 			return fmt.Errorf("drive9 mount: --unpack requires an overlay profile")
-		}
-	}
-	if resolved == MountModeFUSE && runtime.GOOS != "windows" && len(profileCfg.AppendLogPatterns) > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		supported := mountProfileAppendLogSupported(ctx, serverVal, apiKeyVal, tokenVal)
-		cancel()
-		if !supported {
-			// Keep explicit rules; FUSE retains its existing capability and layout guards.
-			effectiveAppendLogPatterns = explicitAppendLogPatterns
-			if !*supervised {
-				fmt.Fprintf(os.Stderr, "drive9: warning: profile %q [append-log] ignored: backend append-log support is unavailable or could not be confirmed; using normal writes for profile-selected files\n", profileCfg.Name)
-			}
 		}
 	}
 
@@ -841,7 +838,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 			LocalOnlyPatterns:            append([]string(nil), effectiveLocalOnlyPatterns...),
 			LocalGitignoreAwarePatterns:  append([]string(nil), effectiveLocalGitignoreAwarePatterns...),
 			RemoteOnlyPatterns:           append([]string(nil), effectiveRemoteOnlyPatterns...),
-			AppendLogPatterns:            append([]string(nil), effectiveAppendLogPatterns...),
 			PackPaths:                    append([]string(nil), effectivePackPaths...),
 			ExtentPaths:                  append([]string(nil), effectiveExtentPatterns...),
 			ReadOnly:                     *readOnly,
@@ -977,7 +973,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 			LocalOnlyPatterns:            append([]string(nil), effectiveLocalOnlyPatterns...),
 			LocalGitignoreAwarePatterns:  append([]string(nil), effectiveLocalGitignoreAwarePatterns...),
 			RemoteOnlyPatterns:           append([]string(nil), effectiveRemoteOnlyPatterns...),
-			AppendLogPatterns:            append([]string(nil), effectiveAppendLogPatterns...),
 			PackPaths:                    append([]string(nil), effectivePackPaths...),
 			ExtentPaths:                  append([]string(nil), effectiveExtentPatterns...),
 			ReadOnly:                     *readOnly,
@@ -1039,6 +1034,9 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		PrefetchTimeout:              *prefetchTimeout,
 		TrustLocalEvents:             *trustProcessLocalEvents,
 		Exclusive:                    *exclusive,
+		KernelWritebackCache:         *kernelWritebackCache,
+		BlockCacheDirs:               filepath.SplitList(*blockCacheDirs),
+		BlockCacheVerifyCRC:          *blockCacheVerifyCRC,
 		SyncMode:                     syncModeVal,
 		WritePolicy:                  writePolicyVal,
 		Extensions:                   parseExtensionsFlag(*extensions),
@@ -1050,7 +1048,6 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		LocalOnlyPatterns:            append([]string(nil), effectiveLocalOnlyPatterns...),
 		LocalGitignoreAwarePatterns:  append([]string(nil), effectiveLocalGitignoreAwarePatterns...),
 		RemoteOnlyPatterns:           append([]string(nil), effectiveRemoteOnlyPatterns...),
-		AppendLogPatterns:            append([]string(nil), effectiveAppendLogPatterns...),
 		PackPaths:                    append([]string(nil), effectivePackPaths...),
 		ExtentPaths:                  append([]string(nil), effectiveExtentPatterns...),
 		UploadConcurrency:            *uploadConcurrency,
@@ -1065,6 +1062,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		MemoryBudgetMode:             string(memoryBudgetModeVal),
 		LocalizeQuotaBytes:           *localizeQuotaMB << 20,
 		LocalizeFreeRatio:            *localizeFreeRatio,
+		ReadAheadKB:                  readAheadKB,
 		ReadConcurrency:              *readConcurrency,
 		ParallelReadConcurrency:      *parallelReadConcurrency,
 		ParallelReadBlockSize:        *parallelReadBlockSize << 20,
@@ -1306,17 +1304,6 @@ func runSuperviseForegroundImpl(req mountSuperviseStartRequest) error {
 	return runMountSupervise(supArgs[2:])
 }
 
-func probeMountProfileAppendLogSupport(ctx context.Context, server, apiKey, token string) bool {
-	var c *client.Client
-	if token != "" {
-		c = client.NewWithToken(server, token)
-	} else {
-		c = client.New(server, apiKey)
-	}
-	c.Warm(ctx)
-	return c.CachedAppendLogSupported()
-}
-
 // applyScrubbedMountEnv unsets mount credential env vars then applies scrubbed.
 // Needed for in-process --supervise-foreground (unlike cmd.Env on a child).
 func applyScrubbedMountEnv(scrubbed []string) {
@@ -1328,7 +1315,6 @@ func applyScrubbedMountEnv(scrubbed []string) {
 		EnvTiDBCloudPrivateKey,
 		EnvMountLocalOnlyPatterns,
 		EnvMountRemoteOnlyPatterns,
-		EnvMountAppendLogPatterns,
 		EnvMountExtentPatterns,
 	} {
 		_ = os.Unsetenv(key)
@@ -1671,7 +1657,6 @@ func mountBackgroundEnv(environ []string, req mountBackgroundRequest) []string {
 			strings.HasPrefix(kv, EnvTiDBCloudPrivateKey+"=") ||
 			strings.HasPrefix(kv, EnvMountLocalOnlyPatterns+"=") ||
 			strings.HasPrefix(kv, EnvMountRemoteOnlyPatterns+"=") ||
-			strings.HasPrefix(kv, EnvMountAppendLogPatterns+"=") ||
 			strings.HasPrefix(kv, EnvMountExtentPatterns+"=") {
 			continue
 		}

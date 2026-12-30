@@ -2,7 +2,6 @@ package perf
 
 import (
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -205,50 +204,6 @@ func TestCountersSnapshotKeyRows(t *testing.T) {
 	}
 }
 
-// TestCountersAppendLogRows ports v1's TestAppendLogPerfCounters: the
-// append_log remote-op stats (recorded through RecordRemoteOpByName) and the
-// append-log outcome/rewrite/generation-reset/fsync counter keys.
-func TestCountersAppendLogRows(t *testing.T) {
-	counters := NewCounters(true)
-	counters.RecordRemoteOpByName("append_log", nil, time.Millisecond, 4)
-	counters.RecordRemoteOpByName("append_log", errors.New("rebase"), 2*time.Millisecond, 4)
-	counters.appendLogOutcomeSuccess.add(1)
-	counters.appendLogOutcomeRebased.add(1)
-	counters.appendLogOutcomeTooLarge.add(1)
-	counters.appendLogFullRewriteCount.add(1)
-	counters.appendLogFullRewriteBytes.add(12)
-	counters.appendLogGenerationResetCount.add(1)
-	counters.appendLogGenerationResetBytes.add(32)
-	counters.appendLogGenerationResetShadowReady.add(1)
-	counters.appendLogGenerationResetShadowDegraded.add(1)
-	counters.appendLogRebaseRetryCount.add(1)
-	counters.appendLogFsyncAppendCount.add(1)
-	counters.appendLogFsyncRewriteCount.add(1)
-
-	snap := counters.snapshot()
-	if got := snap.RemoteOps["append_log"]; got.count != 2 || got.errors != 1 || got.bytes != 8 {
-		t.Fatalf("append-log remote stats = %+v, want count=2 errors=1 bytes=8", got)
-	}
-	for key, want := range map[string]uint64{
-		"append_log_outcome_success":                  1,
-		"append_log_outcome_rebased":                  1,
-		"append_log_outcome_too_large":                1,
-		"append_log_full_rewrite_count":               1,
-		"append_log_full_rewrite_bytes":               12,
-		"append_log_generation_reset_count":           1,
-		"append_log_generation_reset_bytes":           32,
-		"append_log_generation_reset_shadow_ready":    1,
-		"append_log_generation_reset_shadow_degraded": 1,
-		"append_log_rebase_retry_count":               1,
-		"append_log_fsync_append_count":               1,
-		"append_log_fsync_full_rewrite_count":         1,
-	} {
-		if got := snap.Counters[key]; got != want {
-			t.Fatalf("counter %s = %d, want %d", key, got, want)
-		}
-	}
-}
-
 // TestCountersFlushTimingRows ports v1's TestFlushPerfTimingCounters: flush
 // stage shadow timings, snapshot write-back timings, and the write-back
 // sub-phase (bytes view / lock wait / dat write / meta write) totals and
@@ -357,5 +312,58 @@ func TestCountersLatencyPercentileBuckets(t *testing.T) {
 	}
 	if got := snap.FuseOps["lookup"].maxNS; got != 0 {
 		t.Fatalf("lookup maxNS = %d, want 0", got)
+	}
+}
+
+func TestCountersCommitHooks(t *testing.T) {
+	// Nil and disabled counters are no-ops.
+	var nilCounters *Counters
+	nilCounters.RecordCommitEnqueue()
+	nilCounters.RecordCommitEnqueueError()
+	nilCounters.RecordCommitRetry()
+	nilCounters.RecordCommitSuccess()
+	nilCounters.RecordCommitFailure()
+	if line := nilCounters.CommitLine(); line != "" {
+		t.Fatalf("nil CommitLine = %q, want empty", line)
+	}
+
+	disabled := &Counters{}
+	disabled.RecordCommitEnqueue()
+	disabled.RecordCommitEnqueueError()
+	disabled.RecordCommitRetry()
+	disabled.RecordCommitSuccess()
+	disabled.RecordCommitFailure()
+	if disabled.commitEnqueue.load() != 0 || disabled.commitFailure.load() != 0 {
+		t.Fatalf("disabled counters mutated: enqueue=%d failure=%d",
+			disabled.commitEnqueue.load(), disabled.commitFailure.load())
+	}
+
+	counters := NewCounters(true)
+	counters.RecordCommitEnqueue()
+	counters.RecordCommitEnqueue()
+	counters.RecordCommitEnqueue()
+	counters.RecordCommitEnqueueError()
+	counters.RecordCommitRetry()
+	counters.RecordCommitRetry()
+	counters.RecordCommitSuccess()
+	counters.RecordCommitSuccess()
+	counters.RecordCommitFailure()
+
+	snap := counters.snapshot()
+	for key, want := range map[string]uint64{
+		"commit_enqueue":       3,
+		"commit_enqueue_error": 1,
+		"commit_retry":         2,
+		"commit_success":       2,
+		"commit_failure":       1,
+	} {
+		if got := snap.Counters[key]; got != want {
+			t.Fatalf("counter %s = %d, want %d", key, got, want)
+		}
+	}
+
+	wantLine := "drive9: perf commit enqueue=3 enqueue_errors=1 retries=2 success=2 failure=1"
+	if got := counters.CommitLine(); got != wantLine {
+		t.Fatalf("CommitLine = %q, want %q", got, wantLine)
 	}
 }

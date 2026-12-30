@@ -9,6 +9,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::events::{EventMeta, RichEvent};
 use super::store::{
     base_name, canonicalize, matches_etag, now_secs, read_etag, Node, StoreError, TenantDb,
     BLOCK_PART_SIZE, MAX_UPLOAD_BYTES,
@@ -144,7 +145,7 @@ fn store_err(e: StoreError) -> Response {
     }
 }
 
-fn infer_content_type(path: &str) -> &'static str {
+pub(crate) fn infer_content_type(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".go") || lower.ends_with(".py") || lower.ends_with(".rs") {
         "text/plain; charset=utf-8"
@@ -441,7 +442,7 @@ async fn fs_head(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     h.insert("x-dat9-revision", n.revision.to_string().parse().unwrap());
     h.insert(
         "x-dat9-mtime",
-        (n.mtime_ns / 1_000_000_000).to_string().parse().unwrap(),
+        n.effective_mtime_secs().to_string().parse().unwrap(),
     );
     h.insert(
         "x-dat9-btime",
@@ -468,7 +469,6 @@ async fn fs_head(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             };
             h.insert("x-dat9-storage-type", stype.parse().unwrap());
             if !n.is_symlink()
-                && !n.is_append_log()
                 && let Ok(data) = read_bytes(state, t, p).await
             {
                 h.insert(
@@ -503,7 +503,7 @@ async fn fs_stat(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
         "resource_id": n.inode,
         "nlink": 1 + t.alias_count(&p0),
         "revision": n.revision,
-        "mtime": n.mtime_ns / 1_000_000_000,
+        "mtime": n.effective_mtime_secs(),
         "btime": n.btime_ns / 1_000_000_000,
         "content_type": ctype,
         "tags": n.tags,
@@ -526,7 +526,7 @@ async fn fs_stat(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     let h = resp.headers_mut();
     h.insert(
         "x-dat9-mtime",
-        (n.mtime_ns / 1_000_000_000).to_string().parse().unwrap(),
+        n.effective_mtime_secs().to_string().parse().unwrap(),
     );
     h.insert(
         "x-dat9-btime",
@@ -545,7 +545,7 @@ async fn fs_stat(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             h.insert("x-dat9-storage-type", stype.parse().unwrap());
         }
     }
-    if !n.is_dir() && !n.is_extent() && !n.is_symlink() && !n.is_append_log()
+    if !n.is_dir() && !n.is_extent() && !n.is_symlink()
         && let Ok(data) = read_bytes(state, t, p).await
     {
         h.insert(
@@ -588,14 +588,14 @@ async fn fs_list(_state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respons
                 "name": base_name(&c.path),
                 "size": c.size,
                 "isDir": c.is_dir(),
-                "mtime": c.mtime_ns / 1_000_000_000,
+                "mtime": c.effective_mtime_secs(),
                 "revision": c.revision,
                 "mode": c.wire_mode(),
                 "hasMode": true,
                 "resource_id": c.inode,
                 "nlink": 1 + t.alias_count(&c.path),
             });
-            if c.is_extent() || c.is_append_log() {
+            if c.is_extent() {
                 e["content_layout"] = json!(c.wire_layout());
             }
             e
@@ -718,7 +718,14 @@ async fn fs_put(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response 
     if !parsed_tags.is_empty() {
         let _ = t.set_tags_map(&p, &parsed_tags);
     }
-    state.hubs.for_tenant(&t.id).publish(&p, "write", &req.actor());
+    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+        path: p.clone(),
+        op: "write".into(),
+        actor: req.actor(),
+        node_id: Some(inode.clone()),
+        parent_node_id: t.parent_node_id_for_path(&p0),
+        event_meta: EventMeta::src_name(base_name(&p0)),
+    });
     json_resp(
         200,
         json!({ "status": "ok", "revision": rev, "resource_id": inode, "size_bytes": req.body.len() }),
@@ -763,10 +770,20 @@ async fn fs_delete(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respon
             Err(e) => return store_err(e),
         }
     }
+    let parent_node_id = t.parent_node_id_for_path(&p);
+    let removed_node_id = n.wire_node_id().to_string();
+    let src_name = base_name(&p);
     if let Err(e) = t.delete_tree(&p) {
         return store_err(e);
     }
-    state.hubs.for_tenant(&t.id).publish(&p, "delete", &req.actor());
+    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+        path: p.clone(),
+        op: "delete".into(),
+        actor: req.actor(),
+        node_id: Some(removed_node_id),
+        parent_node_id,
+        event_meta: EventMeta::src_name(src_name),
+    });
     super::extent::gc_sweep(state, t).await;
     json_resp(200, json!({ "status": "ok" }))
 }
@@ -1033,7 +1050,6 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
         "symlink",
         "chmod",
         "setmeta",
-        "append-log",
         "append",
     ];
     let present: Vec<&str> = ACTIONS.iter().copied().filter(|a| req.has(a)).collect();
@@ -1064,7 +1080,16 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             }
             match t.mkdir(&p, mode) {
                 Ok(()) => {
-                    state.hubs.for_tenant(&t.id).publish(&p, "mkdir", &actor);
+                    let node_id = t.node_id_for_path(&p);
+                    let parent_node_id = t.parent_node_id_for_path(&p);
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: p.clone(),
+                        op: "mkdir".into(),
+                        actor,
+                        node_id,
+                        parent_node_id,
+                        event_meta: EventMeta::src_name(base_name(&p)),
+                    });
                     json_resp(200, json!({ "status": "ok" }))
                 }
                 Err(StoreError::PathConflict) => err_code_resp(409, "path_conflict", "path conflict"),
@@ -1076,16 +1101,34 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
                 Ok(p) if p != "/" => p,
                 _ => return err_resp(400, "invalid file path"),
             };
+            let layout = req.sel("layout").unwrap_or_default();
+            if !layout.is_empty() && layout != "single" && layout != "extent" {
+                return err_resp(400, "layout must be single or extent");
+            }
             if t.get_node(&p).is_ok() || t.get_node(&format!("{p}/")).is_ok() {
                 return err_code_resp(409, "path_conflict", "path conflict");
             }
-            match t.put_file(&p, b"", 0) {
+            let created = if layout == "extent" {
+                t.create_empty_extent(&p, 0o644)
+            } else {
+                t.put_file(&p, b"", 0)
+            };
+            match created {
                 Ok((rev, inode)) => {
-                    state.hubs.for_tenant(&t.id).publish(&p, "write", &actor);
-                    json_resp(
-                        200,
-                        json!({ "status": "ok", "revision": rev, "resource_id": inode }),
-                    )
+                    let parent_node_id = t.parent_node_id_for_path(&p);
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: p.clone(),
+                        op: "create".into(),
+                        actor,
+                        node_id: Some(inode.clone()),
+                        parent_node_id,
+                        event_meta: EventMeta::src_name(base_name(&p)),
+                    });
+                    let mut resp = json!({ "status": "ok", "revision": rev, "resource_id": inode });
+                    if layout == "extent" {
+                        resp["content_layout"] = json!("extent");
+                    }
+                    json_resp(200, resp)
                 }
                 Err(StoreError::PathConflict) => err_code_resp(409, "path_conflict", "path conflict"),
                 Err(e) => store_err(e),
@@ -1108,11 +1151,38 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             } else {
                 format!("{src0}/")
             };
+            let src_node = t.get_node(&src).ok();
+            let src_node_id = src_node.as_ref().map(|n| n.wire_node_id().to_string());
+            let src_parent_id = t.parent_node_id_for_path(&src);
+            let dst_actual = if src_node.as_ref().is_some_and(|n| n.is_dir()) && !dst.ends_with('/') {
+                format!("{dst}/")
+            } else if src_node.as_ref().is_some_and(|n| !n.is_dir()) {
+                dst.trim_end_matches('/').to_string()
+            } else {
+                dst.clone()
+            };
+            let replaced_node_id = if src != dst_actual {
+                t.get_node(&dst_actual).ok().map(|n| n.wire_node_id().to_string())
+            } else {
+                None
+            };
             match t.rename(&src, &dst) {
                 Ok(rev) => {
+                    let dst_parent_id = t.parent_node_id_for_path(&dst_actual);
                     let hub = state.hubs.for_tenant(&t.id);
-                    hub.publish(&src, "delete", &actor);
-                    hub.publish(&dst, "rename", &actor);
+                    hub.publish_rich(RichEvent {
+                        path: dst_actual.clone(),
+                        op: "rename".into(),
+                        actor,
+                        node_id: src_node_id,
+                        parent_node_id: src_parent_id,
+                        event_meta: Some(EventMeta {
+                            src_name: Some(base_name(&src)),
+                            dst_parent_node_id: dst_parent_id,
+                            dst_name: Some(base_name(&dst_actual)),
+                            replaced_node_id,
+                        }),
+                    });
                     json_resp(200, json!({ "status": "ok", "revision": rev }))
                 }
                 Err(StoreError::NotFound) => err_resp(404, "not found"),
@@ -1132,7 +1202,16 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             };
             match t.clone().copy_async(state.s3.clone(), src, dst.clone()).await {
                 Ok(rev) => {
-                    state.hubs.for_tenant(&t.id).publish(&dst, "copy", &actor);
+                    let node_id = t.node_id_for_path(&dst);
+                    let parent_node_id = t.parent_node_id_for_path(&dst);
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: dst.clone(),
+                        op: "copy".into(),
+                        actor,
+                        node_id,
+                        parent_node_id,
+                        event_meta: EventMeta::src_name(base_name(&dst)),
+                    });
                     json_resp(200, json!({ "status": "ok", "revision": rev }))
                 }
                 Err(StoreError::NotFound) => err_resp(404, "not found"),
@@ -1227,7 +1306,15 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             ) {
                 Ok((_, _, true)) => err_resp(400, "setmeta is only supported on files"),
                 Ok((resolved, rev, false)) => {
-                    state.hubs.for_tenant(&t.id).publish(&resolved, "write", &actor);
+                    let node_id = t.node_id_for_path(&resolved);
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: resolved,
+                        op: "setmeta".into(),
+                        actor,
+                        node_id,
+                        parent_node_id: None,
+                        event_meta: None,
+                    });
                     json_resp(200, json!({ "status": "ok", "revision": rev }))
                 }
                 Err(StoreError::NotFound) => err_resp(404, "not found"),
@@ -1252,7 +1339,15 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             }
             match t.create_symlink(&dst, &target) {
                 Ok(inode) => {
-                    state.hubs.for_tenant(&t.id).publish(&dst, "write", &actor);
+                    let parent_node_id = t.parent_node_id_for_path(&dst);
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: dst.clone(),
+                        op: "symlink".into(),
+                        actor,
+                        node_id: Some(inode.clone()),
+                        parent_node_id,
+                        event_meta: EventMeta::src_name(base_name(&dst)),
+                    });
                     json_resp(
                         200,
                         json!({ "status": "ok", "revision": 1, "resource_id": inode }),
@@ -1284,7 +1379,24 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             }
             match t.create_alias(&dst, &master) {
                 Ok(()) => {
-                    state.hubs.for_tenant(&t.id).publish(&dst, "copy", &actor);
+                    let parent_node_id = t.parent_node_id_for_path(&dst);
+                    let hub = state.hubs.for_tenant(&t.id);
+                    hub.publish_rich(RichEvent {
+                        path: src.clone(),
+                        op: "hardlink".into(),
+                        actor: actor.clone(),
+                        node_id: Some(sn.inode.clone()),
+                        parent_node_id: None,
+                        event_meta: None,
+                    });
+                    hub.publish_rich(RichEvent {
+                        path: dst.clone(),
+                        op: "hardlink".into(),
+                        actor,
+                        node_id: Some(sn.inode.clone()),
+                        parent_node_id,
+                        event_meta: EventMeta::src_name(base_name(&dst)),
+                    });
                     json_resp(200, json!({ "status": "ok", "revision": sn.revision }))
                 }
                 Err(e) => store_err(e),
@@ -1295,7 +1407,7 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
                 Ok(p) => p,
                 Err(r) => return r,
             };
-            let (p, _) = match lookup(&t, &t.resolve(&p0)) {
+            let (p, n) = match lookup(&t, &t.resolve(&p0)) {
                 Ok(v) => v,
                 Err(_) => return err_resp(404, "not found"),
             };
@@ -1306,61 +1418,18 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
                 return err_resp(400, "chmod requires {\"mode\": <number>}");
             };
             match t.set_mode(&p, mode as i64) {
-                Ok(()) => json_resp(200, json!({ "status": "ok" })),
+                Ok(()) => {
+                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                        path: p.clone(),
+                        op: "chmod".into(),
+                        actor,
+                        node_id: Some(n.wire_node_id().to_string()),
+                        parent_node_id: t.parent_node_id_for_path(&p0),
+                        event_meta: EventMeta::src_name(base_name(&p0)),
+                    });
+                    json_resp(200, json!({ "status": "ok" }))
+                }
                 Err(StoreError::NotFound) => err_resp(404, "not found"),
-                Err(e) => store_err(e),
-            }
-        }
-        "append-log" => {
-            let p0 = match fs_path(&req, false) {
-                Ok(p) if p != "/" => p,
-                _ => return err_resp(400, "invalid file path"),
-            };
-            let Some(exp_rev) = req
-                .header("x-dat9-expected-revision")
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|&n| n >= 0)
-            else {
-                return err_code_resp(
-                    400,
-                    "append_log_invalid_request",
-                    "X-Dat9-Expected-Revision is required",
-                );
-            };
-            let Some(exp_size) = req
-                .header("x-dat9-expected-size")
-                .and_then(|s| s.parse::<i64>().ok())
-                .filter(|&n| n >= 0)
-            else {
-                return err_code_resp(
-                    400,
-                    "append_log_invalid_request",
-                    "X-Dat9-Expected-Size is required",
-                );
-            };
-            const MAX_APPEND_LOG_BYTES: i64 = 5_000_000_000;
-            if exp_size.saturating_add(req.body.len() as i64) > MAX_APPEND_LOG_BYTES {
-                return err_code_resp(
-                    413,
-                    "append_log_too_large",
-                    "append-log object exceeds 5 GB limit",
-                );
-            }
-            let p = t.resolve(&p0);
-            match t.append_log(&state.s3, &p, exp_rev, exp_size, &req.body) {
-                Ok(super::store::AppendLogOutcome::Committed { rev, size }) => {
-                    state.hubs.for_tenant(&t.id).publish(&p, "write", &actor);
-                    let mut resp = json_resp(200, json!({ "revision": rev, "size_bytes": size }));
-                    resp.headers_mut()
-                        .insert("x-dat9-revision", rev.to_string().parse().unwrap());
-                    resp
-                }
-                Ok(super::store::AppendLogOutcome::Rebased) => {
-                    err_code_resp(409, "append_log_rebased", "append_log_rebased")
-                }
-                Ok(super::store::AppendLogOutcome::Conflict(msg)) => {
-                    err_code_resp(409, "append_log_conflict", msg)
-                }
                 Err(e) => store_err(e),
             }
         }
@@ -1636,6 +1705,7 @@ async fn fs_find(_state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respons
             n.size = m.size;
             n.revision = m.revision;
             n.mtime_ns = m.mtime_ns;
+            n.mtime_ms = m.mtime_ms;
             n.tags = m.tags;
         }
         if !name_glob.is_empty() && !glob_match(&name_glob, &base_name(&n.path)) {
@@ -1653,7 +1723,7 @@ async fn fs_find(_state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respons
         if n.size < minsize || n.size > maxsize {
             continue;
         }
-        let mtime_secs = n.mtime_ns / 1_000_000_000;
+        let mtime_secs = n.effective_mtime_secs();
         if let Some(nt) = newer_than
             && mtime_secs < nt
         {

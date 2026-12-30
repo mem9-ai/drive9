@@ -54,7 +54,6 @@ const (
 	perfRemoteRead
 	perfRemoteWrite
 	perfRemoteMutation
-	perfRemoteAppendLog
 	perfRemoteOpCount
 )
 
@@ -117,12 +116,11 @@ var perfFuseOpNames = [...]string{
 }
 
 var perfRemoteOpNames = [...]string{
-	perfRemoteStat:      "stat",
-	perfRemoteList:      "list",
-	perfRemoteRead:      "read",
-	perfRemoteWrite:     "write",
-	perfRemoteMutation:  "mutation",
-	perfRemoteAppendLog: "append_log",
+	perfRemoteStat:     "stat",
+	perfRemoteList:     "list",
+	perfRemoteRead:     "read",
+	perfRemoteWrite:    "write",
+	perfRemoteMutation: "mutation",
 }
 
 // Counters holds atomic per-op latency, error, and byte counters for the
@@ -202,26 +200,6 @@ type Counters struct {
 	snapshotWBDatWriteMaxNS    atomicUint64
 	snapshotWBMetaWriteTotalNS atomicUint64
 	snapshotWBMetaWriteMaxNS   atomicUint64
-
-	appendLogOutcomeSuccess                atomicUint64
-	appendLogOutcomeRebased                atomicUint64
-	appendLogOutcomeConflict               atomicUint64
-	appendLogOutcomeUnsupported            atomicUint64
-	appendLogOutcomeTooLarge               atomicUint64
-	appendLogOutcomeError                  atomicUint64
-	appendLogFullRewriteCount              atomicUint64
-	appendLogFullRewriteBytes              atomicUint64
-	appendLogGenerationResetCount          atomicUint64
-	appendLogGenerationResetBytes          atomicUint64
-	appendLogGenerationResetShadowReady    atomicUint64
-	appendLogGenerationResetShadowDegraded atomicUint64
-	appendLogRebaseRetryCount              atomicUint64
-	appendLogFsyncAppendCount              atomicUint64
-	appendLogFsyncAppendTotalNS            atomicUint64
-	appendLogFsyncAppendMaxNS              atomicUint64
-	appendLogFsyncRewriteCount             atomicUint64
-	appendLogFsyncRewriteTotalNS           atomicUint64
-	appendLogFsyncRewriteMaxNS             atomicUint64
 
 	sseChange       atomicUint64
 	sseReset        atomicUint64
@@ -469,6 +447,46 @@ func (p *Counters) CommitLine() string {
 		p.commitSuccess.load(), p.commitFailure.load())
 }
 
+// RecordCommitEnqueue counts one writeback commit enqueued or dispatched. Nil-safe.
+func (p *Counters) RecordCommitEnqueue() {
+	if p == nil || !p.isEnabled() {
+		return
+	}
+	p.commitEnqueue.add(1)
+}
+
+// RecordCommitEnqueueError counts one rejected writeback commit enqueue. Nil-safe.
+func (p *Counters) RecordCommitEnqueueError() {
+	if p == nil || !p.isEnabled() {
+		return
+	}
+	p.commitEnqueueError.add(1)
+}
+
+// RecordCommitRetry counts one transient writeback commit retry. Nil-safe.
+func (p *Counters) RecordCommitRetry() {
+	if p == nil || !p.isEnabled() {
+		return
+	}
+	p.commitRetry.add(1)
+}
+
+// RecordCommitSuccess counts one writeback commit that succeeded remotely. Nil-safe.
+func (p *Counters) RecordCommitSuccess() {
+	if p == nil || !p.isEnabled() {
+		return
+	}
+	p.commitSuccess.add(1)
+}
+
+// RecordCommitFailure counts one non-retryable or terminal writeback commit failure. Nil-safe.
+func (p *Counters) RecordCommitFailure() {
+	if p == nil || !p.isEnabled() {
+		return
+	}
+	p.commitFailure.add(1)
+}
+
 // SummaryString renders the unmount summary (v1 printSummary): one line
 // per op with observations — totals, errors, and p95/p99 latencies. Empty
 // when disabled.
@@ -478,7 +496,7 @@ func (p *Counters) SummaryString() string {
 	}
 	snap := p.snapshot()
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("fuse perf summary (uptime %s):\n", snap.Uptime.Truncate(time.Second)))
+	fmt.Fprintf(&b, "fuse perf summary (uptime %s):\n", snap.Uptime.Truncate(time.Second))
 	writeOps := func(title string, ops map[string]perfOpStats) {
 		names := make([]string, 0, len(ops))
 		for n := range ops {
@@ -490,8 +508,8 @@ func (p *Counters) SummaryString() string {
 			if st.count == 0 {
 				continue
 			}
-			b.WriteString(fmt.Sprintf("  %s %-14s n=%-8d err=%-6d p95=%-12s p99=%s\n",
-				title, n, st.count, st.errors, time.Duration(st.p95NS), time.Duration(st.p99NS)))
+			fmt.Fprintf(&b, "  %s %-14s n=%-8d err=%-6d p95=%-12s p99=%s\n",
+				title, n, st.count, st.errors, time.Duration(st.p95NS), time.Duration(st.p99NS))
 		}
 	}
 	writeOps("fuse", snap.FuseOps)
@@ -621,25 +639,6 @@ func (p *Counters) snapshot() fusePerfSnapshot {
 	snap.Counters["snapshot_wb_dat_write_max_ns"] = p.snapshotWBDatWriteMaxNS.load()
 	snap.Counters["snapshot_wb_meta_write_total_ns"] = p.snapshotWBMetaWriteTotalNS.load()
 	snap.Counters["snapshot_wb_meta_write_max_ns"] = p.snapshotWBMetaWriteMaxNS.load()
-	snap.Counters["append_log_outcome_success"] = p.appendLogOutcomeSuccess.load()
-	snap.Counters["append_log_outcome_rebased"] = p.appendLogOutcomeRebased.load()
-	snap.Counters["append_log_outcome_conflict"] = p.appendLogOutcomeConflict.load()
-	snap.Counters["append_log_outcome_unsupported"] = p.appendLogOutcomeUnsupported.load()
-	snap.Counters["append_log_outcome_too_large"] = p.appendLogOutcomeTooLarge.load()
-	snap.Counters["append_log_outcome_error"] = p.appendLogOutcomeError.load()
-	snap.Counters["append_log_full_rewrite_count"] = p.appendLogFullRewriteCount.load()
-	snap.Counters["append_log_full_rewrite_bytes"] = p.appendLogFullRewriteBytes.load()
-	snap.Counters["append_log_generation_reset_count"] = p.appendLogGenerationResetCount.load()
-	snap.Counters["append_log_generation_reset_bytes"] = p.appendLogGenerationResetBytes.load()
-	snap.Counters["append_log_generation_reset_shadow_ready"] = p.appendLogGenerationResetShadowReady.load()
-	snap.Counters["append_log_generation_reset_shadow_degraded"] = p.appendLogGenerationResetShadowDegraded.load()
-	snap.Counters["append_log_rebase_retry_count"] = p.appendLogRebaseRetryCount.load()
-	snap.Counters["append_log_fsync_append_count"] = p.appendLogFsyncAppendCount.load()
-	snap.Counters["append_log_fsync_append_total_ns"] = p.appendLogFsyncAppendTotalNS.load()
-	snap.Counters["append_log_fsync_append_max_ns"] = p.appendLogFsyncAppendMaxNS.load()
-	snap.Counters["append_log_fsync_full_rewrite_count"] = p.appendLogFsyncRewriteCount.load()
-	snap.Counters["append_log_fsync_full_rewrite_total_ns"] = p.appendLogFsyncRewriteTotalNS.load()
-	snap.Counters["append_log_fsync_full_rewrite_max_ns"] = p.appendLogFsyncRewriteMaxNS.load()
 	snap.Counters["sse_change"] = p.sseChange.load()
 	snap.Counters["sse_reset"] = p.sseReset.load()
 	snap.Counters["sse_self_filtered"] = p.sseSelfFiltered.load()

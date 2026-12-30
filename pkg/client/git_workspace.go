@@ -128,6 +128,54 @@ type GitOverlayEntry struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
+type GitOverlayPrecondition struct {
+	Exists         bool   `json:"exists"`
+	Op             string `json:"op,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	StorageType    string `json:"storage_type,omitempty"`
+	StorageRef     string `json:"storage_ref,omitempty"`
+	ChecksumSHA256 string `json:"checksum_sha256,omitempty"`
+	SizeBytes      *int64 `json:"size_bytes,omitempty"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
+}
+
+type GitOverlayRenameRequest struct {
+	OpID        string                  `json:"op_id,omitempty"`
+	SrcPath     string                  `json:"src_path"`
+	DstPath     string                  `json:"dst_path"`
+	DstEntry    GitOverlayEntryRequest  `json:"dst_entry"`
+	SrcWhiteout *GitOverlayEntryRequest `json:"src_whiteout,omitempty"`
+	ExpectedSrc *GitOverlayPrecondition `json:"expected_src,omitempty"`
+	ExpectedDst *GitOverlayPrecondition `json:"expected_dst,omitempty"`
+}
+
+type GitOverlayRenameResponse struct {
+	SrcEntry GitOverlayEntry `json:"src_entry"`
+	DstEntry GitOverlayEntry `json:"dst_entry"`
+	Replayed bool            `json:"replayed,omitempty"`
+}
+
+type GitOverlayRenameStatusResponse struct {
+	Committed bool             `json:"committed"`
+	SrcEntry  *GitOverlayEntry `json:"src_entry,omitempty"`
+	DstEntry  *GitOverlayEntry `json:"dst_entry,omitempty"`
+}
+
+type GitOverlayRenameAbortRequest struct {
+	OpID          string                  `json:"op_id"`
+	SrcPath       string                  `json:"src_path"`
+	DstPath       string                  `json:"dst_path,omitempty"`
+	ExpectedSrc   *GitOverlayPrecondition `json:"expected_src"`
+	ExpectedDst   *GitOverlayPrecondition `json:"expected_dst,omitempty"`
+	SrcFenceEntry *GitOverlayEntryRequest `json:"src_fence_entry,omitempty"`
+}
+
+type GitOverlayRenameAbortResponse struct {
+	Outcome  string           `json:"outcome"` // "committed" | "aborted" | "indeterminate"
+	SrcEntry *GitOverlayEntry `json:"src_entry,omitempty"`
+	DstEntry *GitOverlayEntry `json:"dst_entry,omitempty"`
+}
+
 func (c *Client) UpsertGitWorkspace(ctx context.Context, req GitWorkspaceRequest) (*GitWorkspace, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -457,7 +505,117 @@ func (c *Client) GetGitOverlayEntry(ctx context.Context, workspaceID, relPath st
 }
 
 func (c *Client) ListGitOverlayEntries(ctx context.Context, workspaceID string) ([]GitOverlayEntry, error) {
+	var (
+		all   []GitOverlayEntry
+		after string
+		seen  map[string]struct{}
+	)
+	for {
+		entries, nextAfter, err := c.listGitOverlayEntriesPage(ctx, workspaceID, after)
+		if err != nil {
+			return nil, err
+		}
+		if len(all) == 0 {
+			all = entries
+		} else {
+			all = append(all, entries...)
+		}
+		if nextAfter == "" {
+			break
+		}
+		if nextAfter == after {
+			return nil, fmt.Errorf("list git overlay entries %s: non-advancing cursor %q", workspaceID, nextAfter)
+		}
+		if len(entries) == 0 {
+			return nil, fmt.Errorf("list git overlay entries %s: empty page with next_after %q", workspaceID, nextAfter)
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, repeated := seen[nextAfter]; repeated {
+			return nil, fmt.Errorf("list git overlay entries %s: repeated cursor %q", workspaceID, nextAfter)
+		}
+		seen[nextAfter] = struct{}{}
+		after = nextAfter
+	}
+	return all, nil
+}
+
+func (c *Client) listGitOverlayEntriesPage(ctx context.Context, workspaceID, after string) ([]GitOverlayEntry, string, error) {
 	u := c.baseURL + "/v1/git-workspaces/" + url.PathEscape(workspaceID) + "/overlay"
+	if after != "" {
+		values := url.Values{}
+		values.Set("after", after)
+		u += "?" + values.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		return nil, "", readError(resp)
+	}
+	var out struct {
+		Entries   []GitOverlayEntry `json:"entries"`
+		NextAfter string            `json:"next_after"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, "", fmt.Errorf("decode git overlay entries: %w", err)
+	}
+	return out.Entries, out.NextAfter, nil
+}
+
+func (c *Client) RenameGitOverlayEntry(ctx context.Context, workspaceID string, req GitOverlayRenameRequest) (*GitOverlayRenameResponse, error) {
+	if strings.TrimSpace(workspaceID) == "" {
+		return nil, fmt.Errorf("workspaceID must not be empty")
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	u := c.baseURL + "/v1/git-workspaces/" + url.PathEscape(workspaceID) + "/overlay/rename"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := c.do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		return nil, readError(resp)
+	}
+	var out GitOverlayRenameResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("decode git overlay rename response: %w", err)
+	}
+	return &out, nil
+}
+
+func (c *Client) GetGitOverlayRenameStatus(ctx context.Context, workspaceID, opID, srcPath, dstPath string) (*GitOverlayRenameStatusResponse, error) {
+	if strings.TrimSpace(workspaceID) == "" {
+		return nil, fmt.Errorf("workspaceID must not be empty")
+	}
+	if strings.TrimSpace(opID) == "" {
+		return nil, fmt.Errorf("opID must not be empty")
+	}
+	if strings.TrimSpace(srcPath) == "" {
+		return nil, fmt.Errorf("srcPath must not be empty")
+	}
+	values := url.Values{}
+	values.Set("op_id", opID)
+	values.Set("src_path", srcPath)
+	if dstPath != "" {
+		values.Set("dst_path", dstPath)
+	}
+	u := c.baseURL + "/v1/git-workspaces/" + url.PathEscape(workspaceID) + "/overlay/rename?" + values.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -470,11 +628,47 @@ func (c *Client) ListGitOverlayEntries(ctx context.Context, workspaceID string) 
 	if resp.StatusCode >= 300 {
 		return nil, readError(resp)
 	}
-	var out struct {
-		Entries []GitOverlayEntry `json:"entries"`
-	}
+	var out GitOverlayRenameStatusResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode git overlay entries: %w", err)
+		return nil, fmt.Errorf("decode git overlay rename status: %w", err)
 	}
-	return out.Entries, nil
+	return &out, nil
+}
+
+func (c *Client) AbortGitOverlayRename(ctx context.Context, workspaceID string, req GitOverlayRenameAbortRequest) (*GitOverlayRenameAbortResponse, error) {
+	if strings.TrimSpace(workspaceID) == "" {
+		return nil, fmt.Errorf("workspaceID must not be empty")
+	}
+	if strings.TrimSpace(req.OpID) == "" {
+		return nil, fmt.Errorf("opID must not be empty")
+	}
+	if strings.TrimSpace(req.SrcPath) == "" {
+		return nil, fmt.Errorf("srcPath must not be empty")
+	}
+	if req.ExpectedSrc == nil {
+		return nil, fmt.Errorf("expectedSrc must not be nil")
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	u := c.baseURL + "/v1/git-workspaces/" + url.PathEscape(workspaceID) + "/overlay/rename/abort"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := c.do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		return nil, readError(resp)
+	}
+	var out GitOverlayRenameAbortResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("decode git overlay rename abort response: %w", err)
+	}
+	return &out, nil
 }

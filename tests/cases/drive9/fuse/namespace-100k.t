@@ -293,8 +293,8 @@ def cleanup(c):
     # One server-side recursive delete: it needs no mount, so it also covers a
     # failed remount, and at 100k it was measured at 225s instead of the >1200s
     # a per-file walk through the mount costs. The CLI reads its endpoint and
-    # credential from DRIVE9_SERVER / DRIVE9_API_KEY, which is how
-    # s3-express-wal.t hands it the engine's SERVER / API_KEY.
+    # credential from DRIVE9_SERVER / DRIVE9_API_KEY, populated from the
+    # engine's SERVER / API_KEY.
     remote = os.environ.get("NS_REMOTE_ROOT", "")
     cli = os.environ.get("CLI", "")
     server = os.environ.get("SERVER", "")

@@ -19,14 +19,14 @@ Every endpoint in this specification carries one of two contract tags:
 - **Base URL**: `http(s)://<host>` (local dev default `http://127.0.0.1:9009`). Business routes live under `/v1/*` except V2 multipart uploads under `/v2/uploads/*` and local S3 mock object routes under `/s3/*`.
 - **Content Types**:
   - Default request/response payloads: `application/json`.
-  - Raw file reads/writes & `append-log`: `application/octet-stream` (symlinks return target text; object-backed single-layout reads may return `302 Found` to a presigned GET URL; extent reads return `206 Partial Content` JSON block read plans).
+  - Raw file reads/writes: `application/octet-stream` (symlinks return target text; object-backed single-layout reads may return `302 Found` to a presigned GET URL; extent reads return `206 Partial Content` JSON block read plans).
   - Streams: `text/event-stream` for `/v1/events` SSE; `application/x-ndjson` for `/v1/journals/*/entries`, `/v1/journal-entries`, and `/v1/runtime/exec`.
 - **Paths & Header Source Encoding**:
   - URL paths under `/v1/fs/{path}` are absolute, UTF-8 (NFC-normalized on `drive9-server`), disallow `\` and `..` traversal above `/`. Canonical file paths never end with `/`; canonical directory paths end with `/` (lookup accepts directory paths with or without trailing `/`).
   - Special characters in URL paths (` `, `#`, `?`, `%`, non-ASCII UTF-8) MUST be percent-encoded on the request line.
   - Cross-path headers (`X-Dat9-Copy-Source`, `X-Dat9-Rename-Source`, `X-Dat9-Hardlink-Source`) accept either raw UTF-8 absolute paths (when `X-Dat9-Path-Encoding` is absent) or unpadded URL-safe base64 when `X-Dat9-Path-Encoding: base64url` is set. Any other `X-Dat9-Path-Encoding` value MUST be rejected with `400`.
 - **Selector Presence Rule**:
-  - Query action selectors on `/v1/fs/{path}` (`?stat`, `?list`, `?mkdir`, `?create`, `?copy`, `?rename`, `?hardlink`, `?symlink`, `?chmod`, `?setmeta`, `?append`, `?append-log`, `?find`, `?tasks`) match by **query key presence**: both bare `?mkdir` and `?mkdir=1` are valid and equivalent.
+  - Query action selectors on `/v1/fs/{path}` (`?stat`, `?list`, `?mkdir`, `?create`, `?copy`, `?rename`, `?hardlink`, `?symlink`, `?chmod`, `?setmeta`, `?append`, `?find`, `?tasks`) match by **query key presence**: both bare `?mkdir` and `?mkdir=1` are valid and equivalent.
 - **Actor & Idempotency Headers**:
   - `X-Dat9-Actor`: optional client/mount actor identifier echoed into `/v1/events` SSE notifications so a FUSE mount can distinguish its own landed mutations from remote peers.
   - `Idempotency-Key`: required UUID header on `POST /v1/journals/{journal_id}/entries` and `POST /v1/runtime/executions`.
@@ -97,7 +97,6 @@ Every endpoint in this specification carries one of two contract tags:
       "event_ingest": true
     },
     "storage_capabilities": {
-      "append_log_v1": true,
       "batch_write_mode_v1": true,
       "completion_identity_v1": true,
       "batch_upload_presigned_v1": true
@@ -278,7 +277,6 @@ Because `resource_id` is the inode UUID/hex identity, the `ETag` changes on ever
 | `?rename` | Header `X-Dat9-Rename-Source` (+ optional `X-Dat9-Path-Encoding: base64url`) | `200 {"status": "ok", "revision": <rev>}`. Replaces target file atomically, moves directory subtrees, **preserves `revision` and `resource_id`**. Destination is existing dir -> `409`. |
 | `?hardlink` | Header `X-Dat9-Hardlink-Source` | `200 {"status": "ok", "revision": <rev>}`. Shares `resource_id` and `nlink` with source; content writes via any link update all aliases. Existing dst -> `409`. |
 | `?symlink` | JSON `{"target": "<non-empty>"}` | `200 {"status": "ok", "revision": 1}`. Empty target -> `400`; existing dst -> `409`. |
-| `?append-log` | Raw bytes + `Content-Length` + `X-Dat9-Expected-Revision` + `X-Dat9-Expected-Size` | `200 {"revision": <rev>, "size_bytes": <new_size>}`. Mismatched revision/size -> `409` (`append_log_conflict`). |
 | `?append` | JSON `{append_size, part_size?, expected_revision?}` | `202` `AppendPlan`. |
 
 ### 4.11 `DELETE /v1/fs/{path}`
@@ -418,6 +416,40 @@ All batch endpoints accept `POST` only; any other HTTP method returns `405 Metho
 5. **Object Credentials (`POST /v1/object-credentials`)**: STS credential minting for `s3://`, `cos://`, `tos://`, `oss://`, `gs://`, `az://`.
 6. **Runtime Execution (`/v1/runtime/*`)**: `GET /v1/runtime/capabilities`, streaming `POST /v1/runtime/exec` (`application/x-ndjson`), async `POST|GET /v1/runtime/executions*` + `/cancel`.
 7. **Admin Control Plane (`/v1/admin/*`)**: organization tenants, tenant pools, object backends, embedding/extract provider configs, Loki log queries, and cross-region migration orchestration.
+
+### 8.1 Backup and restore prerequisites
+
+The backup and token scenarios target a deployed `drive9-server` with the
+`[prod-ext]` APIs. The legacy Go server in this checkout lacks these extensions.
+
+Run `drive9/api/backup-restore-api` against a paid organization with a backup worker.
+Set `DRIVE9_TIDBCLOUD_PUBLIC_KEY` and `DRIVE9_TIDBCLOUD_PRIVATE_KEY` in the environment.
+The case creates a temporary source and two restore targets. It checks backup names,
+per-backup retention (1–30 days), inheritance of the tenant default, restore metadata,
+events on both file systems, and recovery of inline and object-backed bytes after deletion.
+
+If a create or restore response is lost, cleanup uses the `display_name` substring
+filter on `GET /v1/admin/tenants`. It requires one exact name match and checks the
+tenant ID, display name, `label["smoke-run"]` and project placement (including an
+absent `project_id`) against `GET /v1/admin/tenants/{id}` before deletion.
+
+The separate `backup-policy` tier runs only the scenarios whose prerequisites are set.
+Use a staging deployment and supply a simulator tenant via `DRIVE9_API_KEY` when the
+deployment disables anonymous provisioning. The tests create their own temporary tenants.
+
+| Case | Required environment and access |
+|---|---|
+| `drive9/api/backup-free` | Set `DRIVE9_TEST_FREE_BACKUP=1` and use the key pair of a free organization with a spare tenant slot. Creation must return 402 and `free_backup_forbidden`. |
+| `drive9/api/backup-limit` | Use the paid key pair and set `DRIVE9_TEST_BACKUP_LIMIT` to the configured per-tenant limit (1–10). Creates that many backups and expects 409 and `backup_limit_reached` on the next request. |
+| `drive9/api/backup-project` | Set `DRIVE9_TEST_BACKUP_JWT_TOKEN` (raw JWT), `DRIVE9_TEST_BACKUP_ORG`, `DRIVE9_TEST_SOURCE_PROJECT` and `DRIVE9_TEST_TARGET_PROJECT`. Use two distinct projects with tenant read and modify access in both. Requires inner authentication. |
+
+### 8.2 Token prerequisites
+
+`drive9/api/tokens` requires owner access to `GET /v1/tokens`. Each page returns
+`tokens` and an optional `next_offset` for the next request's `offset`. The case
+checks every page for leaked credentials. Only 404 and 501 on the initial probe
+indicate an unsupported deployment. A 405 fails the case. Set
+`DRIVE9_REQUIRE_TOKENS=1` to make an unsupported endpoint fail the case too.
 
 ---
 

@@ -10,6 +10,7 @@ pub mod mounts;
 pub mod s3;
 pub mod store;
 pub mod uploads;
+pub mod v2_meta;
 
 #[cfg(test)]
 mod tests;
@@ -205,6 +206,7 @@ fn router(state: Arc<AppState>) -> axum::Router {
         .route("/v1/uploads/{*rest}", any(v1_uploads_route))
         .route("/v2/uploads/initiate", post(v2_initiate_route))
         .route("/v2/uploads/{*rest}", any(v2_uploads_route))
+        .route("/v2/meta/{*rest}", any(v2_meta::handle))
         .layer(axum::extract::DefaultBodyLimit::max(
             256 * 1024 * 1024,
         ))
@@ -390,7 +392,6 @@ async fn tenant_status(
                 "event_ingest": true,
             },
             "storage_capabilities": {
-                "append_log_v1": true,
                 "batch_write_mode_v1": true,
                 "completion_identity_v1": true,
                 "batch_upload_presigned_v1": false,

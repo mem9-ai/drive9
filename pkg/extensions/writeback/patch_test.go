@@ -1,6 +1,7 @@
 package writeback
 
 import (
+	"bytes"
 	"context"
 	"net/http/httptest"
 	"strings"
@@ -269,5 +270,46 @@ func TestWriteSyncPerWriteEditsPatch(t *testing.T) {
 	}
 	if err := res.Handle.Release(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPatchRestoresSpilledDirtyPart(t *testing.T) {
+	b := testbackend.NewBackend()
+	ch, w := newStagedStack(t, PolicyCloseSync, b)
+	ctx := t.Context()
+	w.opts.Client.Warm(ctx)
+	const size = 11 << 20
+	seedLargeFile(t, ch, "/big.bin", size, 'A')
+	res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/big.bin", Flags: syscall.O_RDWR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Repeat([]byte{'A'}, size)
+	for _, off := range []int64{0, 8 << 20} {
+		if err := res.Handle.Write(ctx, off, []byte("B")); err != nil {
+			t.Fatal(err)
+		}
+		want[off] = 'B'
+	}
+	// Losing the spill must fail before PATCH, leaving the dirty image retryable.
+	h := res.Handle.(*bufferingHandle)
+	h.mu.Lock()
+	restore := h.buf.RestorePart
+	h.buf.RestorePart = nil
+	h.mu.Unlock()
+	if _, attempted, err := h.commitPatched(ctx); !attempted || err == nil {
+		t.Fatal("missing spill should fail the patch")
+	}
+	h.mu.Lock()
+	h.buf.RestorePart = restore
+	h.mu.Unlock()
+	if err := res.Handle.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Requests()["PATCH /v1/fs/big.bin"]; got != 1 {
+		t.Fatalf("patch plans = %d, want 1", got)
+	}
+	if n, ok := b.Node("/big.bin"); !ok || !bytes.Equal(n.Data, want) {
+		t.Fatalf("patched content mismatch: size=%d leading zeros=%d", len(n.Data), len(n.Data)-len(bytes.TrimLeft(n.Data, "\x00")))
 	}
 }

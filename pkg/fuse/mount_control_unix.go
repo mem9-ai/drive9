@@ -29,7 +29,7 @@ type mountControlServer struct {
 	connMu     sync.Mutex
 	conns      map[net.Conn]context.CancelFunc
 	handlers   sync.WaitGroup
-	fs         *FS
+	fs         runtimeFS
 	listener   net.Listener
 	socketPath string
 	mountPt    string
@@ -39,26 +39,26 @@ type mountControlServer struct {
 	drainMu    sync.Mutex
 }
 
-func startMountControlServer(mountPoint, layer string, fs *FS) (*mountControlServer, error) {
+func startMountControlServer(mountPoint, layer string, fs runtimeFS) (*mountControlServer, error) {
 	return startMountControlServerWithView(mountPoint, layer, fs, nil)
 }
 
 func startMountViewControlServer(mountPoint string, view *mountViewSwitch) (*mountControlServer, error) {
-	if view == nil || view.journal == nil || view.adapter == nil || view.current == nil || view.current.fs == nil {
+	if view == nil || view.journal == nil || view.adapter == nil || view.current.runtimeFS() == nil {
 		return nil, errors.New("incomplete mount view control")
 	}
-	return startMountControlServerWithView(mountPoint, view.current.binding.LayerID, view.current.fs, view)
+	return startMountControlServerWithView(mountPoint, view.current.binding.LayerID, view.current.runtimeFS(), view)
 }
 
-func startMountControlServerWithView(mountPoint, layer string, fs *FS, view *mountViewSwitch) (*mountControlServer, error) {
+func startMountControlServerWithView(mountPoint, layer string, fs runtimeFS, view *mountViewSwitch) (*mountControlServer, error) {
 	socketPath := mountstate.ControlSocketPath(mountPoint)
 	ln, lock, err := listenMountControl(socketPath)
 	if err != nil {
 		return nil, err
 	}
 	mp := mountPoint
-	if mp == "" && fs != nil {
-		mp = fs.mountPoint()
+	if mp == "" && !isNilRuntimeFS(fs) {
+		mp = fs.MountPoint()
 	}
 	if abs, err := filepath.Abs(mp); err == nil && mp != "" {
 		mp = abs
@@ -153,11 +153,22 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 		if err := json.NewEncoder(conn).Encode(status); err != nil {
 			return
 		}
-		if op != "ping" || !status.OK || s.view == nil {
+		if op != "ping" || !status.OK {
 			return
 		}
 		req, err = readMountControlFrame(reader)
 		if err != nil {
+			return
+		}
+		if req.Op == "fs-bindings" {
+			timeout := req.Timeout()
+			_ = conn.SetDeadline(time.Now().Add(timeout + 5*time.Second))
+			ctx, cancel := context.WithTimeout(parent, timeout)
+			defer cancel()
+			s.handleFSBindings(ctx, conn, req.FSBinding)
+			return
+		}
+		if s.view == nil {
 			return
 		}
 		if req.Op == "tool-mounts" {
@@ -214,6 +225,29 @@ func (s *mountControlServer) handleToolMounts(parent context.Context, conn net.C
 	_ = json.NewEncoder(conn).Encode(resp)
 }
 
+func (s *mountControlServer) handleFSBindings(ctx context.Context, conn net.Conn, update *mountcontrol.FSBindingUpdate) {
+	var (
+		binding *mountcontrol.FSBinding
+		err     error
+	)
+	if s.view == nil {
+		err = &fsBindingControlError{kind: "unsupported", err: errors.New("fs binding requires a FUSE mount control view")}
+	} else {
+		binding, err = s.view.fsBindings(ctx, update)
+	}
+	resp := mountcontrol.StatusResponse{
+		OK:         err == nil,
+		Op:         "fs-bindings",
+		MountPoint: s.mountPoint(),
+		FSBinding:  binding,
+	}
+	if err != nil {
+		resp.Error = err.Error()
+		resp.ErrorKind = fsBindingErrorKind(err)
+	}
+	_ = json.NewEncoder(conn).Encode(resp)
+}
+
 type mountControlFrame struct {
 	mountcontrol.DrainRequest
 	mountcontrol.SwitchRequest
@@ -246,8 +280,8 @@ func (s *mountControlServer) status(op string) mountcontrol.StatusResponse {
 		Layer:      &layer,
 	}
 	if s.view == nil {
-		if s.fs != nil {
-			resp.RemoteRoot = s.fs.rootTag
+		if !isNilRuntimeFS(s.fs) {
+			resp.RemoteRoot = s.fs.RemoteRootTag()
 		}
 		return resp
 	}
@@ -277,8 +311,8 @@ func (s *mountControlServer) mountPoint() string {
 	if s.mountPt != "" {
 		return s.mountPt
 	}
-	if s.fs != nil {
-		return s.fs.mountPoint()
+	if !isNilRuntimeFS(s.fs) {
+		return s.fs.MountPoint()
 	}
 	return ""
 }

@@ -6,9 +6,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/mountstate"
@@ -24,11 +27,54 @@ type ToolMountUpdate struct {
 	ExpectedLayerID string `json:"expected_layer_id"`
 }
 
+// FSBindingUpdate selects one Published FS binding operation: omitted -> query,
+// path+fs_id -> bind, path+expected_fs_id -> unbind.
+type FSBindingUpdate struct {
+	Path         string `json:"path,omitempty"`
+	FSID         string `json:"fs_id,omitempty"`
+	ExpectedFSID string `json:"expected_fs_id,omitempty"`
+}
+
+// FSBinding is one live Published FS binding.
+type FSBinding struct {
+	Path string `json:"path"`
+	FSID string `json:"fs_id"`
+}
+
+// FSBindingError preserves the mount control error kind and message so the CLI
+// can map permanent/unsupported to exit 5 and transient to exit 6.
+type FSBindingError struct {
+	Kind    string
+	Message string
+}
+
+func (e *FSBindingError) Error() string {
+	if e == nil {
+		return "fs binding control error"
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Kind != "" {
+		return "fs binding control error: " + e.Kind
+	}
+	return "fs binding control error"
+}
+
+// ErrorKind returns the stable mountcontrol error kind.
+func (e *FSBindingError) ErrorKind() string {
+	if e == nil {
+		return ""
+	}
+	return e.Kind
+}
+
 type DrainRequest struct {
 	// Op selects drain (default), status, ping, a switch operation, or a tool mapping operation.
 	Op        string           `json:"op,omitempty"`
 	TimeoutMS int64            `json:"timeout_ms,omitempty"`
 	ToolMount *ToolMountUpdate `json:"tool_mount,omitempty"`
+	FSBinding *FSBindingUpdate `json:"fs_binding,omitempty"`
 }
 
 type StatusResponse struct {
@@ -40,6 +86,7 @@ type StatusResponse struct {
 	StartedAt  time.Time                 `json:"started_at,omitempty"`
 	Layer      *string                   `json:"layer,omitempty"`
 	Error      string                    `json:"error,omitempty"`
+	ErrorKind  string                    `json:"error_kind,omitempty"`
 	ViewSwitch bool                      `json:"view_switch,omitempty"`
 	Recovering bool                      `json:"recovering,omitempty"`
 	MountID    string                    `json:"mount_id,omitempty"`
@@ -47,6 +94,7 @@ type StatusResponse struct {
 	Binding    *mountstate.SwitchBinding `json:"binding,omitempty"`
 	Pending    *mountstate.SwitchReceipt `json:"pending,omitempty"`
 	ToolMounts map[string]string         `json:"tool_mounts,omitzero"`
+	FSBinding  *FSBinding                `json:"fs_binding,omitempty"`
 }
 
 func (r DrainRequest) Timeout() time.Duration {
@@ -152,6 +200,10 @@ func RequestStatus(ctx context.Context, socketPath string, timeout time.Duration
 }
 
 func exchangeStatus(ctx context.Context, socketPath string, timeout time.Duration, point string, req DrainRequest) (*StatusResponse, error) {
+	return exchangeStatusWithFraming(ctx, socketPath, timeout, point, req, false, true)
+}
+
+func exchangeStatusWithFraming(ctx context.Context, socketPath string, timeout time.Duration, point string, req DrainRequest, framed, requireMountID bool) (*StatusResponse, error) {
 	if socketPath == "" {
 		return nil, fmt.Errorf("missing mount control socket")
 	}
@@ -169,17 +221,36 @@ func exchangeStatus(ctx context.Context, socketPath string, timeout time.Duratio
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
-	enc, dec := json.NewEncoder(conn), json.NewDecoder(conn)
+	enc := json.NewEncoder(conn)
+	var dec *json.Decoder
+	var reader *bufio.Reader
+	if framed {
+		reader = bufio.NewReader(conn)
+	} else {
+		dec = json.NewDecoder(conn)
+	}
+	readStatus := func(dst *StatusResponse) error {
+		if !framed {
+			return dec.Decode(dst)
+		}
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			if !errors.Is(err, io.EOF) || len(line) == 0 {
+				return err
+			}
+		}
+		return json.Unmarshal(line, dst)
+	}
 	if point != "" {
 		// Verify the endpoint on this connection before sending any update.
 		if err := enc.Encode(DrainRequest{Op: "ping"}); err != nil {
 			return nil, err
 		}
 		var st StatusResponse
-		if err := dec.Decode(&st); err != nil {
+		if err := readStatus(&st); err != nil {
 			return nil, fmt.Errorf("identify mount: %w", err)
 		}
-		if !st.OK || st.Op != "ping" || st.Recovering || st.MountID == "" || st.MountPoint != point {
+		if !st.OK || st.Op != "ping" || st.Recovering || (requireMountID && st.MountID == "") || st.MountPoint != point {
 			return nil, fmt.Errorf("cannot confirm mount %q on the control socket", point)
 		}
 	}
@@ -187,7 +258,7 @@ func exchangeStatus(ctx context.Context, socketPath string, timeout time.Duratio
 		return nil, fmt.Errorf("write status request: %w", err)
 	}
 	var resp StatusResponse
-	if err := dec.Decode(&resp); err != nil {
+	if err := readStatus(&resp); err != nil {
 		return nil, fmt.Errorf("read status response: %w", err)
 	}
 	if !resp.OK {
@@ -197,6 +268,114 @@ func exchangeStatus(ctx context.Context, socketPath string, timeout time.Duratio
 		return &resp, fmt.Errorf("mount control status: not ok")
 	}
 	return &resp, nil
+}
+
+// RequestFSBindings queries or updates the single Published FS binding on a
+// live Main v2 FUSE mount.
+func RequestFSBindings(ctx context.Context, socketPath, mountPoint string, update *FSBindingUpdate) (*StatusResponse, error) {
+	if !filepath.IsAbs(mountPoint) {
+		return nil, fmt.Errorf("absolute mountpoint required")
+	}
+	if err := update.Validate(); err != nil {
+		return nil, err
+	}
+	req := DrainRequest{
+		Op:        "fs-bindings",
+		TimeoutMS: DefaultDrainTimeout.Milliseconds(),
+		FSBinding: update,
+	}
+	resp, err := exchangeStatusWithFraming(ctx, socketPath, DefaultDrainTimeout, mountPoint, req, true, false)
+	if err != nil {
+		if resp == nil {
+			return nil, err
+		}
+		if resp.MountPoint != mountPoint {
+			return resp, fmt.Errorf("unconfirmed fs binding error response for %q", mountPoint)
+		}
+		kind := strings.TrimSpace(resp.ErrorKind)
+		legacyUnsupported := kind == "unsupported_operation" ||
+			(resp.Op == "" && (kind == "unsupported" || strings.Contains(resp.Error, "unsupported_operation")))
+		if kind == "unsupported_operation" {
+			kind = "unsupported"
+		}
+		if resp.Op != req.Op && !legacyUnsupported {
+			return resp, fmt.Errorf("invalid fs-binding control error response: %w", err)
+		}
+		if kind == "" && strings.Contains(resp.Error, "unsupported_operation") {
+			kind = "unsupported"
+		}
+		if kind != "" {
+			msg := resp.Error
+			if msg == "" {
+				msg = err.Error()
+			}
+			return resp, &FSBindingError{Kind: kind, Message: msg}
+		}
+		if resp.Op == req.Op {
+			return resp, err
+		}
+		return resp, fmt.Errorf("invalid fs-binding control response: %w", err)
+	}
+	if resp == nil || !resp.OK || resp.Op != req.Op || resp.MountPoint != mountPoint || resp.ErrorKind != "" {
+		return resp, fmt.Errorf("unconfirmed fs-binding control response for %q", mountPoint)
+	}
+	if resp.FSBinding != nil {
+		canon, verr := validateFSBindingResponse(resp.FSBinding)
+		if verr != nil {
+			return resp, fmt.Errorf("invalid fs_binding in control response: %w", verr)
+		}
+		resp.FSBinding.Path = canon
+	}
+	if update == nil {
+		return resp, nil
+	}
+	if update.FSID != "" {
+		if resp.FSBinding == nil || resp.FSBinding.Path != update.Path || resp.FSBinding.FSID != update.FSID {
+			return resp, fmt.Errorf("mount did not confirm the requested fs binding")
+		}
+		return resp, nil
+	}
+	if resp.FSBinding != nil {
+		return resp, fmt.Errorf("mount did not confirm fs unbind")
+	}
+	return resp, nil
+}
+
+// Validate checks an update on both sides of the control socket. Nil queries the binding.
+func (update *FSBindingUpdate) Validate() error {
+	if update == nil {
+		return nil
+	}
+	if _, err := mountstate.ValidateFSBindingPath(update.Path); err != nil {
+		return err
+	}
+	if update.FSID != "" && update.ExpectedFSID != "" {
+		return errors.New("fs_id and expected_fs_id are mutually exclusive")
+	}
+	if update.FSID == "" && update.ExpectedFSID == "" {
+		return errors.New("fs binding update requires fs_id or expected_fs_id")
+	}
+	if update.FSID != "" {
+		return mountstate.ValidatePublishedFSID(update.FSID)
+	}
+	return mountstate.ValidatePublishedFSID(update.ExpectedFSID)
+}
+
+func validateFSBindingResponse(binding *FSBinding) (string, error) {
+	if binding == nil {
+		return "", errors.New("nil binding")
+	}
+	canon, err := mountstate.ValidateFSBindingPath(binding.Path)
+	if err != nil || canon != binding.Path {
+		if err != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("non-canonical binding path %q", binding.Path)
+	}
+	if err := mountstate.ValidatePublishedFSID(binding.FSID); err != nil {
+		return "", err
+	}
+	return canon, nil
 }
 
 // RequestToolMounts queries the local tool map, or conditionally applies one update.

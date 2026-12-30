@@ -8,7 +8,7 @@ drive9 is a Go agent-native filesystem — a network drive with semantic search 
 TiDB/MySQL (metadata), S3 (large files), and db9 (small files + embeddings).
 
 Module: `github.com/mem9-ai/drive9`  
-Go version: 1.25.1 (see `go.mod`)
+Go version: 1.26.12 (see `go.mod`)
 
 ---
 
@@ -82,7 +82,7 @@ staging `drive9-server` deployment instead of the built-in contract server.
 ## Lint and format
 
 ```bash
-make lint            # golangci-lint run (v2.5.0, installed to bin/)
+make lint            # golangci-lint run (v2.14.0, installed to bin/)
 make fmt             # golangci-lint run --fix
 ```
 

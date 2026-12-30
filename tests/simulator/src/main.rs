@@ -73,6 +73,10 @@ enum Commands {
         /// user_allow_other in /etc/fuse.conf when mounting as non-root
         #[arg(long, default_value_t = false)]
         allow_other: bool,
+        /// explicitly pass --exclusive=true or --exclusive=false to `drive9 mount`
+        /// (omit to use the CLI's default, which is true)
+        #[arg(long)]
+        exclusive: Option<bool>,
         /// TiDB Cloud public key for tidb_cloud_native provisioning
         #[arg(long)]
         tidbcloud_public_key: Option<String>,
@@ -222,6 +226,7 @@ fn main() -> Result<()> {
             overlay,
             write_cache_size_mb,
             allow_other,
+            exclusive,
             tidbcloud_public_key,
             tidbcloud_private_key,
             payload_dir,
@@ -247,6 +252,7 @@ fn main() -> Result<()> {
             overlay,
             write_cache_size_mb,
             allow_other,
+            exclusive,
             tidbcloud_public_key,
             tidbcloud_private_key,
             fstest,

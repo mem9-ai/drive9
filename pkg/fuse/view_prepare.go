@@ -20,8 +20,8 @@ var errViewPrepareFailed = errors.New("mount view drain prepare failed")
 //	4.   current.Drain(ctx) -> PREPARE_FAILED (dirty data retained in current).
 //	5.   Extension ViewSwitchGater/ReexecGater + EntryNotify/InodeNotify/root fence
 //	     + 1s waitForCleanup until nonRootKernelLookupCount == 0 + atIdle recheck -> EBUSY.
-func (v *viewRequestFS) prepareViewSwitch(ctx context.Context, current *FS, notifier viewCacheNotifier, fenceRoot func(context.Context) error) (pause *viewPause, plan viewCacheInvalidation, err error) {
-	if current == nil || notifier == nil || fenceRoot == nil || v.currentTarget().fs != current {
+func (v *viewRequestFS) prepareViewSwitch(ctx context.Context, current runtimeFS, notifier viewCacheNotifier, fenceRoot func(context.Context) error) (pause *viewPause, plan viewCacheInvalidation, err error) {
+	if isNilRuntimeFS(current) || notifier == nil || fenceRoot == nil || v.currentTarget().fs != current {
 		return nil, plan, errViewGenerationConflict
 	}
 	pause, err = v.admission.pause()
@@ -37,21 +37,21 @@ func (v *viewRequestFS) prepareViewSwitch(ctx context.Context, current *FS, noti
 	if err = pause.wait(ctx); err != nil {
 		return pause, plan, err
 	}
-	if v.unmounted.Load() || current.unmounted.Load() {
+	if v.unmounted.Load() || current.Unmounted() {
 		return pause, plan, errViewUnmounted
 	}
-	if current.HandleCount() != 0 || current.DirCount() != 0 || current.heldLockCount() != 0 {
+	if current.HandleCount() != 0 || current.DirCount() != 0 || current.HeldLockCount() != 0 {
 		return pause, plan, fmt.Errorf("mount view has open handles or locks: %w", syscall.EBUSY)
 	}
 	if drained := current.Drain(ctx); !drained.OK {
 		return pause, plan, fmt.Errorf("%w (%s): %s", errViewPrepareFailed, drained.ErrorKind, drained.Error)
 	}
-	for _, refusal := range current.viewSwitchPreflight().Refusals {
+	for _, refusal := range current.ViewSwitchPreflight().Refusals {
 		if refusal.Gate != "inode_nlookup" {
 			return pause, plan, fmt.Errorf("mount view %s: %s: %w", refusal.Gate, refusal.Reason, syscall.EBUSY)
 		}
 	}
-	plan, err = prepareViewCacheInvalidation(current.inodes.Snapshot())
+	plan, err = current.ViewCachePlan()
 	if err != nil {
 		return pause, plan, err
 	}
@@ -64,7 +64,7 @@ func (v *viewRequestFS) prepareViewSwitch(ctx context.Context, current *FS, noti
 	forgetCtx, cancel := context.WithTimeout(ctx, viewForgetWait)
 	defer cancel()
 	err = pause.waitForCleanup(forgetCtx, func() bool {
-		return v.unmounted.Load() || current.unmounted.Load() || current.nonRootKernelLookupCount() == 0
+		return v.unmounted.Load() || current.Unmounted() || current.NonRootKernelLookupCount() == 0
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -79,14 +79,14 @@ func (v *viewRequestFS) prepareViewSwitch(ctx context.Context, current *FS, noti
 	return pause, plan, err
 }
 
-func (v *viewRequestFS) checkViewSwitch(current *FS) error {
-	if v.unmounted.Load() || current.unmounted.Load() {
+func (v *viewRequestFS) checkViewSwitch(current runtimeFS) error {
+	if isNilRuntimeFS(current) || v.unmounted.Load() || current.Unmounted() {
 		return errViewUnmounted
 	}
 	if v.currentTarget().fs != current {
 		return errViewGenerationConflict
 	}
-	if result := current.viewSwitchPreflight(); !result.OK {
+	if result := current.ViewSwitchPreflight(); !result.OK {
 		return fmt.Errorf("mount view retains references or private extension state (%v): %w", result.Refusals, syscall.EBUSY)
 	}
 	return nil

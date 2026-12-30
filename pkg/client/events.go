@@ -12,23 +12,38 @@ import (
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
+// FSEventMeta carries optional structured directory and rename invalidation
+// identifiers emitted alongside inode-enriched filesystem events.
+type FSEventMeta struct {
+	SrcName         string `json:"src_name,omitempty"`
+	DstParentNodeID string `json:"dst_parent_node_id,omitempty"`
+	DstName         string `json:"dst_name,omitempty"`
+	ReplacedNodeID  string `json:"replaced_node_id,omitempty"`
+}
+
 // ChangeEvent represents a server-sent filesystem change event.
 type ChangeEvent struct {
-	Seq   uint64 `json:"seq"`
-	Path  string `json:"path"`
-	Op    string `json:"op"`
-	Actor string `json:"actor,omitempty"`
-	Ts    int64  `json:"ts"`
+	Seq          uint64       `json:"seq"`
+	Path         string       `json:"path"`
+	Op           string       `json:"op"`
+	Actor        string       `json:"actor,omitempty"`
+	Ts           int64        `json:"ts"`
+	NodeID       string       `json:"node_id,omitempty"`
+	ParentNodeID string       `json:"parent_node_id,omitempty"`
+	EventMeta    *FSEventMeta `json:"event_meta,omitempty"`
 }
 
 // ResetEvent is delivered when the server cannot replay events and the client
 // must invalidate all caches.
 type ResetEvent struct {
-	Seq    uint64 `json:"seq"`
-	Reason string `json:"reason"`
-	Path   string `json:"path,omitempty"`
-	Op     string `json:"op,omitempty"`
-	Actor  string `json:"actor,omitempty"`
+	Seq          uint64       `json:"seq"`
+	Reason       string       `json:"reason"`
+	Path         string       `json:"path,omitempty"`
+	Op           string       `json:"op,omitempty"`
+	Actor        string       `json:"actor,omitempty"`
+	NodeID       string       `json:"node_id,omitempty"`
+	ParentNodeID string       `json:"parent_node_id,omitempty"`
+	EventMeta    *FSEventMeta `json:"event_meta,omitempty"`
 }
 
 // HeartbeatEvent is a server stream-current marker. Seq is the latest server

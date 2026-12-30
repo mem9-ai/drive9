@@ -5,7 +5,7 @@ set -eu
 FILES=${FILES:-80}
 export FILES
 
-fault throttle http-limit --pattern 'PUT' --count 30 \
+fault throttle http-limit --pattern 'PUT,POST /v2/meta/commit-write,POST /v2/meta/alloc-write,POST /v2/meta/batch-create' --count 30 \
     --hold 6s --expect may-fail-inflight
 
 arm throttle

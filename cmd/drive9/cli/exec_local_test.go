@@ -208,3 +208,29 @@ func TestFindLocalMountReportsNonFUSEMount(t *testing.T) {
 		t.Fatalf("webdav mount = %#v, %v", mount, err)
 	}
 }
+
+func TestExecDepsLocalMount(t *testing.T) {
+	req, _ := execTestServer(t, execStarted, execExit0)
+	rt := testExecRuntime(io.Discard, io.Discard)
+	rt.dir = "/mnt/x"
+	rt.server = func() string { return "https://drive9.example" }
+	rt.credential = func() string { return "fp" }
+	rt.findMount = func(string) (*localMount, error) {
+		return &localMount{MountPoint: rt.dir, Kind: mountstate.MountKindFUSE, RemoteRoot: "/repo", Server: rt.server(), Credential: "fp", Rel: "."}, nil
+	}
+	layer := "feature"
+	rt.mountLayer = func(context.Context, *localMount) (string, error) { return layer, nil }
+	uploads := 0
+	rt.syncMount = func(context.Context, *localMount) error { uploads++; return nil }
+	args := []string{"--deps", execDepsID, "jq . input.json"}
+	if err := runExec(t.Context(), args, rt); err == nil || !strings.Contains(err.Error(), "--deps") || uploads != 0 || req.Argv != nil {
+		t.Fatalf("err=%v uploads=%d req=%+v", err, uploads, req)
+	}
+	if err := runExec(t.Context(), append([]string{"-w", "other"}, args...), rt); err != nil || uploads != 0 || req.Workspace.Root != "/other" || req.Workspace.DepsFSID != execDepsID {
+		t.Fatalf("err=%v uploads=%d req=%+v", err, uploads, req)
+	}
+	layer = ""
+	if err := runExec(t.Context(), args, rt); err != nil || uploads != 1 || req.Workspace.Root != "/repo" || req.Workspace.DepsFSID != execDepsID || strings.Join(req.Argv, " ") != "/bin/sh -c jq . input.json" {
+		t.Fatalf("err=%v uploads=%d req=%+v", err, uploads, req)
+	}
+}

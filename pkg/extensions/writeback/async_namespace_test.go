@@ -487,8 +487,16 @@ func TestNonExclusiveModeRemainsSynchronous(t *testing.T) {
 	}
 	defer func() { _ = wb.Stop(context.Background()) }()
 
+	if wb.exclusiveAsyncNS() {
+		t.Fatalf("non-exclusive writeback must not enable exclusive asyncNS")
+	}
 	if wb.asyncNS != nil {
-		t.Fatalf("non-exclusive writeback must not enable asyncNS")
+		wb.asyncNS.mu.Lock()
+		started := wb.asyncNS.workersStarted
+		wb.asyncNS.mu.Unlock()
+		if started {
+			t.Fatalf("non-exclusive writeback must not start asyncNS workers before an async chmod is enqueued")
+		}
 	}
 
 	ch, err := fs.NewChain(wb, coreExt)

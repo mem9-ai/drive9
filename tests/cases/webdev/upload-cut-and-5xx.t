@@ -20,9 +20,9 @@ mv settled/base.txt.part settled/base.txt
 drain --mode require-ok --timeout 120s
 sample settled
 
-fault midcut upload-mid-cut --pattern 'PUT' --count 2 \
+fault midcut upload-mid-cut --pattern 'PUT,POST /v2/meta/commit-write,POST /v2/meta/alloc-write' --count 2 \
     --hold 4s --expect may-fail-inflight
-fault srv5xx http-5xx --pattern 'PUT /v1/fs' --count 2 \
+fault srv5xx http-5xx --pattern 'PUT /v1/fs,POST /v2/meta/commit-write,POST /v2/meta/alloc-write,POST /v2/meta/batch-create' --count 2 \
     --hold 4s --expect may-fail-inflight
 
 # 1. `upload-mid-cut`: truncate PUT bodies halfway and send TCP RST.
@@ -59,7 +59,7 @@ while [ "$i" -le 10 ]; do
   i=$((i + 1))
 done
 
-# 2. `http-5xx`: synthetic 503 Service Unavailable on PUT /v1/fs/*.
+# 2. `http-5xx`: synthetic 503 Service Unavailable on PUT /v1/fs/* or V2 /v2/meta/* writes.
 arm srv5xx
 window --expect may-fail-inflight --timeout 5m -- sh -c '
 i=1

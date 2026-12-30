@@ -1,6 +1,7 @@
 package fuse
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -44,6 +45,8 @@ type MountConfig struct {
 	Token               string
 	PublishedTools      map[string]string
 	publishedTools      *atomic.Pointer[toolMounts]
+	startup             *mountStartupState
+	publishedBinding    *publishedBindingInput
 	MountPoint          string
 	RemoteRoot          string
 	RemoteRootDefaulted bool
@@ -66,6 +69,12 @@ type MountConfig struct {
 	// cached reads and staged writes stays JuiceFS's own LRU decision.
 	ExtentCacheSize        int64
 	DiskReadCacheFreeRatio float64
+	// BlockCacheDirs optionally overrides the immutable 4 MiB BlockKey L2 disk
+	// cache location with one or more host directories (for multi-NVMe striping).
+	BlockCacheDirs []string
+	// BlockCacheVerifyCRC enables Castagnoli CRC32C integrity checks on the
+	// immutable 4 MiB BlockKey L2 disk cache (corrupt files auto-heal from S3).
+	BlockCacheVerifyCRC bool
 
 	DirTTL           time.Duration
 	AttrTTL          time.Duration
@@ -87,6 +96,11 @@ type MountConfig struct {
 	SyncMode         string
 	WritePolicy      string
 
+	// KernelWritebackCache explicitly opts into Linux FUSE_CAP_WRITEBACK_CACHE
+	// (default false). Only takes effect on Linux when Exclusive is true,
+	// ReadOnly is false, and WritePolicy is "" or "writeback".
+	KernelWritebackCache bool
+
 	WritebackLazyStaging bool
 	WritebackSyncWindow  time.Duration
 
@@ -102,8 +116,7 @@ type MountConfig struct {
 	LocalizeQuotaBytes int64
 	LocalizeFreeRatio  float64
 
-	AppendLogPatterns []string
-	PackPaths         []string
+	PackPaths []string
 	// ExtentPaths are path globs whose fresh creates ride the JuiceFS
 	// engine plane from byte zero (content_layout=extent); the builtin
 	// "extent" profile sets ["*"]. Default mounts stay hybrid — creation
@@ -126,6 +139,7 @@ type MountConfig struct {
 	MemoryBudget     int64
 	MemoryBudgetMode string
 
+	ReadAheadKB             *uint32
 	ReadConcurrency         int
 	ParallelReadConcurrency int
 	ParallelReadBlockSize   int64
@@ -209,14 +223,14 @@ func (cfg MountConfig) toProfilingOptions() perf.ProfilingOptions {
 // wires byte-identically to the pre-flag code.
 var defaultExtensionOrder = []string{
 	"core", "sse", "writeback", "xattr", "specials", "extent",
-	"appendlog", "git", "localize", "renameguard", "cache",
+	"git", "localize", "renameguard", "cache",
 }
 
 // knownExtensionNames guards --extensions against typos (an unknown name
 // would otherwise silently not wire).
 var knownExtensionNames = map[string]bool{
 	"core": true, "sse": true, "extent": true, "writeback": true,
-	"xattr": true, "specials": true, "appendlog": true,
+	"xattr": true, "specials": true,
 	"git": true, "localize": true, "renameguard": true,
 	"cache": true,
 }
@@ -360,6 +374,8 @@ type MountOptions struct {
 	ReadCacheTTL           time.Duration // ReadCache TTL (default 30s)
 	DiskReadCacheSize      int64         // disk read cache max size in bytes (default 1GiB)
 	DiskReadCacheFreeRatio float64       // min free-space ratio before disk read cache evicts (default 0.10)
+	BlockCacheDirs         []string      // optional multi-directory NVMe stripe roots for immutable 4 MiB BlockKey cache
+	BlockCacheVerifyCRC    bool          // verify Castagnoli CRC32C checksums on BlockKey disk cache files
 	DirTTL                 time.Duration // DirCache TTL (default 10s)
 	AttrTTL                time.Duration // kernel attr cache TTL (default 60s)
 	EntryTTL               time.Duration // kernel entry cache TTL (default 60s)
@@ -383,7 +399,6 @@ type MountOptions struct {
 	// the effective profile itself and sets this; direct library callers leave
 	// it false and keep the defaults.
 	DisableBuiltinOverlayDefaults bool
-	AppendLogPatterns             []string // remote-persistent files eligible for append-log synchronization
 	PackPaths                     []string // local overlay paths auto-packed after unmount
 	ExtentPaths                   []string // path globs created as content_layout=extent (--extent / [extent])
 	CommitQueueMaxPending         int      // CommitQueue backpressure bound (default 100; 0 default)
@@ -405,6 +420,7 @@ type MountOptions struct {
 	// read cache and writeback staging share it).
 	ExtentCacheSize              int64
 	UploadConcurrency            int           // background upload workers (default 16)
+	ReadAheadKB                  *uint32       // Linux only: nil preserves kernel settings, zero disables read-ahead
 	ReadConcurrency              int           // concurrent backend reads (default 24)
 	ParallelReadConcurrency      int           // concurrent block reads per large FUSE read (default 4)
 	ParallelReadBlockSize        int64         // block size for parallel reads (default 1MiB)
@@ -423,6 +439,7 @@ type MountOptions struct {
 	DirCacheMaxEntries           int
 	TrustLocalEvents             bool
 	Exclusive                    bool
+	KernelWritebackCache         bool
 	AllowOther                   bool
 	ReadOnly                     bool
 	Debug                        bool
@@ -487,6 +504,8 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		DiskReadCacheSize:             opts.DiskReadCacheSize,
 		ExtentCacheSize:               opts.ExtentCacheSize,
 		DiskReadCacheFreeRatio:        opts.DiskReadCacheFreeRatio,
+		BlockCacheDirs:                opts.BlockCacheDirs,
+		BlockCacheVerifyCRC:           opts.BlockCacheVerifyCRC,
 		DirTTL:                        opts.DirTTL,
 		AttrTTL:                       opts.AttrTTL,
 		EntryTTL:                      opts.EntryTTL,
@@ -502,6 +521,7 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		PrefetchTimeout:               opts.PrefetchTimeout,
 		TrustLocalEvents:              opts.TrustLocalEvents,
 		Exclusive:                     opts.Exclusive,
+		KernelWritebackCache:          opts.KernelWritebackCache,
 		SyncMode:                      opts.SyncMode.configString(),
 		WritePolicy:                   opts.WritePolicy.String(),
 		WritebackLazyStaging:          opts.WritebackLazyStaging,
@@ -516,7 +536,6 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		LocalGitignoreAwarePatterns:   opts.LocalGitignoreAwarePatterns,
 		RemoteOnlyPatterns:            opts.RemoteOnlyPatterns,
 		DisableBuiltinOverlayDefaults: opts.DisableBuiltinOverlayDefaults,
-		AppendLogPatterns:             opts.AppendLogPatterns,
 		PackPaths:                     opts.PackPaths,
 		ExtentPaths:                   opts.ExtentPaths,
 		UploadConcurrency:             opts.UploadConcurrency,
@@ -529,6 +548,7 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		WriteCacheSizeMB:              opts.WriteCacheSizeMB,
 		MemoryBudget:                  opts.MemoryBudget,
 		MemoryBudgetMode:              opts.MemoryBudgetMode,
+		ReadAheadKB:                   opts.ReadAheadKB,
 		ReadConcurrency:               opts.ReadConcurrency,
 		ParallelReadConcurrency:       opts.ParallelReadConcurrency,
 		ParallelReadBlockSize:         opts.ParallelReadBlockSize,
@@ -791,53 +811,109 @@ const (
 	publishedScopeRestricted
 )
 
-// verifyPublishedCredential checks the actual mount credential, including keys
+type publishedCredentialCheck struct {
+	scope     publishedCredentialScope
+	transient bool
+	err       error
+}
+
+// checkPublishedCredential checks the actual mount credential, including keys
 // replayed through a worker's environment. API-key shape does not identify its
 // scope. The existing token list is an owner-only, read-only endpoint.
-func verifyPublishedCredential(ctx context.Context, cfg MountConfig) publishedCredentialScope {
+func checkPublishedCredential(ctx context.Context, cfg MountConfig) publishedCredentialCheck {
 	if cfg.Token != "" {
-		return publishedScopeRestricted
+		return publishedCredentialCheck{scope: publishedScopeRestricted, err: errors.New("delegated token cannot own a published fs binding")}
 	}
 	if cfg.APIKey == "" {
-		return publishedScopeUnknown
+		return publishedCredentialCheck{scope: publishedScopeUnknown, err: errors.New("missing API key")}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cfg.Server, "/")+"/v1/tokens?limit=1", nil)
 	if err != nil {
-		return publishedScopeUnknown
+		return publishedCredentialCheck{scope: publishedScopeUnknown, err: err}
 	}
 	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	// A redirect or an unrelated successful response is not owner proof.
 	resp, err := http.DefaultTransport.RoundTrip(req)
 	if err != nil {
-		return publishedScopeUnknown
+		return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+		return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: fmt.Errorf("token proof HTTP %d", resp.StatusCode)}
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return publishedCredentialCheck{scope: publishedScopeUnknown, transient: true, err: err}
+	}
 	var proof struct {
 		Tokens []json.RawMessage `json:"tokens"`
 		Error  string            `json:"error"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&proof) != nil {
-		return publishedScopeUnknown
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	if decoder.Decode(&proof) != nil {
+		return publishedCredentialCheck{scope: publishedScopeUnknown, err: errors.New("malformed token proof")}
+	}
+	var trailing json.RawMessage
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return publishedCredentialCheck{scope: publishedScopeUnknown, err: errors.New("token proof has trailing data")}
 	}
 	switch {
 	case resp.StatusCode == http.StatusOK && proof.Tokens != nil:
-		return publishedScopeOwner
+		return publishedCredentialCheck{scope: publishedScopeOwner}
 	case resp.StatusCode == http.StatusForbidden && proof.Error == "scoped token cannot manage tokens":
-		return publishedScopeRestricted
+		return publishedCredentialCheck{scope: publishedScopeRestricted, err: errors.New("scoped token cannot own a published fs binding")}
 	default:
-		return publishedScopeUnknown
+		return publishedCredentialCheck{
+			scope: publishedScopeUnknown,
+			err:   fmt.Errorf("token proof HTTP %d: %s", resp.StatusCode, proof.Error),
+		}
 	}
 }
 
+// verifyPublishedCredential checks the actual mount credential, including keys
+// replayed through a worker's environment. API-key shape does not identify its
+// scope. The existing token list is an owner-only, read-only endpoint.
+func verifyPublishedCredential(ctx context.Context, cfg MountConfig) publishedCredentialScope {
+	return checkPublishedCredential(ctx, cfg).scope
+}
+
+func requirePublishedOwnerCredential(ctx context.Context, cfg MountConfig) error {
+	result := checkPublishedCredential(ctx, cfg)
+	if result.scope == publishedScopeOwner {
+		return nil
+	}
+	detail := "published fs binding requires verified whole-drive owner credentials"
+	if result.transient {
+		return ExitStartupTransientErr(detail, result.err)
+	}
+	return ExitStartupPermanentErr(detail, result.err)
+}
+
+// A relative path such as "." can still refer to the underlying directory
+// via the worker's cwd after mounting. Reopen the same absolute target that
+// we pass to go-fuse when tuning the new mount.
+func (cfg MountConfig) serverMountPoint() (string, error) {
+	if cfg.ReadAheadKB != nil && runtime.GOOS == "linux" {
+		return filepath.Abs(cfg.MountPoint)
+	}
+	return cfg.MountPoint, nil
+}
+
 func mountWithConfig(cfg MountConfig) error {
+	// filepath.Abs("") would silently select the worker's current directory.
+	if cfg.MountPoint == "" {
+		return fmt.Errorf("fuse: empty mountpoint")
+	}
 	if cfg.APIKey != "" && cfg.Token != "" {
 		return fmt.Errorf("fuse: APIKey and Token are mutually exclusive")
 	}
 	if cfg.APIKey == "" && cfg.Token == "" {
 		return fmt.Errorf("fuse: either APIKey or Token is required")
 	}
+	startup := newMountStartupState(cfg.ReadOnly)
+	cfg.startup = startup
 
 	var baseClient *client.Client
 	if cfg.Token != "" {
@@ -860,8 +936,11 @@ func mountWithConfig(cfg MountConfig) error {
 
 	cfg.RemoteRoot = mv.remoteRoot
 	rt := mv.switcher.currentRuntime()
-	f := rt.fs
-	fuseOpts := newGoFuseMountOptions(cfg)
+	f := rt.runtimeFS()
+	initialReadOnly := startup.readOnly.Initial()
+	mountCfg := cfg
+	mountCfg.ReadOnly = initialReadOnly
+	fuseOpts := newGoFuseMountOptions(mountCfg)
 
 	profiler, err := perf.StartProfiler(cfg.toProfilingOptions())
 	if err != nil {
@@ -874,28 +953,12 @@ func mountWithConfig(cfg MountConfig) error {
 		return fmt.Errorf("fuse: continuous perf: %w", err)
 	}
 	perfRecorder.SetEnv(&perf.ContinuousPerfEnv{
-		MountPoint: f.mountPoint(), RemoteRoot: f.remoteRootTag(), Server: f.serverTag(),
+		MountPoint: f.MountPoint(), RemoteRoot: f.RemoteRootTag(), Server: f.ServerTag(),
 		SyncMode: rt.syncMode, WritePolicy: cfg.WritePolicy, Profile: cfg.Profile,
 	})
-	perfRecorder.SetPerf(f.perf)
+	perfRecorder.SetPerf(f.PerfCounters())
 	perfRecorder.SetQueueStats(func() *perf.QueueStats {
-		cur := mv.switcher.currentRuntime()
-		if cur == nil || cur.fs == nil {
-			return nil
-		}
-		stats := &perf.QueueStats{
-			OpenFileHandles:      cur.fs.HandleCount(),
-			OpenDirectoryHandles: cur.fs.DirCount(),
-		}
-		if cur.writeback != nil {
-			if q := cur.writeback.Queue(); q != nil {
-				stats.CommitPending = q.Pending()
-				_, stats.CommitPendingBytes = q.PendingStats()
-			}
-			stats.UploaderQueued, stats.UploaderInFlight = cur.writeback.UploaderSnapshot()
-			stats.DirtyInodes = cur.writeback.DirtyHandleCount()
-		}
-		return stats
+		return mv.switcher.currentRuntime().queueStats()
 	})
 	defer perfRecorder.Stop()
 
@@ -949,10 +1012,14 @@ func mountWithConfig(cfg MountConfig) error {
 		}()
 	}
 
-	if err := os.MkdirAll(cfg.MountPoint, 0o755); err != nil {
-		return fmt.Errorf("fuse: create mount point %s: %w", cfg.MountPoint, err)
+	mountPoint, err := cfg.serverMountPoint()
+	if err != nil {
+		return fmt.Errorf("fuse: resolve mount point %q: %w", cfg.MountPoint, err)
 	}
-	server, err := gofuse.NewServer(mv.switcher.adapter, cfg.MountPoint, fuseOpts)
+	if err := os.MkdirAll(mountPoint, 0o755); err != nil {
+		return fmt.Errorf("fuse: create mount point %s: %w", mountPoint, err)
+	}
+	server, err := gofuse.NewServer(mv.switcher.adapter, mountPoint, fuseOpts)
 	if err != nil {
 		if shouldForceUnmountAfterNewServerError(err) {
 			fmt.Fprintf(os.Stderr, "drive9: mount startup failed during fuse server initialization failure at %s: %v\n", cfg.MountPoint, err)
@@ -1007,6 +1074,13 @@ func mountWithConfig(cfg MountConfig) error {
 			return ExitStartupTransientErr("fuse wait mount", err)
 		}
 	}
+	// FUSE_INIT can only lower the kernel's proposal. Tune this mount's
+	// backing device after negotiation, before announcing readiness.
+	if cfg.ReadAheadKB != nil {
+		if err := setReadAheadKB(mountPoint, fuseOpts.FsName, *cfg.ReadAheadKB); err != nil {
+			fmt.Fprintf(os.Stderr, "drive9: warning: --read-ahead-kb=%d on %q: %v (continuing mount)\n", *cfg.ReadAheadKB, mountPoint, err)
+		}
+	}
 	cacheDesc, shadowDesc := "none", "none"
 	if cfg.CacheDir != "" {
 		cacheDesc = cfg.CacheDir + "/read"
@@ -1017,9 +1091,9 @@ func mountWithConfig(cfg MountConfig) error {
 	if mv.memoryBudget != nil {
 		fmt.Fprintf(os.Stderr, "drive9: memory budget: %s\n", mv.memoryBudget.Snapshot().String())
 	}
-	fmt.Fprint(os.Stderr, readyMessage(cfg.MountPoint, cfg.Server, actorID, cfg.ReadOnly, policyString(rt.policy), cacheDesc, shadowDesc, cfg.OmitProcessStateCredentials))
+	fmt.Fprint(os.Stderr, readyMessage(cfg.MountPoint, cfg.Server, actorID, initialReadOnly, policyString(rt.policy), cacheDesc, shadowDesc, cfg.OmitProcessStateCredentials))
 
-	lease := startMountLease(context.Background(), baseClient, actorID, cfg.MountPoint, cfg.ReadOnly)
+	lease := startMountLease(context.Background(), baseClient, actorID, cfg.MountPoint, initialReadOnly)
 	defer lease.Close()
 
 	sigCh := make(chan os.Signal, 2)
@@ -1289,20 +1363,6 @@ func cacheScopedDir(cacheBase, hash, name string) string {
 	return filepath.Join(cacheBase, hash, name)
 }
 
-// appendLogSnapshotDir resolves the append-log snapshot spill directory,
-// created eagerly so the spill (which does not create parents) finds it.
-func appendLogSnapshotDir(cacheBase, mountHash string) string {
-	if cacheBase == "" {
-		return ""
-	}
-	dir := filepath.Join(cacheBase, mountHash, "append-log-snapshots")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		fmt.Fprintf(os.Stderr, "drive9: append-log snapshot dir init failed: %v (continuing without)\n", err)
-		return ""
-	}
-	return dir
-}
-
 // mountCredentialKind names the credential type backing the mount.
 func mountCredentialKind(cfg *MountConfig) string {
 	if cfg.Token != "" {
@@ -1491,28 +1551,47 @@ func newGoFuseMountOptions(cfg MountConfig) *gofuse.MountOptions {
 	return newGoFuseMountOptionsFor(runtime.GOOS, cfg)
 }
 
+// kernelWritebackCacheEnabledFor reports whether Linux FUSE_CAP_WRITEBACK_CACHE
+// is enabled for goos and cfg. Shared between kernel mount options and the v2
+// git runtime so mount capabilities and git write semantics stay aligned across
+// platforms.
+func kernelWritebackCacheEnabledFor(goos string, cfg MountConfig) bool {
+	return goos == "linux" &&
+		cfg.KernelWritebackCache &&
+		cfg.Exclusive &&
+		!cfg.ReadOnly &&
+		(cfg.WritePolicy == "" || cfg.WritePolicy == "writeback")
+}
+
 // newGoFuseMountOptionsFor is the platform-parameterised form, so both branches are
 // testable on any host.
 func newGoFuseMountOptionsFor(goos string, cfg MountConfig) *gofuse.MountOptions {
 	opts := &gofuse.MountOptions{
-		FsName:             "drive9",
-		Name:               "drive9",
-		MaxReadAhead:       8 * 1024 * 1024,
-		MaxWrite:           128 * 1024,
-		MaxBackground:      32,
-		EnableLocks:        true,
-		Debug:              cfg.Debug,
-		AllowOther:         cfg.AllowOther,
-		EnableDirectIoMmap: true,
-		SyncRead:           cfg.SyncRead,
-		DirectMountStrict:  cfg.DirectMountStrict,
+		FsName:               "drive9",
+		Name:                 "drive9",
+		MaxReadAhead:         8 * 1024 * 1024,
+		MaxWrite:             128 * 1024,
+		MaxBackground:        64,
+		EnableLocks:          true,
+		EnableSymlinkCaching: true,
+		Debug:                cfg.Debug,
+		AllowOther:           cfg.AllowOther,
+		EnableDirectIoMmap:   true,
+		SyncRead:             cfg.SyncRead,
+		DirectMountStrict:    cfg.DirectMountStrict,
 	}
 	if goos == "linux" {
+		if cfg.ReadAheadKB != nil {
+			// Bind the post-WaitMount BDI update to this server, even if the
+			// target is replaced by another Drive9 mount before we open it.
+			opts.FsName = "drive9-" + rand.Text()
+		}
 		opts.MaxWrite = 1024 * 1024
 		if cfg.AllowOther {
 			opts.Options = append(opts.Options, "default_permissions")
 		}
 	}
+	opts.EnableWriteback = kernelWritebackCacheEnabledFor(goos, cfg)
 	if goos == "darwin" {
 		// macFUSE checks mode bits in the kernel only when the mount says
 		// default_permissions; otherwise every authorization becomes an ACCESS

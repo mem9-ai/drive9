@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+pub use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -15,7 +15,7 @@ pub struct StatResult {
     pub size: i64,
     pub is_dir: bool,
     pub revision: i64,
-    pub mtime: Option<DateTime<Utc>>,
+    pub mtime: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,8 +79,8 @@ pub struct VaultSecret {
     pub secret_type: String,
     pub revision: i64,
     pub created_by: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -88,14 +88,14 @@ pub struct VaultTokenIssueResponse {
     pub token: String,
     pub token_id: String,
     #[serde(rename = "expires_at")]
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct VaultAuditEvent {
     pub event_id: String,
     pub event_type: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(rename = "token_id")]
     pub token_id: Option<String>,
     pub agent_id: Option<String>,

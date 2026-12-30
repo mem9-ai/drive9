@@ -22,7 +22,6 @@ type profileConfig struct {
 	Source             string
 	LocalOnlyPatterns  []string
 	RemoteOnlyPatterns []string
-	AppendLogPatterns  []string
 	PackPaths          []string
 	ExtentPatterns     []string
 	// Builtin marks a config produced by a built-in profile rather than a user
@@ -216,13 +215,9 @@ func builtinCodingAgentProfile() profileConfig {
 		LocalOnlyPatterns:           builtinCodingAgentLocalOnlyPatterns(),
 		RemoteOnlyPatterns:          nil,
 		LocalGitignoreAwarePatterns: builtinCodingAgentGitignoreAwarePatterns(),
-		// No [append-log]: every SQLite file — the WAL included — is routed
-		// to the extent plane, so the profile never splits one database's
-		// files across two data planes.
-		AppendLogPatterns: nil,
-		ExtentPatterns:    builtinCodingAgentExtentPatterns(),
-		PackPaths:         nil,
-		Builtin:           true,
+		ExtentPatterns:              builtinCodingAgentExtentPatterns(),
+		PackPaths:                   nil,
+		Builtin:                     true,
 	}
 }
 
@@ -300,7 +295,11 @@ func parseProfileConfig(name, source, body string) (profileConfig, error) {
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			section = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "["), "]")))
 			switch section {
-			case "local", "local-gitignore-aware", "remote", "pack", "append-log", "extent":
+			case "local", "local-gitignore-aware", "remote", "pack", "extent":
+			case "append-log":
+				// Previously exported profiles always emitted an empty [append-log]
+				// section with a placeholder comment; tolerate the empty header on
+				// load and reject any actual rule lines below.
 			default:
 				return profileConfig{}, fmt.Errorf("profile %q line %d: unknown section [%s]", name, lineNo+1, section)
 			}
@@ -315,10 +314,10 @@ func parseProfileConfig(name, source, body string) (profileConfig, error) {
 			cfg.RemoteOnlyPatterns = append(cfg.RemoteOnlyPatterns, line)
 		case "pack":
 			cfg.PackPaths = append(cfg.PackPaths, line)
-		case "append-log":
-			cfg.AppendLogPatterns = append(cfg.AppendLogPatterns, line)
 		case "extent":
 			cfg.ExtentPatterns = append(cfg.ExtentPatterns, line)
+		case "append-log":
+			return profileConfig{}, fmt.Errorf("profile %q line %d: [append-log] rules are no longer supported (S3 Express append-log was removed); remove the rule or move the path to [extent]", name, lineNo+1)
 		}
 	}
 	return cfg, nil
@@ -335,7 +334,6 @@ func formatProfileConfig(cfg profileConfig) string {
 		"no gitignore-aware local-only paths")
 	writeProfileSection(&b, "remote", cfg.RemoteOnlyPatterns, "no remote override paths")
 	writeProfileSection(&b, "pack", cfg.PackPaths, "no automatic pack paths")
-	writeProfileSection(&b, "append-log", cfg.AppendLogPatterns, "no append-log optimization paths")
 	writeProfileSection(&b, "extent", cfg.ExtentPatterns, "no extent path patterns")
 	return b.String()
 }

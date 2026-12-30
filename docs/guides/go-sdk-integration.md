@@ -29,7 +29,7 @@ compatibility.
 
 ## Prerequisites
 
-- Go 1.25.1 or newer.
+- Go 1.26.12 or newer.
 - A reachable drive9 server URL.
 - A tenant owner API key or an `fs_scoped` API key for filesystem operations.
 - Either set `DRIVE9_SERVER`/`DRIVE9_API_KEY`, or have a usable owner/fs_scoped

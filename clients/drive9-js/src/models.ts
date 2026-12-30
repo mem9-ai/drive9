@@ -1,4 +1,4 @@
-export type ContentLayout = "single" | "append_log" | "extent" | (string & {});
+export type ContentLayout = "single" | "extent" | (string & {});
 export type StorageType = "db9" | "s3" | "extent" | (string & {});
 
 export interface FileInfo {

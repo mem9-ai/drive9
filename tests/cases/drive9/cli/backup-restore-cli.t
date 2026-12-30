@@ -43,7 +43,7 @@ cleanup() {
     if [ -f "$BACKUP_JSON" ]; then
         bid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("backup_id",""))' "$BACKUP_JSON" 2>/dev/null || true)
         if [ -n "$bid" ]; then
-            admin tenant backup delete --tenant-id "$TENANT" --backup-id "$bid" >/dev/null 2>&1 || true
+            admin tenant backup delete --tenant-id "$TENANT" --backup-id "$bid" -y >/dev/null 2>&1 || true
         fi
     fi
     # The files only exist once the case created its home directory; remove them from a
@@ -140,6 +140,6 @@ PY
     # path too, so a broken delete subcommand cannot hide behind the trap.
     admin tenant delete --tenant-id "$tgt_id" >/dev/null
     rm -f "$RUN_DIR/backup-restore.json"
-    admin tenant backup delete --tenant-id "$TENANT" --backup-id "$bid" >/dev/null
+    admin tenant backup delete --tenant-id "$TENANT" --backup-id "$bid" -y >/dev/null
     rm -f "$RUN_DIR/backup.json"
 '

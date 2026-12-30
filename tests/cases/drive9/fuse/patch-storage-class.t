@@ -2,7 +2,7 @@
 # drive9/fuse/patch-storage-class: Verifies that `X-Dat9-Storage-Type` prevents
 # `patch_unsupported_target` loops when a file seeded inline (`db9`) under a high
 # `inline_threshold` (256 KiB) is partially overwritten after the server restarts
-# with a lower `inline_threshold` (50 KiB), healing the object to `s3`.
+# with a lower `inline_threshold` (50 KiB), healing the object to `s3` (V1) or `extent` (V2).
 # Run with `--no-mount` (manages its own server restarts via `$SIMULATOR_BIN server`).
 set -eu
 
@@ -131,7 +131,7 @@ got = hashlib.sha256(urllib.request.urlopen(req, timeout=15).read()).hexdigest()
 assert got == want, (got, want)
 head = urllib.request.Request(base + "/v1/fs/patch-e2e/seed.bin", method="HEAD", headers={"Authorization": f"Bearer {key}"})
 with urllib.request.urlopen(head, timeout=10) as r:
-    assert r.headers.get("X-Dat9-Storage-Type") == "s3", dict(r.headers)
+    assert r.headers.get("X-Dat9-Storage-Type") in ("s3", "extent"), dict(r.headers)
 PY
     DRIVE9_SERVER="$PUB_URL" DRIVE9_API_KEY="$LOCAL_KEY" "$CLI" umount --timeout 30s "$MP"
 '

@@ -15,12 +15,6 @@ no_mount = true
 timeout = "5m"
 
 [[case]]
-name = "drive9/api/s3-express-append-log"
-tier = "pr-no-mount"
-no_mount = true
-timeout = "5m"
-
-[[case]]
 name = "drive9/api/journal"
 tier = "pr-no-mount"
 no_mount = true
@@ -73,6 +67,7 @@ timeout = "5m"
 [[case]]
 name = "drive9/fuse/smoke"
 tier = "pr-fuse"
+exclusive = false
 timeout = "10m"
 
 [[case]]
@@ -83,6 +78,7 @@ timeout = "10m"
 [[case]]
 name = "drive9/fuse/cas-conflict"
 tier = "pr-fuse"
+exclusive = false
 timeout = "10m"
 
 [[case]]
@@ -93,6 +89,7 @@ timeout = "5m"
 [[case]]
 name = "drive9/fuse/nodefs"
 tier = "pr-fuse"
+exclusive = false
 timeout = "10m"
 
 [[case]]
@@ -138,6 +135,7 @@ name = "drive9/fuse/extent-takeover"
 tier = "pr-fuse"
 profile = "none"
 durability = "fsync"
+exclusive = false
 timeout = "15m"
 
 [[case]]
@@ -146,14 +144,6 @@ tier = "pr-fuse"
 durability = "interactive"
 perf = true
 serial = true
-timeout = "10m"
-
-[[case]]
-name = "drive9/fuse/s3-express-wal"
-tier = "pr-fuse"
-no_mount = true
-serial = true
-env = { FUSE_APPEND_LOG_TRANSACTIONS = "300" }
 timeout = "10m"
 
 [[case]]
@@ -356,6 +346,12 @@ allow_other = true
 timeout = "45m"
 
 [[case]]
+name = "community/xfstests"
+tier = "daily-fuse"
+no_mount = true
+timeout = "45m"
+
+[[case]]
 name = "community/fsstress"
 tier = "daily-fuse"
 timeout = "15m"
@@ -393,6 +389,7 @@ timeout = "15m"
 [[case]]
 name = "juicefs/cache-consistency"
 tier = "daily-fuse"
+exclusive = false
 timeout = "10m"
 
 [[case]]
@@ -440,6 +437,7 @@ timeout = "15m"
 [[case]]
 name = "webdev/cross-client-read"
 tier = "daily-fuse"
+exclusive = false
 timeout = "15m"
 
 [[case]]
@@ -575,6 +573,12 @@ tier = "daily-bench"
 perf = true
 timeout = "15m"
 
+[[case]]
+name = "juicefs/bench"
+tier = "daily-bench"
+perf = true
+timeout = "20m"
+
 # ---- Daily / Staging `[prod-ext]` cases (skip cleanly when cloud credentials absent) ----
 [[case]]
 name = "drive9/fuse/git-workspace-checkpoint"
@@ -590,6 +594,12 @@ timeout = "20m"
 
 [[case]]
 name = "drive9/api/tokens"
+tier = "daily-prod-ext"
+no_mount = true
+timeout = "10m"
+
+[[case]]
+name = "drive9/api/v2-meta"
 tier = "daily-prod-ext"
 no_mount = true
 timeout = "10m"
@@ -621,6 +631,24 @@ timeout = "20m"
 [[case]]
 name = "drive9/api/backup-restore-api"
 tier = "daily-prod-ext"
+no_mount = true
+timeout = "30m"
+
+[[case]]
+name = "drive9/api/backup-free"
+tier = "backup-policy"
+no_mount = true
+timeout = "30m"
+
+[[case]]
+name = "drive9/api/backup-limit"
+tier = "backup-policy"
+no_mount = true
+timeout = "30m"
+
+[[case]]
+name = "drive9/api/backup-project"
+tier = "backup-policy"
 no_mount = true
 timeout = "30m"
 

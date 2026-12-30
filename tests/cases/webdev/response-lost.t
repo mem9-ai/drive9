@@ -4,13 +4,13 @@
 # Verifies idempotent convergence on explicit retry and absence of late revival.
 set -eu
 
-fault drop-write drop-response --pattern 'PUT' --count 3 \
+fault drop-write drop-response --pattern 'PUT,POST /v2/meta/commit-write,POST /v2/meta/alloc-write,POST /v2/meta/batch-create' --count 3 \
     --expect one-shot-ambiguous
-fault drop-hardlink drop-response --pattern 'POST /v1/fs' --count 1 \
+fault drop-hardlink drop-response --pattern 'POST /v1/fs,POST /v2/meta/link' --count 1 \
     --expect one-shot-ambiguous
-fault drop-rename drop-response --pattern 'POST /v1/fs' --count 1 \
+fault drop-rename drop-response --pattern 'POST /v1/fs,POST /v2/meta/rename-file,POST /v2/meta/rename-dir' --count 1 \
     --expect one-shot-ambiguous
-fault drop-unlink drop-response --pattern 'DELETE' --count 1 \
+fault drop-unlink drop-response --pattern 'DELETE,POST /v2/meta/unlink' --count 1 \
     --expect one-shot-ambiguous
 
 mkdir -p out
@@ -22,7 +22,7 @@ window --expect one-shot-ambiguous -- sh -c '
 i=0
 while [ "$i" -lt 8 ]; do
   k=$((i + 1))
-  if head -c 16384 /dev/zero | tr "\0" "c" > "out/file-$k.bin"; then
+  if head -c 16384 /dev/zero | tr "\0" "c" > "out/file-$k.bin" && fsync "out/file-$k.bin"; then
     echo "orig-write ok file=$k"
   else
     echo "orig-write FAILED file=$k rc=$?"

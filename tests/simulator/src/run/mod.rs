@@ -171,6 +171,7 @@ pub struct RunArgs {
     pub overlay: Option<String>,
     pub write_cache_size_mb: Option<u64>,
     pub allow_other: bool,
+    pub exclusive: Option<bool>,
     pub tidbcloud_public_key: Option<String>,
     pub tidbcloud_private_key: Option<String>,
     pub fstest: Option<String>,
@@ -738,6 +739,7 @@ fn run_once(
         perf: a.perf,
         overlay: a.overlay.clone(),
         allow_other: a.allow_other,
+        exclusive: a.exclusive,
         write_cache_mb: a.write_cache_size_mb,
         sandbox_fc: sb.is_fc(),
         no_mount: a.no_mount,
@@ -1605,6 +1607,7 @@ pub struct Runner {
     pub perf: bool,
     pub overlay: Option<String>,
     pub allow_other: bool,
+    pub exclusive: Option<bool>,
     pub write_cache_mb: Option<u64>,
     pub sandbox_fc: bool,
     pub no_mount: bool,
@@ -2028,6 +2031,9 @@ impl Runner {
         if self.allow_other {
             args.push("--allow-other".into());
         }
+        if let Some(excl) = self.exclusive {
+            args.push(format!("--exclusive={excl}"));
+        }
         args.push("--foreground".into());
         args.push(":/".into());
         args.push(self.ws.to_string_lossy().into());
@@ -2136,6 +2142,7 @@ impl Runner {
             "mount".into(),
             "--mode".into(),
             "fuse".into(),
+            "--exclusive=false".into(),
             "--durability".into(),
             self.durability.clone(),
             "--profile".into(),

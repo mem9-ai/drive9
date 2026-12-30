@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 )
@@ -26,22 +28,25 @@ const adminBackupMaxLimit = 100
 var adminBackupWaitPoll = 5 * time.Second
 
 const (
-	// A single submission or read is bounded so a server that stops reading the
-	// request body cannot block the command forever; the wait itself has its own
-	// deadline from --timeout.
-	adminBackupRequestTimeout = time.Minute
-	adminBackupWaitDefault    = 30 * time.Minute
-	adminRestoreWaitDefault   = time.Hour
+	adminBackupWaitDefault  = 30 * time.Minute
+	adminRestoreWaitDefault = time.Hour
 )
+
+// adminBackupRequestTimeout bounds a single submission or read so a server that
+// stops reading the request body cannot block the command forever; the wait
+// itself has its own deadline from --timeout. It is a variable so tests can
+// shorten it.
+var adminBackupRequestTimeout = time.Minute
 
 // adminBackupOptions is one parsed `drive9 admin tenant backup ...` call.
 type adminBackupOptions struct {
 	Command   string
 	Tenant    adminTenantTarget
+	Create    client.AdminBackupCreateRequest
 	BackupID  string
 	RestoreID string
-	// DisplayName and Labels describe the file system a restore creates; both
-	// are optional and only meaningful for `restore`.
+	// ProjectID, DisplayName and Labels describe the restore target.
+	ProjectID   *uint64
 	DisplayName string
 	Labels      map[string]string
 	Limit       int
@@ -49,6 +54,7 @@ type adminBackupOptions struct {
 	Days        int
 	Wait        bool
 	Timeout     time.Duration
+	Yes         bool
 	AsJSON      bool
 	Setting     string
 }
@@ -102,11 +108,13 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 			opts.Setting = arg
 		case "--wait":
 			opts.Wait, given["wait"] = true, true
+		case "-y", "--yes":
+			opts.Yes, given["yes"] = true, true
 		case "--json":
 			opts.AsJSON = true
 		case "--server", "--region-code", "--tenant-id", "--tidbcloud-public-key",
 			"--tidbcloud-private-key", "--backup-id", "--restore-id", "--display-name",
-			"--limit", "--before", "--days", "--timeout":
+			"--backup-name", "--retention-days", "--project-id", "--limit", "--before", "--days", "--timeout":
 			if i+1 >= len(args) {
 				return adminBackupOptions{}, fmt.Errorf("%s requires an argument", arg)
 			}
@@ -135,10 +143,21 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 			return adminBackupOptions{}, fmt.Errorf("unknown flag %q\n%s", arg, usage)
 		}
 	}
-	for name, isSet := range given {
-		if isSet && name != "wait" && name != "label" && strings.TrimSpace(values[name]) == "" {
+	for name, value := range values {
+		if name != "backup-name" && strings.TrimSpace(value) == "" {
 			return adminBackupOptions{}, fmt.Errorf("--%s must not be empty", name)
 		}
+	}
+	opts.Create.BackupName = strings.TrimSpace(values["backup-name"])
+	if utf8.RuneCountInString(opts.Create.BackupName) > 128 || strings.IndexFunc(opts.Create.BackupName, unicode.IsControl) >= 0 {
+		return adminBackupOptions{}, fmt.Errorf("--backup-name must contain at most 128 characters and no control characters")
+	}
+	if given["project-id"] {
+		id, err := strconv.ParseUint(strings.TrimSpace(values["project-id"]), 10, 64)
+		if err != nil {
+			return adminBackupOptions{}, fmt.Errorf("--project-id must be an unsigned decimal integer")
+		}
+		opts.ProjectID = &id
 	}
 	opts.BackupID = strings.TrimSpace(values["backup-id"])
 	opts.RestoreID = strings.TrimSpace(values["restore-id"])
@@ -157,12 +176,19 @@ func parseAdminBackupCommand(command string, args []string) (adminBackupOptions,
 		}
 		opts.Before = parsed
 	}
-	if raw := values["days"]; raw != "" {
-		n, err := strconv.Atoi(strings.TrimSpace(raw))
-		if err != nil {
-			return adminBackupOptions{}, fmt.Errorf("--days must be an integer from 1 to 180")
+	for _, flag := range []string{"days", "retention-days"} {
+		if !given[flag] {
+			continue
 		}
-		opts.Days = n
+		n, err := strconv.Atoi(strings.TrimSpace(values[flag]))
+		if err != nil || n < 1 || n > 30 {
+			return adminBackupOptions{}, fmt.Errorf("--%s must be between 1 and 30", flag)
+		}
+		if flag == "days" {
+			opts.Days = n
+		} else {
+			opts.Create.Retention = &client.AdminBackupRetention{Days: n}
+		}
 	}
 	if raw := values["timeout"]; raw != "" {
 		d, err := time.ParseDuration(strings.TrimSpace(raw))
@@ -208,6 +234,9 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 		flag     string
 		commands []string
 	}{
+		{"backup-name", []string{"create"}},
+		{"retention-days", []string{"create"}},
+		{"project-id", []string{"restore"}},
 		{"backup-id", []string{"get", "delete", "restore", "restore-jobs"}},
 		{"restore-id", []string{"restore-jobs"}},
 		{"display-name", []string{"restore"}},
@@ -216,6 +245,7 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 		{"before", []string{"list"}},
 		{"wait", []string{"create", "restore"}},
 		{"timeout", []string{"create", "restore"}},
+		{"yes", []string{"delete"}},
 	} {
 		if err := onlyFor(rule.flag, rule.commands...); err != nil {
 			return err
@@ -231,13 +261,8 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 		}
 
 	case "setting":
-		if opts.Setting == "set" {
-			if !given["days"] {
-				return fmt.Errorf("admin tenant backup setting set requires --days")
-			}
-			if opts.Days < 1 || opts.Days > 180 {
-				return fmt.Errorf("--days must be between 1 and 180")
-			}
+		if opts.Setting == "set" && !given["days"] {
+			return fmt.Errorf("admin tenant backup setting set requires --days")
 		}
 	}
 	if given["timeout"] && !opts.Wait {
@@ -247,6 +272,17 @@ func validateAdminBackupFlags(command string, opts adminBackupOptions, given map
 }
 
 func runAdminBackup(opts adminBackupOptions) error {
+	// Confirm before installing the signal handler and starting the request
+	// timer: Ctrl-C at the prompt must abort immediately, and a delayed answer
+	// must still get a fresh request deadline rather than inheriting time spent
+	// waiting for the user.
+	if opts.Command == "delete" {
+		if err := confirmDestructiveAction(opts.Yes,
+			fmt.Sprintf("WARNING: this will permanently delete backup %s,", opts.BackupID),
+			"The archive is deleted and this backup's object pins are released. A deleted archive cannot be recovered."); err != nil {
+			return err
+		}
+	}
 	// Ctrl-C must cancel the wait before printing: a restore's one-time target
 	// token exists only in this process until the terminal row is printed, so an
 	// abrupt exit would lose it (and the target id its cleanup needs).
@@ -257,7 +293,7 @@ func runAdminBackup(opts adminBackupOptions) error {
 	c := newPacingClient(opts.Tenant.Server, "")
 	switch opts.Command {
 	case "create":
-		backup, err := c.AdminCreateBackup(requestCtx, opts.Tenant.TenantID, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
+		backup, err := c.AdminCreateBackupWithOptions(requestCtx, opts.Tenant.TenantID, opts.Create, opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
 		if err != nil {
 			return quotaAPIError("create backup", err)
 		}
@@ -310,7 +346,7 @@ func runAdminBackup(opts adminBackupOptions) error {
 		return nil
 	case "restore":
 		created, err := c.AdminCreateRestore(requestCtx, opts.Tenant.TenantID, opts.BackupID,
-			client.AdminRestoreCreateRequest{DisplayName: opts.DisplayName, Label: opts.Labels},
+			client.AdminRestoreCreateRequest{ProjectID: opts.ProjectID, DisplayName: opts.DisplayName, Label: opts.Labels},
 			opts.Tenant.PublicKey, opts.Tenant.PrivateKey)
 		if err != nil {
 			return quotaAPIError("create restore", err)
@@ -568,10 +604,10 @@ func printAdminBackupRows(items []client.AdminBackup) error {
 		return nil
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "ID\tSTATUS\tPHASE\tROWS\tOBJECTS\tBYTES\tCREATED\tEXPIRES")
+	_, _ = fmt.Fprintln(w, "ID\tNAME\tSTATUS\tPHASE\tROWS\tOBJECTS\tBYTES\tCREATED\tEXPIRES")
 	for _, b := range items {
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s\n",
-			b.BackupID, b.Status, emptyAsDash(b.Phase), b.RowCount, b.ObjectCount, b.ObjectBytes,
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s\n",
+			b.BackupID, emptyAsDash(b.BackupName), b.Status, emptyAsDash(b.Phase), b.RowCount, b.ObjectCount, b.ObjectBytes,
 			b.CreatedAt.UTC().Format(time.RFC3339), formatAdminBackupTime(b.ExpiresAt))
 	}
 	return w.Flush()
@@ -644,18 +680,19 @@ func adminTenantBackupUsage() string {
 	return `usage: drive9 admin tenant backup <command> [arguments]
 
 commands:
-  create --tenant-id ID [--wait]          queue a backup; --wait polls until ready or failed
+  create --tenant-id ID [--backup-name NAME] [--retention-days N] [--wait]
+                                          queue a backup; --wait polls until ready or failed
   list --tenant-id ID [--limit N] [--before RFC3339]
                                           list a tenant's backups, newest first
   get --tenant-id ID --backup-id ID       show one backup
-  delete --tenant-id ID --backup-id ID    delete an archive and release its pins
-  restore --tenant-id ID --backup-id ID [--display-name NAME] [--label k=v]... [--wait]
+  delete --tenant-id ID --backup-id ID [-y]  delete the archive and release this backup's object pins
+  restore --tenant-id ID --backup-id ID [--project-id ID] [--display-name NAME] [--label k=v]... [--wait]
                                           create a file system from the backup and restore into it;
                                           do not use the returned target key until the restore job is ready
   restore-jobs --tenant-id ID --backup-id ID [--restore-id ID]
                                           list a backup's restore jobs, or show one
   setting [get|set] --tenant-id ID [--days N]
-                                          read or set (1-180 days) the tenant's backup setting
+                                          read or set (1-30 days) the tenant's backup setting
 
 flags:
   --server URL                     server URL (default: active context server)
@@ -663,14 +700,18 @@ flags:
   --tenant-id ID                   source tenant for every backup command
   --tidbcloud-public-key KEY       TiDB Cloud public key
   --tidbcloud-private-key KEY      TiDB Cloud private key
+  --backup-name NAME               create: name up to 128 characters (default: backup-<UTC timestamp>)
+  --retention-days N               create: keep this backup for 1-30 days (default: tenant setting)
+  --project-id ID                  restore: target project in the same organization (default: caller's scope)
   --backup-id ID                   backup id (bk_...)
   --restore-id ID                  restore id (rs_...) with restore-jobs
   --display-name NAME              restore: display name for the created file system
   --label KEY=VALUE                restore: label for the created file system; repeatable
   --limit N                        backups: page size (default 20, max 100)
   --before RFC3339                 backups: page older than this created_at cursor
-  --days N                         setting set: the tenant's retention window, 1-180 days
+  --days N                         setting set: the tenant's retention window, 1-30 days
   --wait                           create/restore: poll until the job finishes
   --timeout DURATION               with --wait: deadline (default 30m create, 1h restore)
+  -y, --yes                        delete: skip the interactive confirmation prompt
   --json                           print the API response as JSON`
 }

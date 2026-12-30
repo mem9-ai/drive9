@@ -97,10 +97,8 @@ func TestPortValidateRejectsUnsafePatterns(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Remaining rows from v1 pkg/fuse/local_policy_test.go (d39a6d1b3), updated
 // for the corrected builtin default set: node_modules/.venv are unconditionally
-// local-only and target is gitignore-gated. The v1 append-log and SQLite
-// sidecar rows (NewAppendLogMatcher, isSQLite*Path, usesTransientLocalOverlay)
-// live in the appendlog/transient subsystems and were recorded as deferred
-// decisions, not policy rows.
+// local-only and target is gitignore-gated. The v1 SQLite sidecar rows
+// (isSQLite*Path, usesTransientLocalOverlay) live outside local policy.
 
 // v1 TestLocalPolicyCodingAgentDefaultsMatchGitSegmentExactly: the coding-agent
 // builtin set is exactly node_modules, .venv (local-only) and target (gated) —

@@ -7,14 +7,6 @@ package writeback
 // truncate, and hardlink-alias handles rebase through the inode table).
 //
 // Not ported (v1-internal machinery with no public-path equivalent here):
-//   - every append-log / SQLite-WAL row (RetiresRotatedShadow,
-//     RebasesAppendLogState, AdoptsConfirmedAppendLogBaseline,
-//     RevisionOnlyRefreshAppendsAtCommittedSize,
-//     SiblingWriteBeforeTruncateOwnerCommit, CallerOwnedTruncateCommits-
-//     BeforeSiblingAppend, WriteSyncPathTruncateAdoptsConfirmedAppendLog-
-//     Baseline, GrowthRebaseCannotResurrectOlderSQLiteWALGeneration): the
-//     append-log matcher, WAL header state and committed-baseline tracking
-//     are not part of this package;
 //   - committed-revision refresh rows (RefreshCommittedRevisionRetires-
 //     RotatedShadow, CommittedRefreshPreservesPendingWriterShadow,
 //     OwnerTruncateCommitReadOnlyFreshness, PinnedReadersFollowOwner-

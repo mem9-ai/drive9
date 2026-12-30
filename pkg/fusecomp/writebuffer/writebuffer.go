@@ -970,6 +970,20 @@ func (wb *WriteBuffer) ReadAt(offset int64, buf []byte) int {
 	return total
 }
 
+// Publication reads must fail when an evicted part has no authoritative source.
+func (wb *WriteBuffer) loadEvictedPart(idx int) error {
+	data, restored, err := wb.restoreEvictedPart(idx)
+	if err != nil {
+		return err
+	}
+	if !restored {
+		return fmt.Errorf("part %d was evicted and cannot be restored", idx+1)
+	}
+	wb.forceAddMemory(int64(cap(data)))
+	wb.parts[idx] = data
+	return nil
+}
+
 // CopyRange reads up to len(dst) bytes starting at offset into dst while
 // preserving every part's pre-call residency and eviction state. Resident parts
 // (including clean parts populated by an eager preload or sibling seed without
@@ -1001,17 +1015,14 @@ func (wb *WriteBuffer) CopyRange(offset int64, dst []byte) (int, error) {
 		}
 		_, wasLoaded := wb.parts[partIdx]
 		if !wasLoaded {
-			partStart := int64(partIdx) * wb.partSize
-			needHydrate := (wb.uploadedParts != nil && wb.uploadedParts[partIdx]) ||
-				(wb.LoadPart != nil && partStart < wb.remoteSize)
-			if !needHydrate {
-				clear(dst[copied : copied+int(canRead)])
-				pos += canRead
-				copied += int(canRead)
-				continue
-			}
-			if err := wb.ensurePart(partIdx, true); err != nil {
-				return copied, err
+			if wb.uploadedParts[partIdx] {
+				if err := wb.loadEvictedPart(partIdx); err != nil {
+					return copied, err
+				}
+			} else if wb.LoadPart != nil && pos-partOff < wb.remoteSize {
+				if err := wb.ensurePart(partIdx, true); err != nil {
+					return copied, err
+				}
 			}
 		}
 		wb.ReadAt(pos, dst[copied:copied+int(canRead)])
@@ -1036,10 +1047,8 @@ func (wb *WriteBuffer) IsPartLoaded(partIdx int) bool {
 	return ok
 }
 
-// CanMaterializeFull reports whether Bytes() can reconstruct the full current
-// file contents without silently zero-filling untouched remote-backed ranges.
-// This is true for new files (remoteSize == 0) and for existing files whose
-// entire retained remote prefix has been loaded into memory.
+// CanMaterializeFull reports whether Bytes can reconstruct all retained
+// remote data and evicted parts, including local writes beyond remote EOF.
 func (wb *WriteBuffer) CanMaterializeFull() bool {
 	if wb.smallFileData != nil {
 		return true
@@ -1066,10 +1075,8 @@ func (wb *WriteBuffer) CanMaterializeFull() bool {
 	return true
 }
 
-// LoadMissingParts force-loads every unloaded part of the retained remote
-// prefix via the configured LoadPart loader, so Bytes()/bytesView can
-// reconstruct the complete current contents. It is a no-op when the buffer
-// has no remote-backed ranges and never marks parts dirty.
+// LoadMissingParts restores evicted parts and loads the retained remote
+// prefix for Bytes. Sparse holes outside the prefix need no backing data.
 //
 // The parts are charged as a whole-image load (ForceCharge): the caller needs
 // the complete base to publish it, so the budget records the bytes instead of
@@ -1080,39 +1087,31 @@ func (wb *WriteBuffer) LoadMissingParts() error {
 	if wb.smallFileData != nil {
 		return nil
 	}
-	covered := wb.remoteSize
-	if wb.totalSize < covered {
-		covered = wb.totalSize
-	}
-	if covered <= 0 {
-		return nil
-	}
-
 	var loaded []int
 	rollback := func(err error) error {
 		for _, idx := range loaded {
-			wb.ReleaseCleanPart(idx)
+			// A restored spill can still be dirty. Undo only this call's loads.
+			wb.subMemory(int64(cap(wb.parts[idx])))
+			delete(wb.parts, idx)
 		}
 		return err
 	}
 
+	for idx, evicted := range wb.uploadedParts {
+		if !evicted || int64(idx)*wb.partSize >= wb.totalSize || wb.IsPartLoaded(idx) {
+			continue
+		}
+		if err := wb.loadEvictedPart(idx); err != nil {
+			return rollback(err)
+		}
+		loaded = append(loaded, idx)
+	}
+
+	covered := min(wb.remoteSize, wb.totalSize)
 	numParts := int((covered + wb.partSize - 1) / wb.partSize)
 	for idx := 0; idx < numParts; idx++ {
 		if wb.IsPartLoaded(idx) {
 			continue
-		}
-		if wb.uploadedParts != nil && wb.uploadedParts[idx] {
-			data, restored, err := wb.restoreEvictedPart(idx)
-			if err != nil {
-				return rollback(err)
-			}
-			if restored {
-				wb.forceAddMemory(int64(cap(data)))
-				wb.parts[idx] = data
-				loaded = append(loaded, idx)
-				continue
-			}
-			return rollback(fmt.Errorf("part %d was evicted after streaming upload and cannot be refetched", idx+1))
 		}
 		if wb.LoadPart == nil {
 			return rollback(fmt.Errorf("part %d is not loaded and no lazy part loader is configured", idx+1))
@@ -1124,6 +1123,9 @@ func (wb *WriteBuffer) LoadMissingParts() error {
 		wb.forceAddMemory(int64(cap(data)))
 		wb.parts[idx] = data
 		loaded = append(loaded, idx)
+	}
+	if !wb.CanMaterializeFull() {
+		return rollback(fmt.Errorf("incomplete write buffer for %s", wb.path))
 	}
 	return nil
 }

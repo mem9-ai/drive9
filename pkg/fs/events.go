@@ -74,6 +74,19 @@ type Event struct {
 	// EventInvalidated sweep because the caller immediately upserts the moved
 	// entry into that parent.
 	PreserveParentListing bool
+	// ClearMode asks EventInvalidated subscribers to revert cached permission
+	// bits (for example when an optimistic async chmod is rejected with 403).
+	// When HasRestoreMode is true, subscribers restore RestoreMode directly
+	// (preserving local directory modes such as 0770 without requiring a remote
+	// directory stat); otherwise they mark the cached mode non-authoritative so
+	// the next lookup/stat re-fetches the remote mode. When TargetNotFound is
+	// true (a 404-dropped chmod), subscribers also detach a vanished directory
+	// binding and invalidate the parent dentry so localDirAttrs does not keep
+	// serving the deleted directory as present.
+	ClearMode      bool
+	RestoreMode    uint32
+	HasRestoreMode bool
+	TargetNotFound bool
 }
 
 // EventBus delivers typed events between plugins and the kernel facade.

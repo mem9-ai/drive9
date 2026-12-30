@@ -68,6 +68,9 @@ func mountFuseImpl(opts *mountFuseOptions) error {
 		PrefetchTimeout:             opts.PrefetchTimeout,
 		TrustLocalEvents:            opts.TrustLocalEvents,
 		Exclusive:                   opts.Exclusive,
+		KernelWritebackCache:        opts.KernelWritebackCache,
+		BlockCacheDirs:              opts.BlockCacheDirs,
+		BlockCacheVerifyCRC:         opts.BlockCacheVerifyCRC,
 		SyncMode:                    mode,
 		WritePolicy:                 writePolicy,
 		WritebackLazyStaging:        opts.WritebackLazyStaging,
@@ -84,7 +87,6 @@ func mountFuseImpl(opts *mountFuseOptions) error {
 		// pattern lists above, so FUSE must not add builtin defaults again by
 		// profile name.
 		DisableBuiltinOverlayDefaults: true,
-		AppendLogPatterns:             opts.AppendLogPatterns,
 		PackPaths:                     opts.PackPaths,
 		ExtentPaths:                   opts.ExtentPaths,
 		UploadConcurrency:             opts.UploadConcurrency,
@@ -97,6 +99,7 @@ func mountFuseImpl(opts *mountFuseOptions) error {
 		WriteCacheSizeMB:              opts.WriteCacheSizeMB,
 		MemoryBudget:                  opts.MemoryBudget,
 		MemoryBudgetMode:              opts.MemoryBudgetMode,
+		ReadAheadKB:                   opts.ReadAheadKB,
 		ReadConcurrency:               opts.ReadConcurrency,
 		ParallelReadConcurrency:       opts.ParallelReadConcurrency,
 		ParallelReadBlockSize:         opts.ParallelReadBlockSize,

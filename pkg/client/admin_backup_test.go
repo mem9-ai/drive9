@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -45,8 +46,12 @@ func TestAdminBackupClientRoundTrip(t *testing.T) {
 				"next_before": "2026-01-02T03:04:05Z",
 			})
 		case "POST /v1/admin/tenants/tnt_1/backups":
+			raw, _ := io.ReadAll(r.Body)
+			if strings.TrimSpace(string(raw)) != "{}" {
+				t.Errorf("default create body = %s", raw)
+			}
 			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(map[string]any{"backup_id": backupID, "tenant_id": tenantID, "status": "pending", "phase": "queued"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"backup_id": backupID, "backup_name": "backup-20261201-000000.000", "tenant_id": tenantID, "status": "pending", "phase": "queued"})
 		case "GET /v1/admin/tenants/tnt_1/backups/bk_1":
 			_ = json.NewEncoder(w).Encode(map[string]any{"backup_id": backupID, "status": "failed", "last_error": "boom"})
 		case "DELETE /v1/admin/tenants/tnt_1/backups/bk_1":
@@ -98,7 +103,7 @@ func TestAdminBackupClientRoundTrip(t *testing.T) {
 
 	ctx := context.Background()
 	created, err := c.AdminCreateBackup(ctx, tenantID, "pub", "priv")
-	if err != nil || created.BackupID != backupID || created.Status != "pending" {
+	if err != nil || created.BackupID != backupID || created.BackupName != "backup-20261201-000000.000" || created.Status != "pending" {
 		t.Fatalf("create = %+v, %v", created, err)
 	}
 	page, err := c.AdminListBackups(ctx, tenantID, "pub", "priv", 5, time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
@@ -160,11 +165,21 @@ func TestAdminBackupClientRoundTrip(t *testing.T) {
 // TestAdminSetBackupRetentionRejectsOutOfRange pins the local clamp: the server
 // refuses these values too, but a typo'd --days should not spend a round trip.
 func TestAdminSetBackupRetentionRejectsOutOfRange(t *testing.T) {
-	c := New("http://127.0.0.1:0", "")
-	for _, days := range []int{0, -1, 181} {
-		if _, err := c.AdminSetBackupRetention(context.Background(), "tnt_1", days, "pub", "priv"); err == nil {
-			t.Fatalf("days=%d accepted, want a local rejection", days)
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		t.Errorf("invalid retention made a request: %s %s", r.Method, r.URL.RequestURI())
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "")
+	for _, days := range []int{0, -1, 31} {
+		_, err := c.AdminSetBackupRetention(context.Background(), "tnt_1", days, "pub", "priv")
+		if err == nil || !strings.Contains(err.Error(), "between 1 and 30") {
+			t.Fatalf("days=%d error = %v, want local range validation", days, err)
 		}
+	}
+	if requests != 0 {
+		t.Fatalf("invalid retention made %d request(s), want 0", requests)
 	}
 }
 

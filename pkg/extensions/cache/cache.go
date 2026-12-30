@@ -979,6 +979,9 @@ func (c *Cache) Stop(ctx context.Context) error {
 	if c.dsk != nil {
 		c.dsk.Close()
 	}
+	if c.mem != nil {
+		c.mem.SetMemoryBudget(nil)
+	}
 	return nil
 }
 

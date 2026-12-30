@@ -35,6 +35,7 @@ type mountView struct {
 	sharedExtent *extent.Engine
 	memoryBudget *membudget.Budget
 	remoteRoot   string
+	startup      *mountStartupState
 }
 
 func resolveCanonicalStateMountPoint(raw string) string {
@@ -52,6 +53,9 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	if err := mountstate.EnsureStateDir(); err != nil {
 		return nil, fmt.Errorf("fuse: ensure mount state dir: %w", err)
 	}
+	startup := cfg.startupState()
+	cfg.startup = startup
+	readOnly := startup.readOnly
 	timing := defaultLayerLeaseTiming()
 	layerRef := strings.TrimSpace(cfg.LayerRef)
 	var targetInfo *client.LayerInfo
@@ -121,11 +125,21 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	} else if cfg.PublishedTools != nil {
 		return nil, errors.New("published tools require a main-view mount with whole-drive credentials")
 	}
+	if targetInfo == nil {
+		persisted, perr := loadPersistedFSBinding(ctx, scope, cfg)
+		if perr != nil {
+			return nil, perr
+		}
+		cfg.publishedBinding = persisted
+		if err := prepareV2MainStartup(ctx, cfg, baseClient, mountstate.SwitchBinding{ReadOnly: readOnly.Active()}); err != nil {
+			return nil, err
+		}
+	}
 	jPath, err := mountstate.SwitchScopedJournalPath(scope, actorID)
 	if err != nil {
 		return nil, fmt.Errorf("fuse: switch journal path: %w", err)
 	}
-	journal, err := mountstate.OpenSwitchJournal(jPath, actorID, scope, mountstate.SwitchBinding{ReadOnly: cfg.ReadOnly})
+	journal, err := mountstate.OpenSwitchJournal(jPath, actorID, scope, mountstate.SwitchBinding{ReadOnly: readOnly.Active()})
 	if err != nil {
 		return nil, fmt.Errorf("fuse: open switch journal: %w", err)
 	}
@@ -192,11 +206,11 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	}
 
 	viewClient := baseClient
-	initialBinding := mountstate.SwitchBinding{ReadOnly: cfg.ReadOnly}
+	initialBinding := mountstate.SwitchBinding{ReadOnly: readOnly.Active()}
 	if targetInfo != nil {
 		initialBinding.LayerID = targetInfo.LayerID
 		initialBinding.BaseRootPath = baseRoot
-		if cfg.ReadOnly {
+		if readOnly.Active() {
 			vc, verr := baseClient.WithView(client.ViewBinding{LayerID: targetInfo.LayerID, Fence: 0})
 			if verr != nil {
 				return nil, ExitStartupPermanentErr(fmt.Sprintf("bind read-only layer view %s", targetInfo.LayerID), verr)
@@ -306,16 +320,19 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	}
 	fmt.Fprintf(os.Stderr, "drive9: sync mode: %s\n", rt.syncMode)
 
-	adapter := &viewRequestFS{inner: rt.fs}
-	adapter.selected.Store(&viewRequestTarget{fs: rt.fs, generation: 1})
+	rfs := rt.runtimeFS()
+	adapter := &viewRequestFS{inner: rfs}
+	adapter.selected.Store(&viewRequestTarget{fs: rfs, generation: 1})
 	mv := &mountView{
 		sharedExtent: sharedExtent,
 		memoryBudget: memoryBudget,
 		remoteRoot:   remoteRoot,
+		startup:      startup,
 	}
 	sw := &mountViewSwitch{
 		goos:         runtime.GOOS,
 		cfg:          cfg,
+		startup:      startup,
 		baseClient:   baseClient,
 		remoteRoot:   remoteRoot,
 		actorID:      actorID,
@@ -340,13 +357,20 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 		if target.LayerID != "" && lease != nil && lease.ViewClient != nil {
 			vc = lease.ViewClient
 		}
-		next, berr := buildViewRuntime(cfg, vc, remoteRoot, actorID, target, lease, memoryBudget, sharedCounters, &mv.sharedExtent)
+		buildCfg := cfg
+		buildCfg.publishedBinding = nil
+		if target.LayerID == "" {
+			persisted, perr := loadPersistedFSBinding(bctx, scope, cfg)
+			if perr != nil {
+				return nil, perr
+			}
+			buildCfg.publishedBinding = persisted
+		}
+		next, berr := buildViewRuntime(buildCfg, vc, remoteRoot, actorID, target, lease, memoryBudget, sharedCounters, &mv.sharedExtent)
 		if berr != nil {
 			return nil, berr
 		}
-		next.fs.mu.Lock()
-		next.fs.server = srv
-		next.fs.mu.Unlock()
+		next.runtimeFS().SetServer(srv)
 		return next, nil
 	}
 	mv.switcher = sw
@@ -378,9 +402,9 @@ func (v *mountView) drainShutdownResponse(ctx context.Context) mountcontrol.Drai
 	defer v.switcher.mu.Unlock()
 
 	mntPt := ""
-	if v.switcher.current != nil && v.switcher.current.fs != nil {
-		mntPt = v.switcher.current.fs.mountPt
-		v.switcher.current.fs.shutdownRequested.Store(true)
+	if rfs := v.switcher.current.runtimeFS(); rfs != nil {
+		mntPt = rfs.MountPoint()
+		rfs.MarkShutdownRequested()
 	}
 	if v.switcher.journal.Uncertain() {
 		resp := mountcontrol.NewDrainResponse(mntPt, time.Now().UTC())
@@ -420,7 +444,9 @@ func (v *mountView) drainShutdownResponse(ctx context.Context) mountcontrol.Drai
 	if perr != nil && !errors.Is(perr, errViewAdmissionPaused) {
 		resp := mountcontrol.NewDrainResponse(mntPt, time.Now().UTC())
 		resp.Fail(classifyDrainErr(perr), mntPt, perr)
-		v.switcher.current.fs.snapshotDrainPending(&resp)
+		if rfs := v.switcher.current.runtimeFS(); rfs != nil {
+			rfs.SnapshotDrainPending(&resp)
+		}
 		resp.Finish(time.Now().UTC())
 		return resp
 	}
@@ -428,12 +454,14 @@ func (v *mountView) drainShutdownResponse(ctx context.Context) mountcontrol.Drai
 		if werr := pause.wait(ctx); werr != nil {
 			resp := mountcontrol.NewDrainResponse(mntPt, time.Now().UTC())
 			resp.Fail(classifyDrainErr(werr), mntPt, werr)
-			v.switcher.current.fs.snapshotDrainPending(&resp)
+			if rfs := v.switcher.current.runtimeFS(); rfs != nil {
+				rfs.SnapshotDrainPending(&resp)
+			}
 			resp.Finish(time.Now().UTC())
 			return resp
 		}
 	}
-	resp := v.switcher.current.fs.Drain(ctx)
+	resp := v.switcher.current.runtimeFS().Drain(ctx)
 	if v.switcher.current != nil && v.switcher.current.layerLease != nil {
 		v.switcher.current.layerLease.StopRenew()
 	}

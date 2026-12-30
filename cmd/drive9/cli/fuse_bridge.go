@@ -55,6 +55,9 @@ type mountFuseOptions struct {
 	PrefetchTimeout              time.Duration
 	TrustLocalEvents             bool
 	Exclusive                    bool
+	KernelWritebackCache         bool
+	BlockCacheDirs               []string
+	BlockCacheVerifyCRC          bool
 	SyncMode                     fuseSyncMode
 	WritePolicy                  fuseWritePolicy
 	Extensions                   []string
@@ -68,7 +71,6 @@ type mountFuseOptions struct {
 	LocalOnlyPatterns            []string
 	LocalGitignoreAwarePatterns  []string
 	RemoteOnlyPatterns           []string
-	AppendLogPatterns            []string
 	PackPaths                    []string
 	ExtentPaths                  []string
 	UploadConcurrency            int
@@ -81,6 +83,7 @@ type mountFuseOptions struct {
 	WriteCacheSizeMB             int64
 	MemoryBudget                 int64
 	MemoryBudgetMode             string
+	ReadAheadKB                  *uint32
 	ReadConcurrency              int
 	ParallelReadConcurrency      int
 	ParallelReadBlockSize        int64

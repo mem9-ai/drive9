@@ -533,3 +533,88 @@ func TestCopyRangePreservesResidentCleanAndRestorableParts(t *testing.T) {
 		t.Fatalf("wbLazy.MemoryUsage = %d, want %d", wbLazy.MemoryUsage(), lazyMemBefore)
 	}
 }
+
+func TestLoadMissingPartsBeyondRemotePrefix(t *testing.T) {
+	wb := partModeBuffer(4)
+	wb.SeedRemote(4)
+	if _, err := wb.Write(8, []byte("tailEND!")); err != nil {
+		t.Fatal(err)
+	}
+	wb.EvictPart(2)
+	wb.RestorePart = func(n int) ([]byte, error) {
+		if n != 3 {
+			t.Fatalf("unexpected restore of part %d", n)
+		}
+		return []byte("tail"), nil
+	}
+	before := wb.MemoryUsage()
+	if err := wb.LoadMissingParts(); err == nil {
+		t.Fatal("missing remote loader should fail")
+	}
+	if wb.MemoryUsage() != before || wb.IsPartLoaded(2) || !wb.IsPartLoaded(3) {
+		t.Fatal("failed load changed resident parts or memory charge")
+	}
+	wb.LoadPart = func(n int) ([]byte, error) {
+		if n != 1 {
+			t.Fatalf("unexpected remote read of part %d", n)
+		}
+		return []byte("base"), nil
+	}
+	if err := wb.LoadMissingParts(); err != nil {
+		t.Fatal(err)
+	}
+	if !wb.CanMaterializeFull() || string(wb.Bytes()) != "base\x00\x00\x00\x00tailEND!" {
+		t.Fatalf("incomplete image after retry: %q", wb.Bytes())
+	}
+}
+
+func TestLoadMissingPartsFailsWithoutSpilledData(t *testing.T) {
+	wb := partModeBuffer(4)
+	if _, err := wb.Write(0, []byte("abcd1234")); err != nil {
+		t.Fatal(err)
+	}
+	wb.EvictPart(0)
+	if err := wb.LoadMissingParts(); err == nil {
+		t.Fatal("missing spill must prevent publication")
+	}
+}
+
+func TestCopyRangeEvictedWithoutShadow(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		landed, modified, wantErr bool
+	}{
+		{"authoritative", true, false, false},
+		{"unconfirmed", false, false, true},
+		{"modified after landing", true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wb := partModeBuffer(4)
+			if _, err := wb.Write(0, []byte("abcd")); err != nil {
+				t.Fatal(err)
+			}
+			wb.LoadPart = func(int) ([]byte, error) { return []byte("abcd"), nil }
+			if tc.landed {
+				wb.MarkRemoteAuthoritative()
+			}
+			if tc.modified {
+				if _, err := wb.Write(0, []byte("X")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wb.EvictPart(0)
+			dst := []byte("????")
+			n, err := wb.CopyRange(0, dst)
+			if tc.wantErr {
+				if err == nil || n != 0 || string(dst) != "????" {
+					t.Fatalf("unrecoverable copy = (%d, %v, %q)", n, err, dst)
+				}
+			} else if err != nil || n != 4 || string(dst) != "abcd" {
+				t.Fatalf("authoritative copy = (%d, %v, %q)", n, err, dst)
+			}
+			if wb.IsPartLoaded(0) || !wb.StreamedPartIndices()[0] || wb.MemoryUsage() != 0 {
+				t.Fatal("CopyRange changed eviction state or memory usage")
+			}
+		})
+	}
+}

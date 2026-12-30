@@ -34,7 +34,7 @@ CLI_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 w
 MIGRATION_TARGETS ?= linux/amd64 linux/arm64
 KUBE_PLUGIN_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
 
-GOLANGCI_LINT_VERSION ?= v2.5.0
+GOLANGCI_LINT_VERSION ?= v2.14.0
 GOLANGCI_LINT_BIN ?= $(BIN_DIR)/golangci-lint
 GOLANGCI_LINT_GO_VERSION ?= $(shell $(GO) env GOVERSION)
 
@@ -127,7 +127,7 @@ test-race:
 	$(GO) test -race -count=1 -tags "$(GO_TAGS)" -timeout $(TEST_TIMEOUT) ./pkg/fuse/ -run 'TestExtent|TestEnsureExtent|TestCloseExtentRuntime'
 
 test-fuse-kernel:
-	$(GO) test -count=1 -tags "$(GO_TAGS)" -timeout 3m ./pkg/fuse -run '^Test(ReadDirPlus(PendingKernel|ReplacedInodeKernel)|SSEDisconnectReadKernel|Unlink(Hardlink|Recreate|ParentRename)Kernel|RenameLongPathKernel)$$'
+	$(GO) test -count=1 -tags "$(GO_TAGS)" -timeout 3m ./pkg/fuse -run '^Test(ReadDirPlus(PendingKernel|ReplacedInodeKernel)|SSEDisconnectReadKernel|Unlink(Hardlink|Recreate|ParentRename)Kernel|RenameLongPathKernel|InodePublishedFSBindKernel)$$'
 
 # Run only failpoint-tagged tests through repository-wide instrumentation.
 # Do not run this concurrently with the normal test target because failpoint-ctl

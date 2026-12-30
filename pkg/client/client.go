@@ -72,7 +72,6 @@ type tenantStatusResponse struct {
 // StorageCapabilities is the server-advertised storage feature contract.
 // A missing object means the server predates the contract.
 type StorageCapabilities struct {
-	AppendLogV1 bool `json:"append_log_v1"`
 	// BatchWriteModeV1 promises atomic content+mode create, owner-only mode
 	// authorization, and the definite-rejection contract on BatchWriteResult.
 	BatchWriteModeV1 bool `json:"batch_write_mode_v1"`
@@ -322,9 +321,8 @@ const (
 type ContentLayout string
 
 const (
-	ContentLayoutSingle    ContentLayout = "single"
-	ContentLayoutAppendLog ContentLayout = "append_log"
-	ContentLayoutExtent    ContentLayout = "extent"
+	ContentLayoutSingle ContentLayout = "single"
+	ContentLayoutExtent ContentLayout = "extent"
 )
 
 type StatResult struct {
@@ -622,16 +620,6 @@ func (c *Client) CachedSmallFileThreshold() int64 {
 	return c.statusInline.Load()
 }
 
-// CachedAppendLogSupported reports the already-negotiated append-log
-// capability without triggering a status request.
-func (c *Client) CachedAppendLogSupported() bool {
-	if c == nil {
-		return false
-	}
-	body := c.statusBody.Load()
-	return body != nil && body.StorageCapabilities != nil && body.StorageCapabilities.AppendLogV1
-}
-
 // CachedBatchWriteModeSupported reports the negotiated batch content+mode
 // contract without I/O. Missing, failed or older status responses disable it.
 func (c *Client) CachedBatchWriteModeSupported() bool {
@@ -773,6 +761,17 @@ func (c *Client) GetMigrationState(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("fetch migration state: %w", err)
 	}
 	return strings.TrimSpace(body.MigrationState), nil
+}
+
+// GetTenantStatus fetches /v1/status fresh, bypassing the immutable status
+// cache. It is used by mount startup gates that must observe a current tenant
+// lifecycle state rather than a warmed snapshot.
+func (c *Client) GetTenantStatus(ctx context.Context) (string, error) {
+	body, err := c.fetchTenantStatus(ctx)
+	if err != nil {
+		return "", fmt.Errorf("fetch tenant status: %w", err)
+	}
+	return strings.TrimSpace(body.Status), nil
 }
 
 // PostMigrationEvent sends one diagnostic event to the optional Server

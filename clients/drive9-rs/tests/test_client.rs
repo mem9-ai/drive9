@@ -51,6 +51,7 @@ async fn test_stat() {
         .with_status(200)
         .with_header("Content-Length", "4")
         .with_header("X-Dat9-Revision", "7")
+        .with_header("X-Dat9-Mtime", "1700000000")
         .create_async()
         .await;
 
@@ -59,6 +60,76 @@ async fn test_stat() {
     assert_eq!(info.size, 4);
     assert_eq!(info.revision, 7);
     assert!(!info.is_dir);
+    assert_eq!(info.mtime.unwrap().as_second(), 1700000000);
+}
+
+#[tokio::test]
+async fn test_stat_mtime_edge_cases() {
+    for (mtime, expected) in [
+        ("0", Some(0)),
+        ("not-a-number", None),
+        ("253402300800", None),
+    ] {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("HEAD", "/v1/fs/test.txt")
+            .with_status(200)
+            .with_header("Content-Length", "4")
+            .with_header("X-Dat9-Revision", "7")
+            .with_header("X-Dat9-Mtime", mtime)
+            .create_async()
+            .await;
+
+        let client = Client::new(server.url(), "test-key");
+        let info = client.stat("/test.txt").await.unwrap();
+        assert_eq!(info.mtime.map(|ts| ts.as_second()), expected);
+    }
+}
+
+#[test]
+fn test_vault_rfc3339_timestamps() {
+    let secret: drive9::VaultSecret = serde_json::from_str(
+        r#"{
+            "name":"secret",
+            "secret_type":"generic",
+            "revision":1,
+            "created_by":"agent",
+            "created_at":"2024-02-29T12:34:56.123456789Z",
+            "updated_at":"2024-03-01T20:34:56+08:00"
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        secret.created_at,
+        "2024-02-29T12:34:56.123456789Z".parse().unwrap()
+    );
+    assert_eq!(
+        secret.updated_at,
+        "2024-03-01T12:34:56Z".parse().unwrap()
+    );
+
+    let token: drive9::VaultTokenIssueResponse = serde_json::from_str(
+        r#"{
+            "token":"token",
+            "token_id":"token-id",
+            "expires_at":"2024-03-01T07:04:56.123456789-05:30"
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        token.expires_at,
+        "2024-03-01T12:34:56.123456789Z".parse().unwrap()
+    );
+
+    let event: drive9::VaultAuditEvent = serde_json::from_str(
+        r#"{
+            "event_id":"event-id",
+            "event_type":"read",
+            "timestamp":"2024-03-01T12:34:56Z"
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(event.timestamp, "2024-03-01T12:34:56Z".parse().unwrap());
 }
 
 #[tokio::test]
