@@ -41,6 +41,7 @@ type spillStore struct {
 	seq       atomic.Uint64
 	usedBytes atomic.Int64
 	waiters   atomic.Int32
+	releasing sync.WaitGroup // successful flushes releasing their final spill references
 
 	lastDiskCheck    atomic.Int64
 	cachedFreeBytes  atomic.Int64

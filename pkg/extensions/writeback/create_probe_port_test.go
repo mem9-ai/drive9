@@ -4050,8 +4050,10 @@ func TestCommitQueueCreateAfterModeUpdate(t *testing.T) {
 	q.OnUploaded = func(e *CommitEntry, _ int64) {
 		m, ok := q.index.GetMeta(e.Path)
 		if !ok || m.PutGen() != e.PendingIndexGen || m.Generation == e.PendingIndexGen ||
-			m.Mode != 0o640 || !m.CreatedFile().ModeApplied(0o600) || m.CreatedResourceID != b.ObjectID(e.Path) {
-			t.Errorf("reservation after chmod = %+v", m)
+			m.Kind != staging.PendingChmod || m.Mode != 0o640 || !e.created.ModeApplied(0o600) ||
+			m.ResourceID != b.ObjectID(e.Path) || m.ResourceID != e.created.ResourceID ||
+			m.CreateID != "" || m.CreatedRev != 0 || m.CreatedResourceID != "" || m.CreatedMode != nil || m.CreatedLayout != "" {
+			t.Errorf("pending chmod after reserved upload = %+v, create = %+v", m, e.created)
 		}
 	}
 	if err := q.Enqueue(entry); err != nil {
@@ -4066,6 +4068,110 @@ func TestCommitQueueCreateAfterModeUpdate(t *testing.T) {
 	}
 	if err := q.index.RecordCreateIfGeneration("/file", entry.PendingIndexGen, entry.createID, entry.created); err == nil {
 		t.Error("accepted the old reservation for a replacement payload")
+	}
+}
+
+// A lost create reply must reuse the key. Once the reserved PUT lands,
+// even a chmod back to the default mode must retry against that inode alone.
+func TestReservedUploadBackgroundModeRetry(t *testing.T) {
+	for _, worker := range []string{"queue", "uploader"} {
+		t.Run(worker, func(t *testing.T) {
+			const path = "/file"
+			data := []byte("private")
+			b := testbackend.NewBackend()
+			rec := &methodRecorder{}
+			var getMeta func(string) (*staging.WriteBackMeta, bool)
+			var updateMode func(string, uint32) error
+			ready := make(chan struct{})
+			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch rec.tag(r) {
+				case "CREATE":
+					if r.Header.Get("X-Dat9-Create-Id") == "" || r.URL.Query().Get("mode") != "384" {
+						t.Errorf("missing keyed 0600 create: %v %v", r.URL, r.Header)
+					}
+					if rec.count("CREATE") == 1 {
+						b.ServeHTTP(httptest.NewRecorder(), r)
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+				case "PUT":
+					<-ready
+					if r.Header.Get("X-Dat9-Expected-Resource") != b.ObjectID(path) || r.Header.Get("X-Dat9-Expected-Revision") != "1" {
+						t.Errorf("unfenced reserved PUT: %v", r.Header)
+					}
+					if err := updateMode(path, 0o644); err != nil {
+						t.Errorf("update mode: %v", err)
+					}
+					// A legacy completion omits the ID. The reservation is
+					// still sufficient to target the original inode.
+					put := httptest.NewRecorder()
+					b.ServeHTTP(put, r)
+					if put.Code != http.StatusOK {
+						t.Errorf("PUT failed: %d", put.Code)
+					}
+					n, _ := b.Node(path)
+					_ = json.NewEncoder(w).Encode(map[string]int64{"revision": n.Rev})
+					return
+				case "SETATTR":
+					<-ready
+					m, ok := getMeta(path)
+					if !ok || m.Kind != staging.PendingChmod || m.ResourceID != b.ObjectID(path) ||
+						m.Mode != 0o644 || m.CreatedRev != 0 || m.CreateID != "" {
+						t.Errorf("chmod checkpoint = %+v", m)
+					}
+					switch rec.count("SETATTR") {
+					case 1:
+						http.Error(w, `{"code":"NOT_FOUND"}`, http.StatusNotFound)
+						return
+					case 2:
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+				}
+				b.ServeHTTP(w, r)
+			})))
+			t.Cleanup(ts.Close)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if worker == "queue" {
+				q := newLineageQueue(t, ts.URL)
+				q.closeSync = true
+				getMeta, updateMode = q.index.GetMeta, q.index.UpdateMode
+				close(ready)
+				if err := q.Enqueue(stageQueuedCreate(t, q, data, false)); err != nil {
+					t.Fatal(err)
+				}
+				if err := q.WaitIdle(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := q.PathTerminalFailure(path); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				u := openCreateUploader(t, t.TempDir(), newTestClient(ts.URL))
+				u.closeSync = true
+				u.client.SetSmallFileThresholdForTests(1 << 20)
+				getMeta, updateMode = u.cache.GetMeta, u.cache.UpdateMode
+				close(ready)
+				if err := u.cache.PutWithBaseRevAndMode(path, data, int64(len(data)), staging.PendingNew, 0, 0o600, true); err != nil {
+					t.Fatal(err)
+				}
+				u.Submit(path)
+				if err := u.WaitQueuedOrActiveCtx(ctx, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if m, ok := getMeta(path); ok {
+				t.Errorf("pending metadata after retry = %+v", m)
+			}
+			if n, ok := b.Node(path); !ok || n.Mode != 0o644 || !bytes.Equal(n.Data, data) {
+				t.Errorf("remote file after retry = %+v", n)
+			}
+			if rec.count("CREATE") != 2 || rec.count("PUT") != 1 || rec.count("SETATTR") != 3 || rec.count("CHMOD") != 0 {
+				t.Errorf("requests = %v", rec.snapshot())
+			}
+		})
 	}
 }
 
@@ -4153,6 +4259,10 @@ func testReservedUploadLostAck(t *testing.T, path string) {
 			t.Cleanup(ts.Close)
 			var landed int64
 			var err error
+			// DrainAll stops parked retries. Wait for the background attempt
+			// to settle before reading the callback or shutting down.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
 			wantPending := tc.wantErr != nil
 			switch path {
 			case "worker", "CommitNow":
@@ -4168,6 +4278,9 @@ func testReservedUploadLostAck(t *testing.T, path string) {
 					err = q.CommitNow(t.Context(), entry)
 				} else {
 					if err := q.Enqueue(entry); err != nil {
+						t.Fatal(err)
+					}
+					if err := q.WaitIdle(ctx); err != nil {
 						t.Fatal(err)
 					}
 					q.DrainAll()
@@ -4203,6 +4316,9 @@ func testReservedUploadLostAck(t *testing.T, path string) {
 					err = u.UploadSync(t.Context(), "/file")
 				} else {
 					u.uploadOne("/file")
+					if err := u.WaitQueuedOrActiveCtx(ctx, "/file"); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if cache.HasMeta("/file") != wantPending {
 					t.Fatalf("want cache pending=%t, requests=%v", wantPending, rec.snapshot())
@@ -4335,7 +4451,7 @@ func TestWriteBackUploaderResumeCreate(t *testing.T) {
 	for _, backgroundFirst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("background-first=%t", backgroundFirst), func(t *testing.T) {
 			b := testbackend.NewBackend()
-			// A conflict ends uploadOne's retry loop immediately.
+			// A conflict must leave the reservation for explicit recovery.
 			c := newCreateRetryClient(t, b, false, http.StatusConflict)
 			dir := t.TempDir()
 			u := openCreateUploader(t, dir, c)

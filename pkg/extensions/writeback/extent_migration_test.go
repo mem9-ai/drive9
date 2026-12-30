@@ -9,10 +9,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
-
-	"syscall"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
@@ -77,21 +76,22 @@ func newMigrationServer(t *testing.T) *migrationServer {
 		case http.MethodHead:
 			s.mu.Lock()
 			layout, rev, size := s.layout, s.revision, s.size
+			exists, resourceID := s.exists, s.resourceID
 			s.mu.Unlock()
 			// An EXISTING object always answers, whatever its revision: a
 			// 0-byte file created and never rewritten is real, and the
 			// revision it reports may legitimately be 0. Answering 404 for
 			// it made "empty but present" indistinguishable from "absent",
 			// which hid the whole empty-occupant case.
-			if size == 0 && rev == 0 && !s.exists {
+			if size == 0 && rev == 0 && !exists {
 				http.Error(w, "not found", http.StatusNotFound)
 				return
 			}
 			if layout == "extent" {
 				w.Header().Set("X-Dat9-Content-Layout", "extent")
 			}
-			if s.resourceID != "" {
-				w.Header().Set("X-Dat9-Resource-ID", s.resourceID)
+			if resourceID != "" {
+				w.Header().Set("X-Dat9-Resource-ID", resourceID)
 			}
 			w.Header().Set("X-Dat9-Revision", fmt.Sprint(rev))
 			w.Header().Set("Content-Length", fmt.Sprint(size))
@@ -213,11 +213,9 @@ func newMigrationServer(t *testing.T) *migrationServer {
 		for _, p := range s.parts {
 			s.size += int64(len(p))
 		}
-		s.mu.Unlock()
 		// Echo the identity the completion actually published
 		// (completion_identity_v1): the migration uses it to prove the
 		// object it opens is the one this commit produced.
-		s.mu.Lock()
 		s.resourceID = fmt.Sprintf("res-%d", s.revision)
 		id := s.resourceID
 		s.mu.Unlock()
@@ -431,10 +429,7 @@ func TestMigrationDoesNotReplayOpenIntent(t *testing.T) {
 	if rev == 0 || size != int64(len(payload)) {
 		t.Fatalf("after promotion the remote holds %d bytes at rev %d, want %d", size, rev, len(payload))
 	}
-	h := res.Handle.(*bufferingHandle)
-	if h.extentHandle() == nil {
-		t.Fatal("precondition: the descriptor did not migrate")
-	}
+	waitMigrated(t, res.Handle.(*bufferingHandle))
 	// A migrated O_TRUNC descriptor must still be able to publish the next
 	// write; replays of the truncate would leave the file empty.
 	if err := res.Handle.Write(ctx, 0, []byte("tail")); err != nil {

@@ -293,7 +293,7 @@ func TestChmodOnlyConsumerAcknowledgesNewCreate(t *testing.T) {
 	var contentEvents atomic.Int32
 	bus.On(fs.EventLanded, func(fs.Event) { contentEvents.Add(1) })
 	chain, wb := newUploadStack(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Has("chmod") && rejectMode.Load() {
+		if r.URL.Path == "/v2/meta/setattr" && rejectMode.Load() {
 			http.Error(w, "chmod denied", http.StatusInternalServerError)
 			return
 		}
@@ -359,7 +359,7 @@ func TestFailedChmodAcknowledgesActualRevisionBeforeForeignWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			chain, wb := newUploadStack(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Has("chmod") && rejectMode.Load() {
+				if r.URL.Path == "/v2/meta/setattr" && rejectMode.Load() {
 					http.Error(w, "chmod denied", http.StatusInternalServerError)
 					return
 				}
@@ -374,10 +374,18 @@ func TestFailedChmodAcknowledgesActualRevisionBeforeForeignWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			if background {
-				wb.uploader.Submit("/f")
-				if err := wb.uploader.WaitIdle(ctx); err != nil {
-					t.Fatal(err)
+				// The data acknowledgement precedes the pending chmod. A
+				// transient chmod failure now keeps the worker queue non-idle.
+				landed := make(chan struct{})
+				onSuccess := wb.uploader.OnSuccess
+				wb.uploader.OnSuccess = func(meta staging.WriteBackMeta, rev int64, gens StagingGens) {
+					onSuccess(meta, rev, gens)
+					if meta.Kind == staging.PendingNew {
+						close(landed)
+					}
 				}
+				wb.uploader.Submit("/f")
+				waitSignal(t, landed, "data acknowledgement before chmod retry")
 			} else if err := wb.uploader.UploadSync(ctx, "/f"); err == nil {
 				t.Fatal("the failed chmod must still be reported")
 			}

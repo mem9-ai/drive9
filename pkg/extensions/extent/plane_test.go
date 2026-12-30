@@ -4547,7 +4547,11 @@ func TestExtentVerifyReservedPatchHonorsCancel(t *testing.T) {
 				case http.MethodGet:
 					w.Header().Set("Content-Type", "application/json")
 					w.Header().Set("X-Dat9-Content-Layout", string(client.ContentLayoutExtent))
-					_ = json.NewEncoder(w).Encode(client.ExtentReadPlan{Size: largeSize, Revision: 2})
+					_ = json.NewEncoder(w).Encode(client.ExtentReadPlan{
+						Size:     largeSize,
+						Revision: 2,
+						Blocks:   []client.ExtentReadPlanBlock{{FileOffset: 0, Length: largeSize, Zero: true}},
+					})
 					reached.Store(true)
 					// Cancel once ReadStream is synthesizing 1 TiB of zeroes.
 					time.AfterFunc(50*time.Millisecond, cancel)

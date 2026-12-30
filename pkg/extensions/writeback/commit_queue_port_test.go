@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
@@ -860,66 +861,66 @@ func TestShouldApplyRemoteModePreservesExplicitDefaultOverwrite(t *testing.T) {
 }
 
 func TestCommitQueueRetriesPostUploadChmodNotFound(t *testing.T) {
-	var putCalls atomic.Int32
-	var chmodCalls atomic.Int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPut:
-			putCalls.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok","revision":9}`))
-		case r.Method == http.MethodPost && r.URL.RawQuery == "chmod":
-			if chmodCalls.Add(1) == 1 {
-				http.Error(w, "not found", http.StatusNotFound)
-				return
+	const path = "/exec-retry.sh"
+	for _, tc := range []struct {
+		name        string
+		legacy      bool
+		lag         bool
+		wantSetAttr int32
+		wantChmod   int32
+	}{
+		{name: "inode-replica-lag", lag: true, wantSetAttr: 2},
+		{name: "pathname-replica-lag", legacy: true, lag: true, wantSetAttr: 1, wantChmod: 2},
+		{name: "unsupported-setattr", legacy: true, wantSetAttr: 1, wantChmod: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := testbackend.NewBackend()
+			var setAttrs, chmods atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v2/meta/setattr":
+					attempt := setAttrs.Add(1)
+					if tc.legacy {
+						http.NotFound(w, r)
+						return
+					}
+					if tc.lag && attempt == 1 {
+						http.Error(w, `{"code":"NOT_FOUND"}`, http.StatusNotFound)
+						return
+					}
+				case r.URL.Query().Has("chmod"):
+					if chmods.Add(1) == 1 && tc.lag {
+						http.NotFound(w, r)
+						return
+					}
+				}
+				backend.ServeHTTP(w, r)
+			}))
+			defer ts.Close()
+
+			ledger := mustStaging(t)
+			if err := ledger.Shadow.WriteFull(path, []byte("data"), 0); err != nil {
+				t.Fatal(err)
 			}
-			w.WriteHeader(http.StatusOK)
-		default:
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-	}))
-	defer ts.Close()
+			if _, err := ledger.Pending.PutWithBaseRevAndMode(path, 4, staging.PendingNew, 0, 0o755, true); err != nil {
+				t.Fatal(err)
+			}
+			cq := NewCommitQueue(newTestClient(ts.URL), ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+			defer cq.DrainAll()
+			if err := cq.CommitNow(t.Context(), cq.recoveredEntry(path)); err != nil {
+				t.Fatal(err)
+			}
 
-	shadow, err := staging.NewShadowStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer shadow.Close()
-	pending, err := staging.NewPendingIndex(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := shadow.WriteFull("/exec-retry.sh", []byte("data"), 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pending.PutWithBaseRevAndMode("/exec-retry.sh", 4, staging.PendingNew, 0, 0o755, true); err != nil {
-		t.Fatal(err)
-	}
-
-	cq := NewCommitQueue(newTestClient(ts.URL), shadow, pending, nil, 1, 8)
-	if err := cq.Enqueue(attachTestStagingGens(shadow, pending, &CommitEntry{
-		Path:    "/exec-retry.sh",
-		Size:    4,
-		Kind:    staging.PendingNew,
-		Mode:    0o755,
-		HasMode: true,
-	})); err != nil {
-		t.Fatal(err)
-	}
-	cq.DrainAll()
-
-	if got := putCalls.Load(); got != 1 {
-		t.Fatalf("PUT calls = %d, want 1", got)
-	}
-	if got := chmodCalls.Load(); got != 2 {
-		t.Fatalf("chmod calls = %d, want 2", got)
-	}
-	if pending.HasPending("/exec-retry.sh") {
-		t.Fatal("pending entry should be removed after chmod retry succeeds")
-	}
-	if shadow.Has("/exec-retry.sh") {
-		t.Fatal("shadow should be removed after chmod retry succeeds")
+			if puts := backend.Requests()["PUT /v1/fs"+path]; puts != 1 || setAttrs.Load() != tc.wantSetAttr || chmods.Load() != tc.wantChmod {
+				t.Fatalf("PUTs=%d setattr=%d chmod=%d, want 1, %d, %d", puts, setAttrs.Load(), chmods.Load(), tc.wantSetAttr, tc.wantChmod)
+			}
+			if n, ok := backend.Node(path); !ok || n.Mode != 0o755 {
+				t.Fatalf("remote after chmod = %+v, want mode 0755", n)
+			}
+			if ledger.Pending.HasPending(path) || ledger.Shadow.Has(path) {
+				t.Fatal("successful chmod left staging behind")
+			}
+		})
 	}
 }
 
@@ -928,8 +929,8 @@ func TestCommitQueueChmodFailureKeepsPendingState(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPut:
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok","revision":9}`))
-		case r.Method == http.MethodPost && r.URL.RawQuery == "chmod":
+			_, _ = w.Write([]byte(`{"status":"ok","revision":9,"resource_id":"uploaded"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr":
 			http.Error(w, "chmod failed", http.StatusInternalServerError)
 		default:
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
@@ -938,39 +939,35 @@ func TestCommitQueueChmodFailureKeepsPendingState(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	shadow, err := staging.NewShadowStore(t.TempDir())
-	if err != nil {
+	const path = "/exec-fail.sh"
+	ledger := mustStaging(t)
+	if err := ledger.Shadow.WriteFull(path, []byte("data"), 0); err != nil {
 		t.Fatal(err)
 	}
-	defer shadow.Close()
-	pending, err := staging.NewPendingIndex(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := shadow.WriteFull("/exec-fail.sh", []byte("data"), 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pending.PutWithBaseRevAndMode("/exec-fail.sh", 4, staging.PendingNew, 0, 0o755, true); err != nil {
+	if _, err := ledger.Pending.PutWithBaseRevAndMode(path, 4, staging.PendingNew, 0, 0o755, true); err != nil {
 		t.Fatal(err)
 	}
 
-	cq := NewCommitQueue(newTestClient(ts.URL), shadow, pending, nil, 1, 8)
+	cq := NewCommitQueue(newTestClient(ts.URL), ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
 	cq.DrainAll()
-	err = cq.CommitNow(context.Background(), &CommitEntry{
-		Path:    "/exec-fail.sh",
-		Size:    4,
-		Kind:    staging.PendingNew,
-		Mode:    0o755,
-		HasMode: true,
-	})
-	if err == nil {
+	if err := cq.CommitNow(t.Context(), cq.recoveredEntry(path)); err == nil {
 		t.Fatal("CommitNow should fail when chmod fails")
 	}
-	if !pending.HasPending("/exec-fail.sh") {
+	if !ledger.Pending.HasPending(path) {
 		t.Fatal("pending entry should be retained when chmod fails")
 	}
-	if !shadow.Has("/exec-fail.sh") {
+	if !ledger.Shadow.Has(path) {
 		t.Fatal("shadow should be retained when chmod fails")
+	}
+
+	// Without any later UpdateMode, the first chmod must already be
+	// recoverable from the WAL alone, even without the uploaded bytes.
+	restart := mustStaging(t)
+	if err := staging.ReplayJournalIntoPending(ledger.Journal, restart.Pending, restart.Shadow); err != nil {
+		t.Fatal(err)
+	}
+	if meta, ok := restart.Pending.GetMeta(path); !ok || meta.Kind != staging.PendingChmod || meta.ResourceID != "uploaded" || meta.Mode != 0o755 || meta.BaseRev != 9 {
+		t.Fatalf("replayed chmod = %+v", meta)
 	}
 }
 
@@ -1499,8 +1496,7 @@ func TestCommitQueueAutoResolveLWWSecond409Fallback(t *testing.T) {
 	}
 }
 
-// Test axis 4: Non-conflict errors (500) still follow existing retry + terminal failure.
-func TestCommitQueueNonConflictErrorUnchanged(t *testing.T) {
+func TestCommitQueuePermanentRejectionLogsTerminalFailure(t *testing.T) {
 	var logBuf bytes.Buffer
 	oldWriter := log.Writer()
 	oldFlags := log.Flags()
@@ -1514,7 +1510,7 @@ func TestCommitQueueNonConflictErrorUnchanged(t *testing.T) {
 	var calls int
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		http.Error(w, `{"error":"internal"}`, http.StatusInternalServerError)
+		http.Error(w, `{"error":"invalid write"}`, http.StatusBadRequest)
 	}))
 	defer ts.Close()
 
@@ -1529,10 +1525,10 @@ func TestCommitQueueNonConflictErrorUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := shadow.WriteFull("/500.txt", []byte("data"), 5); err != nil {
+	if err := shadow.WriteFull("/400.txt", []byte("data"), 5); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pending.PutWithBaseRev("/500.txt", 4, staging.PendingOverwrite, 5); err != nil {
+	if _, err := pending.PutWithBaseRev("/400.txt", 4, staging.PendingOverwrite, 5); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1540,24 +1536,28 @@ func TestCommitQueueNonConflictErrorUnchanged(t *testing.T) {
 	perf := newEnabledPerfForTests()
 	cq.SetPerfCounters(perf)
 	if err := cq.Enqueue(&CommitEntry{
-		Path:    "/500.txt",
+		Path:    "/400.txt",
 		BaseRev: 5,
 		Size:    4,
 		Kind:    staging.PendingOverwrite,
 	}); err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := cq.WaitIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
 	cq.DrainAll()
 
-	// 500 errors should retry (maxRetries=5), not trigger auto-resolve.
-	if calls != 5 {
-		t.Fatalf("500 error should retry 5 times, got %d calls", calls)
+	if calls != 1 {
+		t.Fatalf("400 should fail immediately, got %d calls", calls)
 	}
 	// Terminal failure: staging.PendingConflict marker.
-	if !pending.HasPending("/500.txt") {
-		t.Fatal("pending entry should be preserved after 500 terminal failure")
+	if !pending.HasPending("/400.txt") {
+		t.Fatal("pending entry should be preserved after 400 terminal failure")
 	}
-	meta, ok := pending.GetMeta("/500.txt")
+	meta, ok := pending.GetMeta("/400.txt")
 	if !ok || meta.Kind != staging.PendingConflict {
 		t.Fatalf("pending entry should be staging.PendingConflict, got kind=%v ok=%v", meta.Kind, ok)
 	}
@@ -1566,21 +1566,19 @@ func TestCommitQueueNonConflictErrorUnchanged(t *testing.T) {
 	for _, want := range []string{
 		"drive9: error",
 		"event=commit_terminal_failure",
-		"path=/500.txt",
+		"path=/400.txt",
 	} {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("terminal failure log missing %q:\n%s", want, logged)
 		}
 	}
-	if strings.Count(logged, "drive9: error event=commit_terminal_failure path=/500.txt reason=upload_failure") != 1 {
-		t.Fatalf("want exactly one alertable upload_failure line for /500.txt, got:\n%s", logged)
-	}
-	for _, line := range strings.Split(logged, "\n") {
-		if strings.Contains(line, "upload attempt") && strings.Contains(line, "drive9: error") {
-			t.Fatalf("retry attempts must not be logged as drive9: error: %s", line)
-		}
+	if strings.Count(logged, "drive9: error event=commit_terminal_failure path=/400.txt reason=upload_failure") != 1 {
+		t.Fatalf("want exactly one alertable upload_failure line for /400.txt, got:\n%s", logged)
 	}
 	snap := perf.snapshot()
+	if got := snap.Counters["commit_retry"]; got != 0 {
+		t.Fatalf("commit_retry = %d, want 0", got)
+	}
 	if got := snap.Counters["commit_terminal_failure"]; got != 1 {
 		t.Fatalf("commit_terminal_failure = %d, want 1", got)
 	}

@@ -78,11 +78,16 @@ type EnsureAction string
 
 const (
 	EnsureAlreadyHealthy EnsureAction = "already_healthy"
+	EnsureWait           EnsureAction = "wait"
 	EnsureAdopt          EnsureAction = "adopt"
 	EnsureRemount        EnsureAction = "remount"
 )
 
 func DecideEnsureAction(StatusSnapshot, bool) EnsureAction { return EnsureRemount }
+
+func WaitForEnsure(*StatusSnapshot, time.Duration) (EnsureAction, error) {
+	return "", fmt.Errorf("mount supervision is not supported on windows")
+}
 
 func ResetCircuit(string) error { return fmt.Errorf("mount supervision is not supported on windows") }
 

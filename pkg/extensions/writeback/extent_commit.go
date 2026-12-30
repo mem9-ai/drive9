@@ -67,7 +67,14 @@ func dirtyPartRanges(wb *writebuffer.WriteBuffer, size int64) []ByteRange {
 //
 // handled=false falls through to the classic direct-PUT/multipart routing.
 func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry, apiPath string, expectedRevision int64) (int64, bool, error) {
-	if !cq.extentTakeover {
+	// A reservation fixed the target's layout before the first upload.
+	// A changed cutoff or mount configuration cannot reroute a replay.
+	reserved := entry.created.Revision > 0
+	if reserved {
+		if entry.created.ContentLayout != client.ContentLayoutExtent {
+			return 0, false, nil
+		}
+	} else if !cq.extentTakeoverEnabled() {
 		return 0, false, nil
 	}
 	// Overwrites reduced to zero bytes must still check whether the remote target
@@ -96,7 +103,7 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	if entry.Size <= 0 || (entry.Kind == staging.PendingOverwrite && expectedRevision == 0) {
 		return 0, false, nil
 	}
-	if entry.Size <= 0 || !cq.extentRouteFor(entry.Path, entry.Size) {
+	if !reserved && !cq.extentRouteFor(entry.Path, entry.Size) {
 		// Below the promotion line, or the pattern-owned layout says this
 		// path stays classic — never converted through the extent plane.
 		return 0, false, nil
@@ -106,7 +113,7 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	}
 	var st *client.StatResult
 	var statErr error
-	if entry.created.Revision > 0 {
+	if reserved {
 		// A write-only create already identified the empty target and layout.
 		// A separate HEAD would require a read grant.
 		st = &client.StatResult{ContentLayout: entry.created.ContentLayout, Revision: entry.created.Revision}

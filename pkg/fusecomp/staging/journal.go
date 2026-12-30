@@ -217,7 +217,8 @@ func ReplayJournalIntoPending(j *Journal, idx *PendingIndex, shadows *ShadowStor
 			// kinds upload from the shadow file, and a lazy overwrite of a
 			// pre-existing file would otherwise CAS-commit truncated content
 			// over a good remote revision.
-			if shadows != nil {
+			// A chmod-only record survives even if its uploaded shadow is gone.
+			if shadows != nil && meta.Kind != PendingChmod {
 				if size, ok := shadows.ContentSize(path); !ok || size < meta.Size {
 					shadows.Remove(path)
 					// This frame never became the selected publication. Preserve

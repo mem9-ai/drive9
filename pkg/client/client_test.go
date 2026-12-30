@@ -8,15 +8,20 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+
+	"golang.org/x/net/http2"
 
 	"github.com/mem9-ai/drive9/internal/testtidb"
 	"github.com/mem9-ai/drive9/pkg/backend"
@@ -25,6 +30,71 @@ import (
 	"github.com/mem9-ai/drive9/pkg/server"
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
+
+func TestIsTransientWriteErrorPresignedPut(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{
+		{http.StatusBadRequest, "<Error><Code>RequestTimeout</Code></Error>", true},
+		{http.StatusConflict, "<Error><Code>OperationAborted</Code></Error>", true},
+		{http.StatusServiceUnavailable, "unavailable", true},
+		{http.StatusBadRequest, "<Error><Code>InvalidArgument</Code></Error>", false},
+		{http.StatusBadRequest, "<Error><Code>AccessDenied</Code></Error>", false},
+		{http.StatusBadRequest, "RequestTimeout", false},
+		{http.StatusForbidden, "<Error><Code>ExpiredToken</Code></Error>", false},
+		{http.StatusConflict, "conflict", false},
+		{http.StatusInsufficientStorage, "quota exceeded", false},
+	} {
+		err := fmt.Errorf("part 1: %w", &presignedPutStatusError{Status: tc.status, Body: tc.body})
+		if got := IsTransientWriteError(err); got != tc.want {
+			t.Errorf("IsTransientWriteError(%v) = %v, want %v", err, got, tc.want)
+		}
+	}
+}
+
+func TestIsTransientWriteErrorHTTP2(t *testing.T) {
+	for _, err := range []error{
+		http2.StreamError{StreamID: 1, Code: http2.ErrCodeInternal},
+		http2.GoAwayError{LastStreamID: 3, ErrCode: http2.ErrCodeNo}, //nolint:staticcheck // Exercise legacy x/net transport errors.
+		errors.New("stream error: stream ID 1; INTERNAL_ERROR; received from peer"),
+		errors.New("http2: server sent GOAWAY and closed the connection"),
+		errors.New("http2: Transport received GOAWAY from server ErrCode:NO_ERROR"),
+		errors.New("connection error: INTERNAL_ERROR"),
+		errors.New("http2: ENHANCE_YOUR_CALM"),
+		errors.New("http2: connection error: INTERNAL_ERROR: stream closed"),
+		errors.New("http2: connection error: ENHANCE_YOUR_CALM: too many pings"),
+		errors.New("connection error: INTERNAL_ERROR: stream closed"),
+		errors.New("http2: Transport: cannot retry err [connection error: INTERNAL_ERROR] after Request.Body was written; define Request.GetBody to avoid this error"),
+		errors.New("http2: Transport: cannot retry err [http2: ENHANCE_YOUR_CALM] after Request.Body was written; define Request.GetBody to avoid this error"),
+		errors.Join(errors.New("cleanup"), fmt.Errorf("upload: %w", errors.New("connection error: INTERNAL_ERROR"))),
+		fmt.Errorf("upload: %w, cleanup: %w", errors.New("http2: ENHANCE_YOUR_CALM"), errors.New("cleanup")),
+	} {
+		wrapped := &url.Error{Op: "Put", URL: "https://example.com", Err: err}
+		if !IsTransientWriteError(wrapped) || !isV2MetaRetryableTransportError(t.Context(), wrapped) {
+			t.Errorf("expected retry for %v", wrapped)
+		}
+	}
+	if IsTransientWriteError(&StatusError{StatusCode: http.StatusForbidden, Message: "INTERNAL_ERROR"}) {
+		t.Error("HTTP/2 text overrode a permanent HTTP status")
+	}
+	for _, err := range []error{
+		&os.PathError{Op: "read", Path: "/GOAWAY", Err: syscall.EIO},
+		errors.New("open /GOAWAY: permission denied"),
+		errors.New("open /INTERNAL_ERROR.log: permission denied"),
+		errors.New("open /ENHANCE_YOUR_CALM: permission denied"),
+		errors.New("open /stream error: stream ID 1: permission denied"),
+		errors.New("http2: connection error: INTERNAL_ERROR.log: permission denied"),
+		errors.New("http2: Transport: cannot retry err [open /GOAWAY: permission denied] after Request.Body was written; define Request.GetBody to avoid this error"),
+		errors.Join(errors.New("cleanup"), errors.New("https://example.com/ENHANCE_YOUR_CALM")),
+		&url.Error{Op: "Put", URL: "https://example.com/GOAWAY", Err: errors.New("read /INTERNAL_ERROR.log: corrupt data")},
+	} {
+		if IsTransientWriteError(err) || isV2MetaRetryableTransportError(t.Context(), err) {
+			t.Errorf("unexpected retry for %v", err)
+		}
+	}
+}
 
 func newTestClient(t *testing.T) (*Client, func()) {
 	t.Helper()

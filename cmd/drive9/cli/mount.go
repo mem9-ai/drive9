@@ -69,6 +69,7 @@ var (
 )
 
 type mountBackgroundRequest struct {
+	ReadyPipe  bool
 	Args       []string
 	MountPoint string
 	Server     string
@@ -768,13 +769,19 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		}
 	}
 
-	if resolved == MountModeFUSE || resolved == MountModeWebDAV {
+	autoUnpack := overlayProfile && len(effectivePackPaths) > 0 && !*noAutoUnpack
+	// The root FUSE worker checks migration as part of bootstrap (or its
+	// legacy status warm-up) before opening the switch journal. A supervisor
+	// adopting a live worker checks fresh status before publishing readiness.
+	bootstrapMain := resolved == MountModeFUSE && runtime.GOOS != "windows" && *exclusive &&
+		tokenVal == "" && layerRef == "" && remoteRoot == "/" && !autoUnpack &&
+		len(unpackArchives) == 0 && publishedTools == nil && len(parseExtensionsFlag(*extensions)) == 0
+	if !bootstrapMain && (resolved == MountModeFUSE || resolved == MountModeWebDAV) {
 		if err := refuseMigratedSourceMount(context.Background(), serverVal, apiKeyVal, tokenVal); err != nil {
 			return err
 		}
 	}
 
-	autoUnpack := overlayProfile && len(effectivePackPaths) > 0 && !*noAutoUnpack
 	envSuperviseOff := strings.EqualFold(strings.TrimSpace(os.Getenv("DRIVE9_MOUNT_SUPERVISE")), "off")
 	wantSupervise := !*noSupervise && !envSuperviseOff
 	supervising := *superviseForeground || (background && !*foreground && wantSupervise && runtime.GOOS != "windows")
@@ -906,6 +913,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 			})
 		}
 		return startMountBackground(mountBackgroundRequest{
+			ReadyPipe:  resolved == MountModeFUSE,
 			Args:       append([]string(nil), replayArgs...),
 			MountPoint: mountPoint,
 			Server:     serverVal,
@@ -1006,6 +1014,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 
 	// FUSE path (existing behavior).
 	opts := &mountFuseOptions{
+		BootstrapMain:                bootstrapMain,
 		PublishedTools:               publishedTools,
 		Server:                       *server,
 		APIKey:                       *apiKey,
@@ -1257,13 +1266,14 @@ func startMountSupervisedBackgroundImpl(req mountSuperviseStartRequest) error {
 	cmd.Stderr = logFile
 	// Detach supervisor session for background mode only.
 	configureMountBackgroundCommand(cmd)
-	if err := cmd.Start(); err != nil {
+	ready, err := mountstate.StartWithReady(cmd, req.MountKind == "" || req.MountKind == mountstate.MountKindFUSE)
+	if err != nil {
 		return fmt.Errorf("drive9 mount: start supervised mount: %w", err)
 	}
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- cmd.Wait() }()
 
-	if err := waitForSupervisedMountReady(req.MountPoint, cmd.Process, waitCh, logPath, defaultMountBackgroundReadyTimeout); err != nil {
+	if err := waitForSupervisedMountReady(req.MountPoint, cmd.Process, waitCh, logPath, defaultMountBackgroundReadyTimeout, ready); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "drive9: mount supervised in background (supervisor pid: %d, log: %s)\n", cmd.Process.Pid, logPath)
@@ -1326,7 +1336,14 @@ func applyScrubbedMountEnv(scrubbed []string) {
 	}
 }
 
-func waitForSupervisedMountReady(mountPoint string, child *os.Process, waitCh <-chan error, logPath string, timeout time.Duration) error {
+func mountChildMigrated(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == mountstate.ExitTenantMigrated
+}
+
+func waitForSupervisedMountReady(mountPoint string, child *os.Process, waitCh <-chan error, logPath string, timeout time.Duration, ready <-chan int) error {
+	pipeEnabled := ready != nil
+	var announced int
 	start := time.Now()
 	deadline := start.Add(timeout)
 	// Capture child identity once (Darwin ProcessCreationTime shells out to ps).
@@ -1335,6 +1352,9 @@ func waitForSupervisedMountReady(mountPoint string, child *os.Process, waitCh <-
 	for {
 		select {
 		case err := <-waitCh:
+			if mountChildMigrated(err) {
+				return fmt.Errorf("drive9 mount: %w", mountstate.ErrTenantMigrated)
+			}
 			if err != nil {
 				return fmt.Errorf("drive9 mount: supervised mount exited before becoming ready: %w (log: %s)", err, logPath)
 			}
@@ -1356,8 +1376,16 @@ func waitForSupervisedMountReady(mountPoint string, child *os.Process, waitCh <-
 					}
 				}
 			}
-			if supervisedReadyStateMatches(st, supervisorPID, supCreation) && probeMountReadyForCLI(mountPoint) {
-				return nil
+			if (!pipeEnabled || announced > 0) && supervisedReadyStateMatches(st, supervisorPID, supCreation) {
+				// New supervisors notify after the worker probe and state transition.
+				// Re-probe only legacy mounts or a replacement generation.
+				if !pipeEnabled || st.WorkerPID != announced {
+					if probeMountReadyForCLI(mountPoint) {
+						return nil
+					}
+				} else if st.State == mountstate.SupervisorStateRunning {
+					return nil
+				}
 			}
 		}
 		if time.Now().After(deadline) {
@@ -1367,7 +1395,12 @@ func waitForSupervisedMountReady(mountPoint string, child *os.Process, waitCh <-
 			cleanupSupervisedReadyTimeout(mountPoint, supervisorPID, supCreation)
 			return fmt.Errorf("drive9 mount: timed out waiting for supervised mount to become ready after %s (log: %s)", time.Since(start).Round(time.Millisecond), logPath)
 		}
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case announced = <-ready:
+			ready = nil
+		case <-time.After(200 * time.Millisecond):
+			// Still inspect terminal states, stop tokens and lease extensions.
+		}
 	}
 }
 
@@ -1555,7 +1588,8 @@ func startMountBackgroundImpl(req mountBackgroundRequest) error {
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	configureMountBackgroundCommand(cmd)
-	if err := cmd.Start(); err != nil {
+	ready, err := mountstate.StartWithReady(cmd, req.ReadyPipe)
+	if err != nil {
 		return fmt.Errorf("drive9 mount: start background mount: %w", err)
 	}
 
@@ -1564,7 +1598,7 @@ func startMountBackgroundImpl(req mountBackgroundRequest) error {
 		waitCh <- cmd.Wait()
 	}()
 
-	if err := waitForBackgroundMountReady(req.MountPoint, cmd.Process.Pid, waitCh, logPath, defaultMountBackgroundReadyTimeout); err != nil {
+	if err := waitForBackgroundMountReadyWithDeps(req.MountPoint, cmd.Process.Pid, waitCh, logPath, defaultMountBackgroundReadyTimeout, backgroundMountReadyDeps{ready: ready}); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "drive9: mount running in background (pid: %d, log: %s)\n", cmd.Process.Pid, logPath)
@@ -1704,16 +1738,8 @@ func mountBackgroundLogPath(mountPoint string) (string, error) {
 	return filepath.Join(dir, "mount-"+hex.EncodeToString(sum[:8])+".log"), nil
 }
 
-func waitForBackgroundMountReady(mountPoint string, pid int, waitCh <-chan error, logPath string, timeout time.Duration) error {
-	return waitForBackgroundMountReadyWithDeps(mountPoint, pid, waitCh, logPath, timeout, backgroundMountReadyDeps{
-		readProcessState: mountstate.ReadProcessState,
-		terminate:        terminateProcess,
-		now:              time.Now,
-		sleep:            time.Sleep,
-	})
-}
-
 type backgroundMountReadyDeps struct {
+	ready            <-chan int
 	readProcessState func(string) (mountstate.ProcessState, string, error)
 	terminate        func(int, time.Duration) error
 	now              func() time.Time
@@ -1735,9 +1761,13 @@ func waitForBackgroundMountReadyWithDeps(mountPoint string, pid int, waitCh <-ch
 	}
 	stateMountPoint := backgroundMountStatePoint(mountPoint)
 	deadline := deps.now().Add(timeout)
+	announced := deps.ready == nil
 	for {
 		select {
 		case err := <-waitCh:
+			if mountChildMigrated(err) {
+				return fmt.Errorf("drive9 mount: %w", mountstate.ErrTenantMigrated)
+			}
 			if err != nil {
 				return fmt.Errorf("drive9 mount: background mount exited before becoming ready: %w (log: %s)", err, logPath)
 			}
@@ -1747,7 +1777,7 @@ func waitForBackgroundMountReadyWithDeps(mountPoint string, pid int, waitCh <-ch
 
 		state, _, err := deps.readProcessState(stateMountPoint)
 		if err == nil {
-			if state.PID == pid {
+			if state.PID == pid && announced {
 				return nil
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -1761,7 +1791,16 @@ func waitForBackgroundMountReadyWithDeps(mountPoint string, pid int, waitCh <-ch
 			_ = stopBackgroundMountProcess(pid, waitCh, deps, 5*time.Second)
 			return fmt.Errorf("drive9 mount: timed out waiting for background mount to become ready after %s (log: %s)", timeout, logPath)
 		}
-		deps.sleep(50 * time.Millisecond)
+		if deps.ready != nil {
+			select {
+			case announcedPID := <-deps.ready:
+				announced = announcedPID == pid
+				deps.ready = nil
+			case <-time.After(50 * time.Millisecond):
+			}
+		} else {
+			deps.sleep(50 * time.Millisecond)
+		}
 	}
 }
 
@@ -3131,28 +3170,9 @@ func parseExtensionsFlag(v string) []string {
 	return out
 }
 
-// refuseMigratedSourceMount closes the source-region mount path once the
-// controller has recorded the first target write. The check is best-effort for
-// old servers or transient status failures: the mount itself still enforces
-// auth and the read-only fence. A confirmed migrated state is terminal.
 func refuseMigratedSourceMount(ctx context.Context, server, apiKey, token string) error {
-	if strings.TrimSpace(server) == "" {
-		return nil
-	}
-	var c *client.Client
-	if strings.TrimSpace(token) != "" {
-		c = client.NewWithToken(server, token)
-	} else {
-		c = client.New(server, apiKey)
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	state, err := c.GetMigrationState(callCtx)
-	if err != nil {
-		return nil
-	}
-	if state == "migrated" {
-		return fmt.Errorf("drive9 mount: tenant migration is complete (migrated); the source region is no longer mountable, mount the target region instead")
+	if client.MountSourceMigrated(ctx, server, apiKey, token) {
+		return fmt.Errorf("drive9 mount: %w", mountstate.ErrTenantMigrated)
 	}
 	return nil
 }

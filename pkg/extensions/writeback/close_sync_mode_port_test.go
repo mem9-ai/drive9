@@ -55,7 +55,7 @@ import (
 )
 
 // methodRecorder tags the wire-level operations a flush produced, in order:
-// CREATE (POST ?create), CHMOD (POST ?chmod), PUT, INITIATE/PART/COMPLETE
+// CREATE (POST ?create), CHMOD (POST ?chmod), SETATTR (POST /v2/meta/setattr), PUT, INITIATE/PART/COMPLETE
 // (multipart), everything else by method.
 type methodRecorder struct {
 	mu     sync.Mutex
@@ -68,6 +68,8 @@ func (m *methodRecorder) tag(r *http.Request) string {
 		return "CREATE"
 	case r.URL.Query().Has("chmod"):
 		return "CHMOD"
+	case r.URL.Path == "/v2/meta/setattr":
+		return "SETATTR"
 	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/fs/"):
 		return "PUT"
 	case r.Method == http.MethodPost && r.URL.Path == "/v2/uploads/initiate":
@@ -173,7 +175,7 @@ func TestPortCloseSyncCreateModeCommitsContentAndMode(t *testing.T) {
 			if n.Mode&0o777 != wantMode {
 				t.Fatalf("remote mode = %o, want %o", n.Mode&0o777, wantMode)
 			}
-			puts, chmods := rec.count("PUT"), rec.count("CHMOD")
+			puts, chmods := rec.count("PUT"), rec.count("CHMOD")+rec.count("SETATTR")
 			if puts != 1 {
 				t.Fatalf("PUT count = %d, want 1", puts)
 			}
@@ -210,7 +212,7 @@ func TestPortCloseSyncUnadvertisedModeCreatesBeforeContent(t *testing.T) {
 	}
 	events := rec.snapshot()
 	createAt, putAt := slices.Index(events, "CREATE"), slices.Index(events, "PUT")
-	if createAt < 0 || putAt <= createAt || slices.Contains(events, "CHMOD") {
+	if createAt < 0 || putAt <= createAt || slices.Contains(events, "CHMOD") || slices.Contains(events, "SETATTR") {
 		t.Fatalf("event order = %v, want CREATE before PUT without CHMOD", events)
 	}
 }

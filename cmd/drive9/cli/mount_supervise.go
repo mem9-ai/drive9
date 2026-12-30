@@ -25,6 +25,10 @@ func runMountSupervise(args []string) error {
 }
 
 func runMountSuperviseWith(args []string, run func(mountsupervisor.Config) error) error {
+	pipe := mountstate.TakeReadyPipe()
+	if pipe != nil {
+		defer func() { _ = pipe.Close() }()
+	}
 	fs := flag.NewFlagSet("mount supervise", flag.ContinueOnError)
 	mountPoint := fs.String("mountpoint", "", "mount point")
 	logPath := fs.String("log", "", "log file path")
@@ -138,6 +142,7 @@ func runMountSuperviseWith(args []string, run func(mountsupervisor.Config) error
 	// Stop-token clearing is done inside mountsupervisor after exclusive lock
 	// so a concurrent umount intent cannot be erased by a non-owner process.
 	return run(mountsupervisor.Config{
+		ReadyPipe:           pipe,
 		MountPoint:          *mountPoint,
 		Executable:          exe,
 		WorkerArgs:          workerArgs,
@@ -264,11 +269,25 @@ func runMountEnsure(args []string) error {
 	// Ownership is always PID+creation (fail closed when creation missing).
 	// PID-only checks would skip adopt after supervisor death if the old PID
 	// was reused by an unrelated process.
-	switch mountsupervisor.DecideEnsureAction(snap, *restart) {
-	case mountsupervisor.EnsureAlreadyHealthy:
+	action := mountsupervisor.DecideEnsureAction(snap, *restart)
+	if action == mountsupervisor.EnsureAlreadyHealthy {
 		fmt.Fprintf(os.Stderr, "drive9: mount ensure: already healthy at %s\n", mp)
 		return nil
-	case mountsupervisor.EnsureAdopt:
+	}
+	if action == mountsupervisor.EnsureWait {
+		// A locally healthy orphan can still be awaiting the migration
+		// check. Leave it attached until this supervisor reports its result.
+		var err error
+		action, err = mountsupervisor.WaitForEnsure(&snap, 45*time.Second)
+		if err != nil {
+			return fmt.Errorf("drive9 mount ensure: %w", err)
+		}
+		if action == mountsupervisor.EnsureAlreadyHealthy {
+			fmt.Fprintf(os.Stderr, "drive9: mount ensure: recovered under existing supervisor\n")
+			return nil
+		}
+	}
+	if action == mountsupervisor.EnsureAdopt {
 		// Dead/stale supervisor + live worker + healthy mount: adopt-by-monitor.
 		return ensureAdoptSupervisor(mp, snap)
 	}
@@ -277,20 +296,6 @@ func runMountEnsure(args []string) error {
 		return fmt.Errorf("drive9 mount ensure: clean: %w", err)
 	} else if cleaned {
 		fmt.Fprintf(os.Stderr, "drive9: mount ensure: cleaned stale mount at %s\n", mp)
-	}
-
-	// If supervisor identity still matches and not restart, wait for self-heal.
-	if !*restart && mountsupervisor.SupervisorIdentityAlive(snap) {
-		// Wait briefly for self-heal.
-		deadline := time.Now().Add(45 * time.Second)
-		for time.Now().Before(deadline) {
-			s2 := mountsupervisor.CollectStatus(mp)
-			if s2.Healthy {
-				fmt.Fprintf(os.Stderr, "drive9: mount ensure: recovered under existing supervisor\n")
-				return nil
-			}
-			time.Sleep(time.Second)
-		}
 	}
 
 	// Capture stored args + credentials BEFORE stop clears process state.
@@ -534,12 +539,23 @@ func ensureAdoptSupervisor(mp string, snap mountsupervisor.StatusSnapshot) error
 			// Child has inherited the fd; parent may close.
 			_ = logFile.Close()
 		}
-		// Detach: do not wait. Poll until status shows a live supervisor
-		// by PID+creation identity (same contract as ensure decision).
+		// Local health alone can be true while adoption is still checking
+		// migration. Wait for this supervisor to publish running or exit.
+		waitCh := make(chan error, 1)
+		go func() { waitCh <- cmd.Wait() }()
 		deadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) {
+			select {
+			case err := <-waitCh:
+				if mountChildMigrated(err) {
+					return fmt.Errorf("drive9 mount ensure: %w", mountstate.ErrTenantMigrated)
+				}
+				return fmt.Errorf("drive9 mount ensure: adopt supervisor exited before ready (log: %s)", logPath)
+			default:
+			}
 			s2 := mountsupervisor.CollectStatus(mp)
-			if mountsupervisor.SupervisorIdentityAlive(s2) && s2.Healthy {
+			if s2.SupervisorPID == cmd.Process.Pid && s2.State == mountstate.SupervisorStateRunning &&
+				mountsupervisor.SupervisorIdentityAlive(s2) && s2.Healthy {
 				fmt.Fprintf(os.Stderr, "drive9: mount ensure: adopted orphan worker pid=%d under supervisor pid=%d\n",
 					snap.WorkerPID, s2.SupervisorPID)
 				return nil

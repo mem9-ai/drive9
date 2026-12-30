@@ -143,7 +143,16 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 		if result.Revision <= 0 {
 			return fmt.Errorf("create %s: missing revision for conditional upload", path)
 		}
+		// A mismatched echo still needs the same inode-bound fallback as
+		// an absent one. Never checkpoint it as a confirmed initial mode.
+		if !result.ModeApplied(perm) {
+			result.Mode = nil
+		}
 		*created = result
+	} else if created.Mode != nil {
+		// A later UpdateMode belongs to post-upload processing. Replaying
+		// it here could chmod an already-landed image before verification.
+		perm = *created.Mode
 	}
 	modeApplied := created.ModeApplied(perm)
 	// Only checkpoint a reservation whose mode is confirmed or can be
@@ -173,7 +182,7 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 	if err := chmodRemote(ctx, c, path, *created, perm); err != nil {
 		if !resumed && errors.Is(err, syscall.EOPNOTSUPP) {
 			// Keep the key so an upgraded server can replay the same create.
-			*created = client.CreateFileResult{}
+			*created = client.CreateFileResult{ContentLayout: layout, Mode: &perm}
 			if saveErr := save(); saveErr != nil {
 				return errors.Join(err, saveErr)
 			}
@@ -182,11 +191,6 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 	}
 	created.Mode = &perm
 	return save()
-}
-
-func setAttrUnsupported(me *client.V2MetaError) bool {
-	return me.Code == client.V2MetaErrCodeViewNotImplemented || me.Code == "" &&
-		(me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusMethodNotAllowed || me.StatusCode == http.StatusNotImplemented)
 }
 
 // Non-default creation modes require a mode echo from POST ?create=1&mode=

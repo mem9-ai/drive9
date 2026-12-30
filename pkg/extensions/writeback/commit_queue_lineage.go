@@ -10,9 +10,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
-
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
 
 const (
@@ -83,7 +82,7 @@ func entryCanRebaseOntoLandedParent(entry *CommitEntry, proof pathCommitLandmark
 		entry.ParentSnapshotID == "" || proof.snapshotID == "" {
 		return false
 	}
-	if entry.recovered {
+	if entry.recovered || entry.createID != "" || entry.created.Revision > 0 {
 		return false
 	}
 	if entry.ParentSnapshotID != proof.snapshotID && !slices.Contains(entry.liveAncestors, proof.snapshotID) {
@@ -128,13 +127,13 @@ func (cq *CommitQueue) landedLimitLocked() int {
 }
 
 func (cq *CommitQueue) reparentQueuedSnapshotLocked(entry *CommitEntry, oldParentID, newParentID string) bool {
-	if cq == nil || entry == nil || cq.index == nil || entry.PendingIndexGen == 0 {
+	if cq == nil || entry == nil || cq.index == nil || entry.putGen() == 0 {
 		return false
 	}
 	// Lineage is intentionally process-local: mutable staging.ShadowStore bytes and
 	// their JSON metadata are not atomically replaced across a crash. Recovery
 	// therefore loses this proof and fails closed rather than trusting it.
-	ok, err := cq.index.ReparentSnapshotIfGeneration(entry.Path, entry.PendingIndexGen, entry.SnapshotID, oldParentID, newParentID)
+	ok, err := cq.index.ReparentSnapshotIfGeneration(entry.Path, entry.putGen(), entry.SnapshotID, oldParentID, newParentID)
 	if err != nil {
 		safeLogPrintf("commit queue: direct-parent compression failed for %s: %v", entry.Path, err)
 		return false
@@ -323,26 +322,30 @@ func (cq *CommitQueue) landedCommit(path string) pathCommitLandmark {
 // so the payload base now predates the landed revision. In both cases the
 // bytes are newer than the watermark, so CAS should overwrite that revision
 // instead of being fenced as a stale #876 checkpoint snapshot.
-func (cq *CommitQueue) maybeRebaseGrownPayloadOntoWatermark(ctx context.Context, entry *CommitEntry, watermark int64) bool {
+func (cq *CommitQueue) maybeRebaseGrownPayloadOntoWatermark(ctx context.Context, entry *CommitEntry, watermark int64) (bool, error) {
 	if cq == nil || entry == nil || watermark <= 0 {
-		return false
+		return false, nil
 	}
 	payloadBase := entry.payloadBaseRevision
 	if payloadBase() >= watermark {
-		return false
+		return false, nil
 	}
 	landed := cq.landedCommit(entry.Path)
 	if landed.rev != watermark {
-		return false
+		return false, nil
 	}
 	if !entryCanRebaseOntoLandedParent(entry, landed) {
-		return false
+		return false, nil
 	}
 	rev, size, body, err := cq.readRemoteSnapshot(ctx, entry.Path)
-	if err != nil {
-		return false
+	// A failed RPC cannot disprove that the remote image is our parent.
+	if client.IsTransientWriteError(err) {
+		return false, err
 	}
-	return cq.maybeRebaseGrownPayloadAgainstRemote(entry, rev, size, body)
+	if err != nil {
+		return false, nil
+	}
+	return cq.maybeRebaseGrownPayloadAgainstRemote(entry, rev, size, body), nil
 }
 
 func (cq *CommitQueue) readRemoteSnapshot(parent context.Context, path string) (rev, size int64, body []byte, err error) {
@@ -394,6 +397,27 @@ func readBoundedRemoteSnapshotStat(parent context.Context, remoteClient *client.
 	return st, body, nil
 }
 
+// confirmIdempotentRead checks that the object stayed stable across the
+// unconditional read. Legacy servers leave the ID empty on both stats, so
+// the bytes can be adopted but a pending chmod still has no safe target.
+func (cq *CommitQueue) confirmIdempotentRead(ctx context.Context, path string, stat *client.StatResult) (*client.StatResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	after, err := cq.client.StatCtx(ctx, cq.remotePath(path))
+	cq.perf.recordRemoteOp(perfRemoteStat, err, time.Since(start), 0)
+	if err != nil {
+		return nil, err
+	}
+	if after == nil || after.Revision != stat.Revision || after.Size != stat.Size || after.ResourceID != stat.ResourceID {
+		return nil, fmt.Errorf("%w: %s changed during idempotent read", client.ErrConflict, path)
+	}
+	return after, nil
+}
+
 // resolveStalePayloadAsIdempotent acknowledges a queued entry that the
 // preflight rejected as stale while its staged bytes are exactly what is
 // already durable at that path.
@@ -432,7 +456,8 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 	}
 	// ShadowSpill payloads stream from the shadow file instead of being held
 	// in memory, so the whole-payload comparison below does not apply.
-	if entry.ShadowSpill {
+	if entry.ShadowSpill || entry.createID != "" || entry.created.Revision > 0 {
+		// A reserved upload needs verifySelfLanding's inode and revision proof.
 		return false, nil
 	}
 	// A replaced generation means a newer writer superseded this entry: its
@@ -469,10 +494,6 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 	if stat.Size != int64(len(local)) || !bytes.Equal(local, body) {
 		return false, nil
 	}
-	// The read carries no revision condition, so a same-size write between the
-	// Stat and the read could have returned newer bytes while this entry would
-	// record the older revision. Require the revision to be unchanged.
-	//
 	// A pending mode is part of the entry's intent, so it has to be part of
 	// the proof: the same bytes with different permissions is a different
 	// writer's outcome, and applying this entry's mode would overwrite it.
@@ -492,10 +513,8 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 		remoteModeApplied = true
 		modeKnown = true
 	}
-	confirmCtx, confirmCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	confirm, cerr := cq.client.StatCtx(confirmCtx, cq.remotePath(entry.Path))
-	confirmCancel()
-	if cerr != nil || confirm == nil || confirm.Revision != stat.Revision {
+	confirm, err := cq.confirmIdempotentRead(ctx, entry.Path, stat)
+	if err != nil {
 		return false, nil
 	}
 	if modeKnown {
@@ -510,6 +529,9 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 		return false, nil
 	}
 	safeLogPrintf("commit queue: stale payload for %s is byte-identical to durable rev %d; resolving the rejected entry as an already-landed duplicate", entry.Path, stat.Revision)
+	// A concurrent UpdateMode still needs an upload identity on this duplicate.
+	entry.LandedResourceID = confirm.ResourceID
+	entry.modeRetryRev = &stat.Revision
 	if err := cq.onCommitSuccessWithOptions(entry, stat.Revision, stat.Revision, remoteModeApplied); err != nil {
 		cq.onCommitPostUploadFailure(entry, err)
 		return true, err
@@ -581,5 +603,7 @@ func (cq *CommitQueue) finishResolveFailure(ctx context.Context, entry *CommitEn
 		cq.removeFromQueue(entry)
 		return
 	}
-	cq.onCommitTerminalFailure(entry, err)
+	if !cq.retryCommit(entry, err) {
+		cq.onCommitTerminalFailure(entry, err)
+	}
 }

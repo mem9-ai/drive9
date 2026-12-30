@@ -47,7 +47,10 @@ const (
 
 // Config configures the inode-native git workspace extension.
 type Config struct {
-	Client *client.Client
+	// IndexAbsentAtMount defers the synchronous startup probe until the
+	// first namespace operation or rescan. Only a fresh read can confirm dormancy.
+	IndexAbsentAtMount bool
+	Client             *client.Client
 
 	// LocalRoot is the mount's local overlay root. When non-empty, workspace
 	// .git directories live under <LocalRoot>/overlay and are checkpointed to

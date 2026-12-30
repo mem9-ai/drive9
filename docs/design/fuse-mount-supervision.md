@@ -131,6 +131,7 @@ Implemented as a typed error with `ExitCode() int` (honored by `cmd/drive9/main.
 | **6** | Transient startup failure | **Yes** |
 | **7** | Unmounted, but the shutdown drain left write-side work behind (`drain_failed`) | **Yes** without stop token (an intentional umount always carries one) |
 | **8** | Layer still has an exclusive mount lease | After a worker crash, retry with backoff until the server reports lease expiry or the restart window ends. A fresh mount reports the conflict immediately. |
+| **9** | Confirmed source migration in a supervised or background worker | **No**, report the target region immediately. Direct foreground mounts retain code 5. |
 | signal death | Kill / OOM observed by supervisor | **Yes** |
 
 Supervisor final exit codes:
@@ -140,6 +141,7 @@ Supervisor final exit codes:
 | 0 | Intentional stop completed |
 | 1 | Internal supervisor error |
 | 3 | Gave up (circuit open / permanent start budget exhausted) |
+| 9 | Source migrated during startup or adoption. Leave any surviving worker attached. |
 
 #### Intent-first restart decisions
 

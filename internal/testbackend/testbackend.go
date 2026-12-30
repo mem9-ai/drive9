@@ -31,7 +31,7 @@ type Node struct {
 	// ResourceID is the object identity the server reports as
 	// X-Dat9-Resource-ID: it names the OBJECT, so it survives revisions,
 	// writes and renames, while a replacement created at the same path is
-	// a different object with a different id. Assigned on create or first stat.
+	// a different object with a different id. Assigned on first use.
 	ResourceID string
 
 	// ContentLayout overrides the stat-advertised layout ("single", "extent",
@@ -347,6 +347,11 @@ func (b *Backend) writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func (b *Backend) writeCompletion(w http.ResponseWriter, rev int64, id string) {
+	w.Header().Set("X-Dat9-Resource-ID", id)
+	b.writeJSON(w, map[string]any{"status": "ok", "revision": rev, "resource_id": id})
+}
+
 type listEntry struct {
 	Name     string `json:"name"`
 	Size     int64  `json:"size"`
@@ -368,19 +373,21 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Mode   *uint32 `json:"mode"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.NodeID == "" || req.Mode == nil {
-			b.writeErr(w, http.StatusBadRequest, "expected inode and mode")
+			b.writeErr(w, http.StatusBadRequest, "expected node_id and mode")
 			return
 		}
 		b.mu.Lock()
-		defer b.mu.Unlock()
 		for _, n := range b.files {
 			if n.ResourceID == req.NodeID {
 				n.Mode = n.Mode&uint32(syscall.S_IFMT) | (*req.Mode & 0o777)
-				b.writeJSON(w, map[string]any{"attr": map[string]any{"node_id": req.NodeID, "mode": n.Mode, "revision": n.Rev}})
+				attr := map[string]any{"node_id": n.ResourceID, "mode": n.Mode, "revision": n.Rev}
+				b.mu.Unlock()
+				b.writeJSON(w, map[string]any{"attr": attr})
 				return
 			}
 		}
-		b.writeErrCode(w, http.StatusNotFound, "inode not found", "NOT_FOUND")
+		b.mu.Unlock()
+		b.writeErrCode(w, http.StatusNotFound, "node not found", "NOT_FOUND")
 		return
 	}
 	// v2 multipart uploads
@@ -520,9 +527,9 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				n.Data = image
 				n.Rev = rev
 				n.Mtime = rev
-				resID := b.objectIDLocked(n)
+				resourceID := b.objectIDLocked(n)
 				b.mu.Unlock()
-				b.writeJSON(w, map[string]any{"status": "ok", "revision": rev, "resource_id": resID})
+				b.writeCompletion(w, rev, resourceID)
 				return
 			case tail == "abort" && r.Method == http.MethodPost:
 				b.mu.Lock()
@@ -774,9 +781,9 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n.Data = image
 		n.Rev = rev
 		n.Mtime = rev
-		resID := b.objectIDLocked(n)
+		resourceID := b.objectIDLocked(n)
 		b.mu.Unlock()
-		b.writeJSON(w, map[string]any{"status": "ok", "revision": rev, "resource_id": resID})
+		b.writeCompletion(w, rev, resourceID)
 		return
 	}
 	if r.URL.Path == "/v1/status" && r.Method == http.MethodGet {
@@ -1062,9 +1069,9 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n.Data = body
 		n.Rev = rev
 		n.Mtime = rev
-		resID := b.objectIDLocked(n)
+		resourceID := b.objectIDLocked(n)
 		b.mu.Unlock()
-		b.writeJSON(w, map[string]any{"revision": rev, "resource_id": resID})
+		b.writeCompletion(w, rev, resourceID)
 
 	case r.Method == http.MethodDelete:
 		expRev, _ := strconv.ParseInt(r.Header.Get("X-Dat9-Expected-Revision"), 10, 64)

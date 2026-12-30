@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -16,12 +15,15 @@ import (
 	"github.com/mem9-ai/drive9/pkg/mountpath"
 )
 
-// Exponential backoff constants for upload retries.
-const (
-	uploadBackoffBase = 200 * time.Millisecond
-	uploadBackoffMax  = 30 * time.Second
-	uploadMaxRetries  = 3
-)
+// A retry lives in queuedSet throughout backoff and FIFO dispatch. PutGen
+// tracks the payload incarnation so UpdateMode keeps the retry alive while a
+// newer Put is never adopted by an old timer.
+type uploadRetry struct {
+	putGen    uint64
+	chmodOnly bool
+	delay     time.Duration
+	timer     *time.Timer // nil once ready
+}
 
 var errWriteBackBaseRevisionRequired = errors.New("writeback base revision required")
 
@@ -70,7 +72,7 @@ type WriteBackUploader struct {
 	stateCond   *sync.Cond
 	queue       []string
 	queueHead   int
-	queuedSet   map[string]struct{}
+	queuedSet   map[string]*uploadRetry // nil for a fresh submission
 	activePaths map[string]int
 	wg          sync.WaitGroup
 	stopOnce    sync.Once
@@ -179,7 +181,7 @@ func NewWriteBackUploader(c *client.Client, cache *staging.WriteBackCache, numWo
 		selfFenced:  make(chan struct{}),
 		cache:       cache,
 		remoteRoot:  root,
-		queuedSet:   make(map[string]struct{}),
+		queuedSet:   make(map[string]*uploadRetry),
 		activePaths: make(map[string]int),
 		inflight:    make(map[string]*pathState),
 		batchSem:    make(chan struct{}, 4),
@@ -268,7 +270,7 @@ func (u *WriteBackUploader) PendingStats() (queued int, inFlight int) {
 		return 0, 0
 	}
 	u.queueMu.Lock()
-	queued = len(u.queue) - u.queueHead
+	queued = len(u.queuedSet)
 	active := int(u.active.Load())
 	u.queueMu.Unlock()
 
@@ -287,7 +289,7 @@ func (u *WriteBackUploader) Snapshot() WriteBackUploaderSnapshot {
 		return WriteBackUploaderSnapshot{}
 	}
 	u.queueMu.Lock()
-	queued := len(u.queue) - u.queueHead
+	queued := len(u.queuedSet)
 	active := int(u.active.Load())
 	u.queueMu.Unlock()
 
@@ -317,6 +319,13 @@ func (u *WriteBackUploader) WaitIdle(ctx context.Context) error {
 	if u == nil {
 		return nil
 	}
+	u.queueMu.Lock()
+	for path, retry := range u.queuedSet {
+		if retry != nil && retry.timer != nil {
+			u.dispatchRetryLocked(path, retry)
+		}
+	}
+	u.queueMu.Unlock()
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -328,6 +337,50 @@ func (u *WriteBackUploader) WaitIdle(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+		}
+	}
+}
+
+func (u *WriteBackUploader) retryMatchesMeta(path string, putGen uint64, chmodOnly bool) bool {
+	if putGen == 0 {
+		return false
+	}
+	cur, ok := u.cache.GetMeta(path)
+	return ok && cur.PutGen() == putGen && (!chmodOnly || cur.Kind == staging.PendingChmod)
+}
+
+func (u *WriteBackUploader) scheduleRetry(path string, putGen uint64, chmodOnly bool, delay time.Duration) {
+	if delay == 0 || !u.retryMatchesMeta(path, putGen, chmodOnly) {
+		return
+	}
+	u.queueMu.Lock()
+	defer u.queueMu.Unlock()
+	if _, queued := u.queuedSet[path]; queued || u.stopped.Load() {
+		return
+	}
+	retry := &uploadRetry{putGen: putGen, chmodOnly: chmodOnly, delay: delay}
+	u.queuedSet[path] = retry
+	retry.timer = time.AfterFunc(delay, func() {
+		u.queueMu.Lock()
+		defer u.queueMu.Unlock()
+		if u.queuedSet[path] == retry && retry.timer != nil {
+			u.dispatchRetryLocked(path, retry)
+		}
+	})
+}
+
+func (u *WriteBackUploader) dispatchRetryLocked(path string, retry *uploadRetry) {
+	retry.timer.Stop()
+	retry.timer = nil
+	u.queue = append(u.queue, path)
+	u.queueCond.Signal()
+}
+
+func (u *WriteBackUploader) stopRetriesLocked() {
+	for path, retry := range u.queuedSet {
+		if retry != nil && retry.timer != nil {
+			retry.timer.Stop()
+			delete(u.queuedSet, path)
 		}
 	}
 }
@@ -352,6 +405,7 @@ func (u *WriteBackUploader) abandonLayer() {
 	u.stopped.Store(true)
 	u.queue = nil
 	u.queueHead = 0
+	u.stopRetriesLocked()
 	clear(u.queuedSet)
 	u.queueCond.Broadcast()
 	u.stateCond.Broadcast()
@@ -384,8 +438,13 @@ func (u *WriteBackUploader) Submit(localPath string) {
 		u.uploadOne(localPath)
 		return
 	}
-	if _, dup := u.queuedSet[localPath]; !dup {
-		u.queuedSet[localPath] = struct{}{}
+	retry, queued := u.queuedSet[localPath]
+	u.queuedSet[localPath] = nil
+	if retry != nil && retry.timer != nil {
+		retry.timer.Stop()
+		queued = false
+	}
+	if !queued {
 		u.queue = append(u.queue, localPath)
 		u.queueCond.Signal()
 	}
@@ -397,12 +456,21 @@ func (u *WriteBackUploader) Submit(localPath string) {
 // This must be called by Rename/Unlink before operating on the local path
 // to prevent the background worker from re-creating a renamed/deleted file.
 func (u *WriteBackUploader) WaitPath(localPath string) {
+	_ = u.WaitPathCtx(context.Background(), localPath)
+}
+
+// WaitPathCtx waits for the current path gate holder, leaving its upload alone.
+func (u *WriteBackUploader) WaitPathCtx(ctx context.Context, localPath string) error {
 	u.inflightMu.Lock()
-	ps, ok := u.inflight[localPath]
+	ps := u.inflight[localPath]
 	u.inflightMu.Unlock()
-	if ok {
-		<-ps.done
+	if ps != nil {
+		select {
+		case <-ps.done:
+		case <-ctx.Done():
+		}
 	}
+	return ctx.Err()
 }
 
 // IsQueuedOrActive reports whether localPath is currently queued, held by an
@@ -472,8 +540,16 @@ func (u *WriteBackUploader) CancelQueued(localPath string) bool {
 	}
 	u.queueMu.Lock()
 	defer u.queueMu.Unlock()
-	if _, queued := u.queuedSet[localPath]; !queued {
+	return u.cancelQueuedLocked(localPath)
+}
+
+func (u *WriteBackUploader) cancelQueuedLocked(localPath string) bool {
+	retry, queued := u.queuedSet[localPath]
+	if !queued {
 		return false
+	}
+	if retry != nil && retry.timer != nil {
+		retry.timer.Stop()
 	}
 	delete(u.queuedSet, localPath)
 	writeIdx := u.queueHead
@@ -522,23 +598,46 @@ func (u *WriteBackUploader) waitBeforeUploadBG(localPath string) error {
 // WaitQueuedOrActive blocks until localPath is neither queued in the
 // background uploader nor held by an active worker or path gate.
 func (u *WriteBackUploader) WaitQueuedOrActive(localPath string) {
+	_ = u.WaitQueuedOrActiveCtx(context.Background(), localPath)
+}
+
+// WaitQueuedOrActiveCtx waits for background work and synchronous uploads.
+// Cancellation wakes only the waiters. The worker owns its retry timer.
+func (u *WriteBackUploader) WaitQueuedOrActiveCtx(ctx context.Context, localPath string) error {
 	if u == nil {
-		return
+		return nil
 	}
+	u.queueMu.Lock()
+	defer u.queueMu.Unlock()
+	var stop func() bool
 	for {
-		u.queueMu.Lock()
-		for u.stateCond != nil {
-			_, queued := u.queuedSet[localPath]
-			if !queued && u.activePaths[localPath] == 0 {
-				break
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, queued := u.queuedSet[localPath]
+		if u.stateCond != nil && (queued || u.activePaths[localPath] > 0) {
+			if stop == nil {
+				// Take the same lock so cancellation cannot slip between the
+				// predicate check and Wait releasing queueMu.
+				stop = context.AfterFunc(ctx, func() {
+					u.queueMu.Lock()
+					u.stateCond.Broadcast()
+					u.queueMu.Unlock()
+				})
+				defer stop()
 			}
 			u.stateCond.Wait()
+			continue
+		}
+		if !u.InFlight(localPath) {
+			return nil
 		}
 		u.queueMu.Unlock()
-		if !u.InFlight(localPath) {
-			return
+		err := u.WaitPathCtx(ctx, localPath)
+		u.queueMu.Lock()
+		if err != nil {
+			return err
 		}
-		u.WaitPath(localPath)
 	}
 }
 
@@ -555,6 +654,7 @@ func (u *WriteBackUploader) DrainAll() {
 	u.stopOnce.Do(func() {
 		u.queueMu.Lock()
 		u.stopped.Store(true)
+		u.stopRetriesLocked()
 		u.queueCond.Broadcast()
 		u.queueMu.Unlock()
 	})
@@ -644,7 +744,7 @@ func (u *WriteBackUploader) UploadSyncWithRevision(ctx context.Context, localPat
 }
 
 // Metadata identifies the completed cache operation; nil means no entry was consumed.
-func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPath string) (int64, *staging.WriteBackMeta, error) {
+func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPath string) (_ int64, _ *staging.WriteBackMeta, retErr error) {
 	if u.ledgerOwnedRefused(localPath) {
 		return 0, nil, errLedgerOwned
 	}
@@ -653,8 +753,31 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	// gate leaves a window where handleExclusiveAsyncUnlink can claim the gate,
 	// enqueue an async DELETE, and let a recreated staged image be uploaded by
 	// this worker without waiting for the DELETE.
-	release := u.acquirePath(localPath)
+	release, err := u.acquirePathCtx(ctx, localPath)
+	if err != nil {
+		return 0, nil, err
+	}
 	defer release()
+	// Take over a parked retry. A caller cancellation must leave the
+	// background obligation intact, without retrying synchronous-only writes.
+	u.queueMu.Lock()
+	retry := u.queuedSet[localPath]
+	if retry != nil {
+		u.cancelQueuedLocked(localPath)
+	}
+	u.queueMu.Unlock()
+	if retry != nil {
+		defer func() {
+			if retry == nil {
+				return
+			}
+			if retErr != nil && ctx.Err() != nil {
+				u.scheduleRetry(localPath, retry.putGen, retry.chmodOnly, retry.delay)
+			} else {
+				u.scheduleRetry(localPath, retry.putGen, retry.chmodOnly, writebackRetryDelay(retErr, retry.delay))
+			}
+		}()
+	}
 	if err := u.waitBeforeUpload(ctx, localPath); err != nil {
 		return 0, nil, err
 	}
@@ -690,7 +813,10 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		}
 		return 0, nil, nil
 	case staging.StagedViewPendingChmod:
-		if err := u.applyPendingChmod(ctx, localPath, meta, meta.Generation, true); err != nil {
+		if retry != nil && retry.putGen == meta.PutGen() {
+			retry.chmodOnly = true
+		}
+		if err := u.applyPendingChmod(ctx, meta); err != nil {
 			return 0, nil, err
 		}
 		return 0, meta, nil
@@ -708,7 +834,6 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		}
 		return 0, nil, u.stagedViewLost(localPath, fmt.Errorf("staged image for %s has no usable payload", localPath))
 	}
-	gen := meta.Generation
 
 	expectedRevision, err := expectedRevisionForWriteBack(meta)
 	if err != nil {
@@ -729,15 +854,10 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	// unlocked fallback that used to run here could capture a failure a
 	// concurrent newer write recorded after this snapshot was taken, and clear
 	// it when this older image landed.
-	failureSeq := syncGens.TerminalFailureSeq
-	successGens := syncGens
-	successGens.WriteBackGen = gen
-	successGens.TerminalFailureSeq = failureSeq
+	syncGens.WriteBackGen = meta.Generation
 	created := meta.CreatedFile()
-	var resourceID string
-	uploadCtx := client.WithCompletedResourceSink(ctx, &resourceID)
 	uploadStart := time.Now()
-	committedRev, err := u.uploadData(uploadCtx, meta, data, expectedRevision, &created)
+	committedRev, err := u.uploadData(ctx, meta, data, expectedRevision, &created)
 	if errors.Is(err, client.ErrConflict) && !meta.HasCreate() {
 		// Same-origin repair (see uploadOne): this mount's own landing may
 		// have won a duplicate-commit race under this staging — rebase and
@@ -746,14 +866,9 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		// race the mount itself can prove.
 		if rev, ok := u.resolveConflict(localPath, meta, data, expectedRevision); ok {
 			expectedRevision = rev
-			resourceID = ""
-			committedRev, err = u.uploadData(uploadCtx, meta, data, expectedRevision, &created)
+			committedRev, err = u.uploadData(ctx, meta, data, expectedRevision, &created)
 		}
 	}
-	if resourceID == "" {
-		resourceID = created.ResourceID
-	}
-	successGens.ResourceID = resourceID
 	if u.perf != nil {
 		u.perf.recordRemoteOp(perfRemoteWrite, err, time.Since(uploadStart), uint64(len(data)))
 	}
@@ -763,28 +878,12 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		}
 		return 0, nil, err
 	}
-	committedRev, err = u.finishSingleUpload(ctx, meta, data, expectedRevision, committedRev, created)
+	committedRev, err = u.finishUpload(ctx, meta, data, expectedRevision, committedRev, created, false, syncGens)
 	if err != nil {
-		if u.perf != nil {
-			u.perf.uploaderFailure.add(1)
-		}
-		if _, markErr := u.cache.MarkChmodPending(localPath, gen); markErr != nil {
-			return 0, nil, fmt.Errorf("%w; mark chmod pending: %v", err, markErr)
-		}
-		if u.OnSuccess != nil {
-			u.OnSuccess(*meta, committedRev, successGens)
+		if retry != nil && retry.putGen == meta.PutGen() {
+			retry.chmodOnly = true
 		}
 		return 0, nil, err
-	}
-
-	// Atomically remove only if generation matches — a concurrent Put may
-	// have written newer data between our read and this point.
-	u.cache.RemoveIfGeneration(localPath, gen)
-	if u.perf != nil {
-		u.perf.uploaderSuccess.add(1)
-	}
-	if u.OnSuccess != nil {
-		u.OnSuccess(*meta, committedRev, successGens)
 	}
 	return committedRev, meta, nil
 }
@@ -799,17 +898,25 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 		if err != nil {
 			return 0, err
 		}
+		meta.ResourceID = created.ResourceID
 		if len(data) == 0 {
 			return created.Revision, nil
 		}
 		expectedRevision = created.Revision
 		ctx = client.WithExpectedResource(ctx, created.ResourceID)
 	}
+	ctx = client.WithCompletedResourceSink(ctx, &meta.ResourceID)
 	committedRev, err := uploadBufferedRemoteFileWithRevision(ctx, u.client, path, data, expectedRevision)
-	if created.Revision > 0 && errors.Is(err, client.ErrConflict) {
+	if err == nil && created.ResourceID != "" && meta.ResourceID != created.ResourceID {
+		return 0, client.ErrResourceMismatch
+	}
+	if created.Revision > 0 && errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) {
 		// A lost reply can only be settled by reading back this exact
 		// image. Never rebase a reserved upload onto the conflict.
-		rev, verr := verifySelfLanding(ctx, u.client, path, int64(len(data)), sha256.Sum256(data), created.Revision, created.ResourceID, &meta.Mode)
+		rev, verr := verifySelfLanding(ctx, u.client, path, int64(len(data)), sha256.Sum256(data), created.Revision, created.ResourceID, created.Mode)
+		if client.IsTransientWriteError(verr) {
+			return 0, verr
+		}
 		if verr == nil && rev > 0 {
 			return rev, nil
 		}
@@ -817,25 +924,32 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 	return committedRev, err
 }
 
-func (u *WriteBackUploader) finishSingleUpload(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision, committedRev int64, created client.CreateFileResult) (int64, error) {
+// finishUpload publishes the data landing exactly once, even if a chmod
+// must be retried. The callback keeps the original staging generations.
+func (u *WriteBackUploader) finishUpload(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision, committedRev int64, created client.CreateFileResult, batchMode bool, gens StagingGens) (int64, error) {
 	// Only a server-reported revision may be recorded as proof of landing.
 	u.recordLanding(meta.Path, data, committedRev, meta)
 	if u.OnSuccess != nil && meta.LineageTrusted() && meta.SnapshotID != "" && meta.Size == int64(len(data)) && len(data) <= 1<<20 {
 		meta.LiveChecksum = payloadChecksum(data)
 	}
-	needsChmod := shouldApplyRemoteMode(meta.Kind, meta.HasMode, meta.Mode)
-	if created.Revision > 0 {
+	if created.Revision > 0 && len(data) > 0 {
 		expectedRevision = created.Revision
-		// An explicit chmod can restore 0644 over a private create.
-		needsChmod = !created.ModeApplied(remoteChmodMode(meta.Mode))
 	}
 	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
-	if !needsChmod {
-		return committedRev, nil
+	appliedMode := uploadedMode(meta.Kind, meta.Mode, created, batchMode)
+	err := u.applyMode(ctx, meta, appliedMode, initialChmodPolicy(created))
+	if u.perf != nil {
+		if err != nil {
+			u.perf.uploaderFailure.add(1)
+		} else {
+			u.perf.uploaderSuccess.add(1)
+		}
 	}
-	chmodCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	return committedRev, u.applyMode(chmodCtx, meta)
+	if u.OnSuccess != nil {
+		gens.ResourceID = meta.ResourceID
+		u.OnSuccess(*meta, committedRev, gens)
+	}
+	return committedRev, err
 }
 
 func expectedRevisionForWriteBack(meta *staging.WriteBackMeta) (int64, error) {
@@ -862,31 +976,33 @@ func (u *WriteBackUploader) remotePath(localPath string) string {
 	return mountpath.ToRemote(root, localPath)
 }
 
-func (u *WriteBackUploader) applyMode(ctx context.Context, meta *staging.WriteBackMeta) error {
-	if !meta.HasMode {
-		return nil
-	}
-	mode := meta.Mode & posixPermissionModeMask
-	remoteMode := remoteChmodMode(mode)
-	err := retryPostUploadMode(ctx, func() error {
-		start := time.Now()
-		applyErr := u.client.ChmodCtx(ctx, u.remotePath(meta.Path), remoteMode)
-		if u.perf != nil {
-			u.perf.recordRemoteOp(perfRemoteMutation, applyErr, time.Since(start), 0)
-		}
-		return applyErr
-	})
-	if err != nil {
-		// The same rule as the commit queue: the content is already uploaded, and a token
-		// that may not chmod (an fs_scoped mount) can never succeed here, so retrying
-		// would keep the mode pending for ever. Drop it with a warning instead.
-		if client.IsForbidden(err) {
-			safeLogPrintf("writeback upload: chmod denied for %s (token may not chmod); proceeding without mode update", meta.Path)
+// UpdateMode can advance Generation while the PUT or chmod is in flight.
+// Only retire the exact mode we applied, and never adopt a replacement Put.
+func (u *WriteBackUploader) applyMode(ctx context.Context, meta *staging.WriteBackMeta, appliedMode *uint32, policy postUploadModePolicy) error {
+	for {
+		cur, ok := u.cache.GetMeta(meta.Path)
+		if !ok || cur.PutGen() != meta.PutGen() {
 			return nil
 		}
-		return fmt.Errorf("writeback upload chmod %s to %o: %w", meta.Path, mode, err)
+		if cur.HasMode && (appliedMode == nil || cur.Mode != *appliedMode) {
+			if cur.Kind != staging.PendingChmod {
+				// Checkpoint before the RPC. A crash or a concurrent UpdateMode
+				// must leave only the inode-bound chmod for the next attempt.
+				if _, err := u.cache.MarkChmodPending(meta.Path, cur.Generation, meta.ResourceID); err != nil {
+					return fmt.Errorf("mark chmod pending for %s: %w", meta.Path, err)
+				}
+				continue
+			}
+			if err := applyPostUploadMode(ctx, u.client, u.perf, u.remotePath(meta.Path), cur.ResourceID, cur.Mode, policy); err != nil {
+				return err
+			}
+			appliedMode = &cur.Mode
+			policy = chmodRetry
+		}
+		if u.cache.RemoveIfGeneration(meta.Path, cur.Generation) {
+			return nil
+		}
 	}
-	return nil
 }
 
 func (u *WriteBackUploader) directPutThreshold() int64 {
@@ -896,9 +1012,9 @@ func (u *WriteBackUploader) directPutThreshold() int64 {
 	return 0
 }
 
-func (u *WriteBackUploader) popOneLocked() (string, bool) {
+func (u *WriteBackUploader) popOneLocked() (string, *uploadRetry, bool) {
 	if u.queueHead >= len(u.queue) {
-		return "", false
+		return "", nil, false
 	}
 	p := u.queue[u.queueHead]
 	u.queue[u.queueHead] = ""
@@ -913,9 +1029,10 @@ func (u *WriteBackUploader) popOneLocked() (string, bool) {
 		u.queue = u.queue[:rem]
 		u.queueHead = 0
 	}
+	retry := u.queuedSet[p]
 	delete(u.queuedSet, p)
 	u.activePaths[p]++
-	return p, true
+	return p, retry, true
 }
 
 func (u *WriteBackUploader) finishActivePaths(paths ...string) {
@@ -938,17 +1055,17 @@ func (u *WriteBackUploader) finishActivePaths(paths ...string) {
 	u.queueMu.Unlock()
 }
 
-func (u *WriteBackUploader) popNext() (string, bool) {
+func (u *WriteBackUploader) popNext() (string, *uploadRetry, bool) {
 	u.queueMu.Lock()
 	for u.queueHead >= len(u.queue) && !u.stopped.Load() {
 		u.queueCond.Wait()
 	}
-	p, ok := u.popOneLocked()
+	p, retry, ok := u.popOneLocked()
 	if ok {
 		u.active.Add(1)
 	}
 	u.queueMu.Unlock()
-	return p, ok
+	return p, retry, ok
 }
 
 func (u *WriteBackUploader) popBatchExtras(limit int, window time.Duration) []string {
@@ -957,28 +1074,33 @@ func (u *WriteBackUploader) popBatchExtras(limit int, window time.Duration) []st
 	}
 	extras := make([]string, 0, limit)
 	u.queueMu.Lock()
+	var timer *time.Timer
+	var expired bool
 	for len(extras) < limit {
-		p, ok := u.popOneLocked()
-		if !ok {
+		// Collect already queued items even on shutdown. Stop at a retry
+		// so it runs individually with its original generation gate.
+		if u.queueHead < len(u.queue) {
+			if u.queuedSet[u.queue[u.queueHead]] != nil {
+				break
+			}
+			p, _, _ := u.popOneLocked()
+			extras = append(extras, p)
+			continue
+		}
+		if window <= 0 || expired || u.stopped.Load() {
 			break
 		}
-		extras = append(extras, p)
-	}
-	if len(extras) < limit && window > 0 && !u.stopped.Load() {
-		var expired bool
-		timer := time.AfterFunc(window, func() {
-			u.queueMu.Lock()
-			expired = true
-			u.queueCond.Broadcast()
-			u.queueMu.Unlock()
-		})
-		for len(extras) < limit && !expired && !u.stopped.Load() {
-			if p, ok := u.popOneLocked(); ok {
-				extras = append(extras, p)
-				continue
-			}
-			u.queueCond.Wait()
+		if timer == nil {
+			timer = time.AfterFunc(window, func() {
+				u.queueMu.Lock()
+				expired = true
+				u.queueCond.Broadcast()
+				u.queueMu.Unlock()
+			})
 		}
+		u.queueCond.Wait()
+	}
+	if timer != nil {
 		timer.Stop()
 	}
 	u.queueMu.Unlock()
@@ -988,17 +1110,17 @@ func (u *WriteBackUploader) popBatchExtras(limit int, window time.Duration) []st
 func (u *WriteBackUploader) worker() {
 	defer u.wg.Done()
 	for {
-		localPath, ok := u.popNext()
+		localPath, retry, ok := u.popNext()
 		if !ok {
 			return
 		}
 		func() {
 			defer u.active.Add(-1)
 			defer u.finishActivePaths(localPath)
-			if u.tryUploadBatch(localPath) {
+			if retry == nil && u.tryUploadBatch(localPath) {
 				return
 			}
-			u.uploadOne(localPath)
+			u.uploadAttempt(localPath, retry)
 		}()
 	}
 }
@@ -1007,7 +1129,6 @@ type uploaderBatchCandidate struct {
 	path        string
 	meta        *staging.WriteBackMeta
 	data        []byte
-	gen         uint64
 	expectedRev int64
 	stagingGens StagingGens
 	release     func()
@@ -1068,6 +1189,9 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 		rel := releases[i]
 		if u.BeforeUpload != nil {
 			if err := u.waitBeforeUploadBG(localPath); err != nil {
+				if cur, ok := u.cache.GetMeta(localPath); ok {
+					u.scheduleRetry(localPath, cur.PutGen(), cur.Kind == staging.PendingChmod, writebackRetryDelay(err, 0))
+				}
 				rel()
 				if u.isSelfFenced() {
 					for j := len(distinct) - 1; j > i; j-- {
@@ -1115,7 +1239,6 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 			path:        localPath,
 			meta:        meta,
 			data:        data,
-			gen:         meta.Generation,
 			expectedRev: expectedRev,
 			stagingGens: stagingGens,
 			release:     rel,
@@ -1200,43 +1323,10 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 			retryFailed = append(retryFailed, c.path)
 			continue
 		}
-		committedRev := res.Revision
-		if res.ResourceID != "" {
-			c.stagingGens.ResourceID = res.ResourceID
-		}
-		u.recordLanding(c.path, c.data, committedRev, c.meta)
-		if u.OnSuccess != nil && c.meta.LineageTrusted() && c.meta.SnapshotID != "" && c.meta.Size == int64(len(c.data)) && len(c.data) <= 1<<20 {
-			c.meta.LiveChecksum = payloadChecksum(c.data)
-		}
-		committedRev = committedRevisionForExpectedRevision(c.expectedRev, committedRev)
-		if !remoteItems[i].HasMode && shouldApplyRemoteMode(c.meta.Kind, c.meta.HasMode, c.meta.Mode) {
-			chmodCtx, chmodCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			modeErr := u.applyMode(chmodCtx, c.meta)
-			chmodCancel()
-			if modeErr != nil {
-				if u.perf != nil {
-					u.perf.uploaderFailure.add(1)
-				}
-				if updated, merr := u.cache.MarkChmodPending(c.path, c.gen); merr != nil {
-					safeLogPrintf("writeback upload chmod-pending meta update failed for %s: %v", c.path, merr)
-					c.release()
-					continue
-				} else if updated {
-					safeLogPrintf("writeback upload data committed for %s; chmod remains pending", c.path)
-				}
-				if u.OnSuccess != nil {
-					u.OnSuccess(*c.meta, committedRev, c.stagingGens)
-				}
-				c.release()
-				continue
-			}
-		}
-		u.cache.RemoveIfGeneration(c.path, c.gen)
-		if u.perf != nil {
-			u.perf.uploaderSuccess.add(1)
-		}
-		if u.OnSuccess != nil {
-			u.OnSuccess(*c.meta, committedRev, c.stagingGens)
+		c.meta.ResourceID = res.ResourceID
+		_, modeErr := u.finishUpload(context.Background(), c.meta, c.data, c.expectedRev, res.Revision, client.CreateFileResult{}, remoteItems[i].HasMode, c.stagingGens)
+		if modeErr != nil {
+			u.scheduleRetry(c.path, c.meta.PutGen(), true, writebackRetryDelay(modeErr, 0))
 		}
 		c.release()
 	}
@@ -1253,34 +1343,44 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 // ensuring per-path serialization. Returns a release function that the caller
 // must call when the upload is done.
 func (u *WriteBackUploader) acquirePath(localPath string) func() {
+	release, _ := u.acquirePathCtx(context.Background(), localPath)
+	return release
+}
+
+func (u *WriteBackUploader) acquirePathCtx(ctx context.Context, localPath string) (func(), error) {
 	for {
-		u.inflightMu.Lock()
-		ps, ok := u.inflight[localPath]
-		if !ok {
-			// No in-flight upload — register ours.
-			ps = &pathState{done: make(chan struct{})}
-			u.inflight[localPath] = ps
-			u.inflightMu.Unlock()
-			return func() {
-				u.inflightMu.Lock()
-				// Only delete if it's still our state (not replaced by a new upload).
-				if cur, ok := u.inflight[localPath]; ok && cur == ps {
-					delete(u.inflight, localPath)
-				}
-				u.inflightMu.Unlock()
-				close(ps.done)
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		u.inflightMu.Unlock()
-		// Wait for existing upload to finish, then retry.
-		<-ps.done
+		if release, ok := u.TryAcquirePath(localPath); ok {
+			return release, nil
+		}
+		if err := u.WaitPathCtx(ctx, localPath); err != nil {
+			return nil, err
+		}
 	}
 }
 
 func (u *WriteBackUploader) uploadOne(localPath string) {
+	u.uploadAttempt(localPath, nil)
+}
+
+func (u *WriteBackUploader) uploadAttempt(localPath string, retry *uploadRetry) {
 	release := u.acquirePath(localPath)
 	defer release()
+	var previous time.Duration
+	if retry != nil {
+		previous = retry.delay
+		if !u.retryMatchesMeta(localPath, retry.putGen, retry.chmodOnly) {
+			return
+		}
+	}
 	if err := u.waitBeforeUploadBG(localPath); err != nil {
+		if cur, ok := u.cache.GetMeta(localPath); ok {
+			if retry == nil || (cur.PutGen() == retry.putGen && (!retry.chmodOnly || cur.Kind == staging.PendingChmod)) {
+				u.scheduleRetry(localPath, cur.PutGen(), cur.Kind == staging.PendingChmod, writebackRetryDelay(err, previous))
+			}
+		}
 		return
 	}
 	if u.isSelfFenced() {
@@ -1296,21 +1396,28 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 			stagingGens = u.SnapshotStagingGens(localPath)
 		}
 	})
+	if retry != nil && (meta == nil || meta.PutGen() != retry.putGen || (retry.chmodOnly && state != staging.StagedViewPendingChmod)) {
+		return
+	}
 	switch state {
 	case staging.StagedViewNoMeta:
 		return // Already uploaded or removed.
 	case staging.StagedViewPendingChmod:
-		_ = u.applyPendingChmod(context.Background(), localPath, meta, meta.Generation, false)
+		err := u.applyPendingChmod(context.Background(), meta)
+		if delay := writebackRetryDelay(err, previous); delay > 0 {
+			u.scheduleRetry(localPath, meta.PutGen(), true, delay)
+		} else if err != nil {
+			safeLogPrintf("writeback: keeping pending chmod for %s: %v", localPath, err)
+		}
 		return
 	case staging.StagedViewNoData:
 		_ = u.stagedViewLost(localPath, viewErr)
 		return
 	}
-	gen := meta.Generation
 	// Use the writeBack generation we just read (authoritative) rather than
 	// a re-read from the snapshot callback, which could race with a concurrent
 	// Put between GetMetaAndView and the callback.
-	stagingGens.WriteBackGen = gen
+	stagingGens.WriteBackGen = meta.Generation
 
 	expectedRevision, err := expectedRevisionForWriteBack(meta)
 	if err != nil {
@@ -1321,140 +1428,58 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 		return
 	}
 
-	// Retry with exponential backoff.
 	created := meta.CreatedFile()
-	var (
-		lastErr      error
-		committedRev int64
-		resourceID   string
-		repaired     bool
-	)
-	for attempt := 0; attempt <= uploadMaxRetries; attempt++ {
-		if attempt > 0 {
-			delay := time.Duration(float64(uploadBackoffBase) * math.Pow(2, float64(attempt-1)))
-			if delay > uploadBackoffMax {
-				delay = uploadBackoffMax
-			}
-			select {
-			case <-u.selfFenced:
-				return
-			case <-time.After(delay):
-			}
-		}
-
+	put := func(rev int64) (int64, error) {
 		if u.isSelfFenced() {
-			return
+			return 0, errLayerRolledBack
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout(meta.Size))
-		resourceID = ""
-		uploadStart := time.Now()
-		committedRev, lastErr = u.uploadData(client.WithCompletedResourceSink(ctx, &resourceID), meta, data, expectedRevision, &created)
-		cancel()
+		defer cancel()
+		start := time.Now()
+		committed, err := u.uploadData(ctx, meta, data, rev, &created)
 		if u.perf != nil {
-			u.perf.recordRemoteOp(perfRemoteWrite, lastErr, time.Since(uploadStart), uint64(len(data)))
+			u.perf.recordRemoteOp(perfRemoteWrite, err, time.Since(start), uint64(len(data)))
 		}
-
-		if lastErr == nil || errors.Is(lastErr, client.ErrResourceMismatch) {
-			break
-		}
-		if errors.Is(lastErr, client.ErrConflict) {
-			// Same-origin repair first: if this mount itself landed this
-			// entry's image after it staged (a duplicate-commit race — the
-			// kernel's asynchronous RELEASE racing a handoff flush of the
-			// same handle), rebase onto the winner's base and retry
-			// instead of staying conflicted forever. Exactly ONE repair
-			// per upload: successive conflicts can keep finding eligible
-			// newer duplicates while this worker holds the path gate, and
-			// re-repairing on the extra attempt would extend the gate
-			// beyond the single promised retry (the sync path repairs once).
-			if !repaired && !meta.HasCreate() {
-				if rev, ok := u.resolveConflict(localPath, meta, data, expectedRevision); ok {
-					expectedRevision = rev
-					repaired = true
-					if attempt == uploadMaxRetries {
-						// The repair earned its own attempt: refund this
-						// slot so the rebased PUT runs even when the
-						// conflict hit the last ordinary attempt.
-						attempt--
-					}
-					continue
-				}
-			}
-			break
-		}
-		safeLogPrintf("writeback upload attempt %d/%d failed for %s: %v", attempt+1, uploadMaxRetries+1, localPath, lastErr)
+		return committed, err
 	}
-
-	if lastErr != nil {
+	committedRev, err := put(expectedRevision)
+	if errors.Is(err, client.ErrConflict) && !meta.HasCreate() && !u.isSelfFenced() {
+		// As in UploadSync, allow exactly one proven same-origin repair.
+		if rev, ok := u.resolveConflict(localPath, meta, data, expectedRevision); ok {
+			expectedRevision = rev
+			committedRev, err = put(rev)
+		}
+	}
+	if err != nil {
+		if delay := writebackRetryDelay(err, previous); delay > 0 {
+			u.scheduleRetry(localPath, meta.PutGen(), false, delay)
+			return
+		}
 		if u.perf != nil {
 			u.perf.uploaderFailure.add(1)
 		}
-		if errors.Is(lastErr, client.ErrConflict) || errors.Is(lastErr, client.ErrResourceMismatch) {
-			// TODO: persist a conflict marker or resolution flow so these
-			// entries do not remain pending forever across mounts.
-			safeLogPrintf("writeback upload conflict for %s at base revision %d (will keep local pending data): %v", localPath, meta.BaseRev, lastErr)
-			return
-		}
-		safeLogPrintf("writeback upload failed for %s after %d attempts: %v (will retry on next mount)", localPath, uploadMaxRetries+1, lastErr)
+		safeLogPrintf("writeback upload failed for %s at base revision %d (keeping local pending data): %v", localPath, expectedRevision, err)
 		return
 	}
-	if resourceID == "" {
-		resourceID = created.ResourceID
-	}
-	stagingGens.ResourceID = resourceID
-	committedRev, modeErr := u.finishSingleUpload(context.Background(), meta, data, expectedRevision, committedRev, created)
+	_, modeErr := u.finishUpload(context.Background(), meta, data, expectedRevision, committedRev, created, false, stagingGens)
 	if modeErr != nil {
-		if u.perf != nil {
-			u.perf.uploaderFailure.add(1)
-		}
-		if updated, err := u.cache.MarkChmodPending(localPath, gen); err != nil {
-			safeLogPrintf("writeback upload chmod-pending meta update failed for %s: %v", localPath, err)
-			safeLogPrintf("%v (will retry on next mount)", modeErr)
-			return
-		} else if updated {
-			safeLogPrintf("writeback upload data committed for %s; chmod remains pending", localPath)
-		}
-		if u.OnSuccess != nil {
-			u.OnSuccess(*meta, committedRev, stagingGens)
-		}
-		safeLogPrintf("%v (will retry on next mount)", modeErr)
-		return
-	}
-
-	// Atomically remove from cache only if the generation hasn't changed.
-	// If a newer Put happened while we were uploading, the cache now holds
-	// fresher data that must not be discarded. RemoveIfGeneration ensures the
-	// check and delete are under the same lock acquisition.
-	u.cache.RemoveIfGeneration(localPath, gen)
-	if u.perf != nil {
-		u.perf.uploaderSuccess.add(1)
-	}
-	if u.OnSuccess != nil {
-		u.OnSuccess(*meta, committedRev, stagingGens)
+		u.scheduleRetry(localPath, meta.PutGen(), true, writebackRetryDelay(modeErr, previous))
 	}
 }
 
-func (u *WriteBackUploader) applyPendingChmod(ctx context.Context, localPath string, meta *staging.WriteBackMeta, gen uint64, sync bool) error {
-	chmodCtx, chmodCancel := context.WithTimeout(ctx, 30*time.Second)
-	err := u.applyMode(chmodCtx, meta)
-	chmodCancel()
-	if err != nil {
+func (u *WriteBackUploader) applyPendingChmod(ctx context.Context, meta *staging.WriteBackMeta) error {
+	if err := u.applyMode(ctx, meta, nil, chmodRetry); err != nil {
 		if u.perf != nil {
 			u.perf.uploaderFailure.add(1)
 		}
-		if sync {
-			return err
-		}
-		safeLogPrintf("%v (chmod remains pending)", err)
-		return nil
+		return err
 	}
 
-	u.cache.RemoveIfGeneration(localPath, gen)
 	if u.perf != nil {
 		u.perf.uploaderSuccess.add(1)
 	}
 	if u.OnSuccess != nil {
-		u.OnSuccess(*meta, 0, StagingGens{WriteBackGen: gen})
+		u.OnSuccess(*meta, 0, StagingGens{WriteBackGen: meta.Generation, ResourceID: meta.ResourceID})
 	}
 	return nil
 }

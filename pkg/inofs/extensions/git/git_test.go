@@ -2513,6 +2513,170 @@ func TestGitCopyFileRangeOverlappingSelfCopy(t *testing.T) {
 
 /* Dormant-by-Default & Fast-Clone On-Demand Discovery Tests */
 
+func TestBootstrapIndexMissRechecked(t *testing.T) {
+	for _, trigger := range []string{"first .git access", "direct lookup", "idle rescan"} {
+		t.Run(trigger, func(t *testing.T) {
+			mock, srv := newMockGitServer(t)
+			refreshed := make(chan struct{}, 1)
+			interval := time.Hour
+			if trigger == "idle rescan" {
+				interval = 25 * time.Millisecond
+			}
+			mem := inofs.NewMemFS()
+			repo, err := mem.Mkdir(t.Context(), inofs.RootIno, "repo", 0o755)
+			if err != nil {
+				t.Fatal(err)
+			}
+			localRoot := t.TempDir()
+			if trigger == "direct lookup" {
+				localRoot = ""
+			}
+			g, err := New(mem, Config{
+				Client:             client.New(srv.URL, ""),
+				LocalRoot:          localRoot,
+				IndexAbsentAtMount: true,
+				RescanInterval:     interval,
+				OnWorkspaceRefresh: func(bool) {
+					select {
+					case refreshed <- struct{}{}:
+					default:
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The first workspace was registered after bootstrap, before Start.
+			// No local marker or reset event will wake this exclusive mount.
+			mock.addWorkspace(client.GitWorkspace{WorkspaceID: "ws", RootPath: "/repo"})
+			if err := g.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = g.Stop(t.Context()) }()
+			if trigger == "idle rescan" {
+				select {
+				case <-refreshed:
+				case <-time.After(3 * time.Second):
+					t.Fatal("idle mount never discovered workspace")
+				}
+			} else if mock.listCalls.Load() != 0 {
+				t.Fatal("bootstrap miss added a synchronous workspace list")
+			}
+			if trigger == "direct lookup" {
+				if _, err := g.Lookup(t.Context(), inofs.RootIno, "repo"); err != nil {
+					t.Fatal(err)
+				}
+				_, _ = g.Lookup(t.Context(), repo.Ino, ".git")
+				if !g.hasWorkspaces.Load() {
+					t.Fatal("direct .git lookup failed to discover workspace")
+				}
+			}
+			if !g.RoutesLocalCtx(t.Context(), "/repo/.git/HEAD") {
+				t.Fatal("registered .git was routed to the remote tree")
+			}
+		})
+	}
+}
+
+func TestBootstrapIndexBeforeFirstNamespaceOp(t *testing.T) {
+	for _, op := range []string{"lookup", "readdir", "readdirpage", "create", "retry", "incomplete tree"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := t.Context()
+			mock, srv := newMockGitServer(t)
+			var failTree atomic.Bool
+			if op == "incomplete tree" {
+				failTree.Store(true)
+				srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if failTree.Load() && r.URL.Path == "/v1/git-workspaces/ws/tree" {
+						http.Error(w, "tree unavailable", http.StatusForbidden)
+						return
+					}
+					mock.ServeHTTP(w, r)
+				}))
+				defer srv.Close()
+			}
+			mem := inofs.NewMemFS()
+			repo, err := mem.Mkdir(ctx, inofs.RootIno, "repo", 0o755)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g, err := New(mem, Config{
+				Client:             client.New(srv.URL, ""),
+				LocalRoot:          t.TempDir(),
+				SyncPolicy:         "close-sync",
+				IndexAbsentAtMount: true,
+				RescanInterval:     time.Hour,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A known parent inode lets each operation run first, without a
+			// preliminary lookup that could itself discover the workspace.
+			g.recordDirPath(repo.Ino, "/repo")
+			const head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			mock.addWorkspace(client.GitWorkspace{WorkspaceID: "ws", RootPath: "/repo", HeadCommit: head})
+			mock.setTree("ws", head, []client.GitTreeNode{
+				{Path: "tracked.txt", Kind: "file", Mode: "100644", ObjectSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", SizeBytes: 7},
+			})
+			if err := g.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = g.Stop(ctx) }()
+			if mock.listCalls.Load() != 0 {
+				t.Fatal("synchronous workspace list during startup")
+			}
+			switch op {
+			case "lookup":
+				attr, err := g.Lookup(ctx, repo.Ino, "tracked.txt")
+				if err != nil || !IsGitIno(attr.Ino) || attr.Size != 7 {
+					t.Fatalf("tree-only lookup: attr=%+v err=%v", attr, err)
+				}
+			case "readdir", "readdirpage":
+				var entries []inofs.DirEntry
+				if op == "readdir" {
+					entries, err = g.ReadDir(ctx, repo.Ino)
+				} else {
+					var page inofs.DirPage
+					page, err = g.ReadDirPage(ctx, repo.Ino, "", 128)
+					entries = page.Entries
+				}
+				if err != nil || len(entries) != 1 || entries[0].Name != "tracked.txt" {
+					t.Fatalf("tree-only listing: entries=%+v err=%v", entries, err)
+				}
+			case "create", "retry", "incomplete tree":
+				const flags = uint32(os.O_CREATE | os.O_RDWR)
+				if op == "incomplete tree" {
+					if _, _, err := g.Create(ctx, repo.Ino, "new.txt", 0o644, flags); !errors.Is(err, inofs.ErrAgain) {
+						t.Fatalf("create before tree loaded: %v", err)
+					}
+					failTree.Store(false)
+				}
+				if op == "retry" {
+					canceled, cancel := context.WithCancel(ctx)
+					cancel()
+					if _, _, err := g.Create(canceled, repo.Ino, "new.txt", 0o644, flags); !errors.Is(err, context.Canceled) {
+						t.Fatalf("canceled create: %v", err)
+					}
+				}
+				attr, fh, err := g.Create(ctx, repo.Ino, "new.txt", 0o644, flags)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, writeErr := fh.WriteAt(ctx, 0, []byte("new"))
+				if err := fh.Release(ctx); err != nil || writeErr != nil {
+					t.Fatalf("write=%v release=%v", writeErr, err)
+				}
+				if e := mock.overlaySnapshot("ws")["new.txt"]; !IsGitIno(attr.Ino) || e.Op != "upsert" || string(e.Content) != "new" {
+					t.Fatalf("create missed workspace overlay: ino=%d entry=%+v", attr.Ino, e)
+				}
+				if _, err := mem.Lookup(ctx, repo.Ino, "new.txt"); !errors.Is(err, inofs.ErrNotFound) {
+					t.Fatalf("create reached base filesystem: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestDormantMountZeroRefresh(t *testing.T) {
 	ctx := context.Background()
 	mock, srv := newMockGitServer(t)

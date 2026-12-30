@@ -28,9 +28,8 @@ import (
 )
 
 // failingWritesBackend delegates to a real testbackend but answers every
-// non-GET request with HTTP 500 while armed: stat/read traffic keeps working
-// (fresh readers must still see the remote), only the uploads fail — the
-// production symptom of the server-side 500s.
+// non-GET request with a permanent rejection while armed. Rename tests
+// that need an upload to stay live use a transient outage instead.
 //
 // renameGate, when set, parks the FIRST rename request until the channel
 // closes and reports through gated once the rename has been applied
@@ -42,9 +41,10 @@ import (
 // the fail snapshot from its arrival, so the rename itself still succeeds
 // while everything staged meanwhile fails.
 type failingWritesBackend struct {
-	backend *testbackend.Backend
-	mu      sync.Mutex
-	fail    bool
+	backend   *testbackend.Backend
+	mu        sync.Mutex
+	fail      bool
+	transient bool // keep staged successors retryable through a rename
 	// failStat answers stat/read probes (HEAD/GET) with 500 while armed, for
 	// callers that must fail closed when they cannot observe the remote.
 	failStat bool
@@ -101,7 +101,11 @@ func (b *failingWritesBackend) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if fail && r.Method != http.MethodGet {
-		http.Error(w, `{"error":"internal"}`, http.StatusInternalServerError)
+		if b.transient {
+			http.Error(w, `{"error":"unavailable"}`, http.StatusServiceUnavailable)
+		} else {
+			http.Error(w, `{"error":"invalid write"}`, http.StatusBadRequest)
+		}
 		return
 	}
 	b.backend.ServeHTTP(w, r)
@@ -199,7 +203,7 @@ func TestPathTerminalFailureLifecycle(t *testing.T) {
 	cq := NewCommitQueue(c, shadow, pending, nil, 1, 8)
 	t.Cleanup(cq.DrainAll)
 
-	// Terminal leg: five failed upload attempts, then a recorded failure.
+	// A permanent rejection records a failure on the first attempt.
 	// WaitPath (not DrainAll — it stops the queue for good) waits for the
 	// path to go idle, which is exactly what a strict fsync does.
 	shadowGen, pendingGen := stage("/io.txt", "v1")
@@ -885,7 +889,7 @@ func TestPortRenameRetargetsSuccessorStagedDuringRename(t *testing.T) {
 // Sync reports durability for the successor's bytes, which land under the
 // new name and only there.
 func TestPortRenameRetargetedSuccessorLandsAtNewName(t *testing.T) {
-	fb := &failingWritesBackend{backend: testbackend.NewBackend()}
+	fb := &failingWritesBackend{backend: testbackend.NewBackend(), transient: true}
 	gate := make(chan struct{})
 	gated := make(chan struct{})
 	fb.renameGate, fb.gated = gate, gated
@@ -955,7 +959,7 @@ func TestPortRenameRetargetedSuccessorLandsAtNewName(t *testing.T) {
 // obligation must follow the move like the renamed path's own staged image —
 // its upload may not run against (or recreate) the dead prefix.
 func TestPortDirRenameRetargetsQueuedDescendant(t *testing.T) {
-	fb := &failingWritesBackend{backend: testbackend.NewBackend()}
+	fb := &failingWritesBackend{backend: testbackend.NewBackend(), transient: true}
 	gate := make(chan struct{})
 	gated := make(chan struct{})
 	fb.renameGate, fb.gated = gate, gated
@@ -1189,7 +1193,7 @@ func TestPortRenameFailsClosedWhenOldNameStatErrors(t *testing.T) {
 // under the old name, EIO answers at the new name until the newer image
 // lands, and the landing clears the record.
 func TestPortDirRenameKeepsSuccessorPublishedAfterRetarget(t *testing.T) {
-	fb := &failingWritesBackend{backend: testbackend.NewBackend()}
+	fb := &failingWritesBackend{backend: testbackend.NewBackend(), transient: true}
 	ch, wb := newUploadStack(t, fb, Options{Policy: PolicyWriteBack})
 	ctx := context.Background()
 
@@ -1346,7 +1350,7 @@ func TestPortRenameCatchesLandingBeforeResponse(t *testing.T) {
 // (the port chain serializes dispatches, so the rename handler itself cannot
 // be held mid-RPC while another dispatch runs).
 func TestPortRenameKeepsFreshOpenerStagedDuringResponse(t *testing.T) {
-	fb := &failingWritesBackend{backend: testbackend.NewBackend()}
+	fb := &failingWritesBackend{backend: testbackend.NewBackend(), transient: true}
 	ch, wb := newUploadStack(t, fb, Options{Policy: PolicyWriteBack})
 	ctx := context.Background()
 
@@ -1533,7 +1537,7 @@ func TestPortDirRenameCatchesRepeatChildLanding(t *testing.T) {
 // over it. The server-side move is driven through the raw client (the port
 // chain serializes dispatches).
 func TestPortDirRenameKeepsFreshChildOpenerStagedDuringResponse(t *testing.T) {
-	fb := &failingWritesBackend{backend: testbackend.NewBackend()}
+	fb := &failingWritesBackend{backend: testbackend.NewBackend(), transient: true}
 	ch, wb := newUploadStack(t, fb, Options{Policy: PolicyWriteBack})
 	ctx := context.Background()
 
@@ -1617,7 +1621,7 @@ func TestPortDirRenameKeepsFreshChildOpenerStagedDuringResponse(t *testing.T) {
 // carry that stranded publication to the new name, where the retargeted
 // handle's strict Sync waits its landing instead of certifying without it.
 func TestPortRenameCarriesPublicationFromRetargetGap(t *testing.T) {
-	fb := &failingWritesBackend{backend: testbackend.NewBackend()}
+	fb := &failingWritesBackend{backend: testbackend.NewBackend(), transient: true}
 	ch, wb := newUploadStack(t, fb, Options{Policy: PolicyWriteBack})
 	ctx := context.Background()
 
@@ -1952,7 +1956,7 @@ func TestWitnessOnlyMarkerDoesNotFeedReadOverlay(t *testing.T) {
 // source-entry base revision (the renamed lineage's at-rename point) must
 // protect it.
 func TestPortChildFenceProtectsAdvanceToNewerRevision(t *testing.T) {
-	fb := &failingWritesBackend{backend: testbackend.NewBackend()}
+	fb := &failingWritesBackend{backend: testbackend.NewBackend(), transient: true}
 	ch, wb := newUploadStack(t, fb, Options{Policy: PolicyWriteBack})
 	ctx := context.Background()
 
@@ -2539,7 +2543,7 @@ func TestLargeChildLandingSurvivesClearLanded(t *testing.T) {
 // must still decline — the commit-seq fence observes that landing even
 // though the lineage cache never recorded it.
 func TestRekeyDeclinesAfterReDrivenLanding(t *testing.T) {
-	fb := &failingWritesBackend{backend: testbackend.NewBackend()}
+	fb := &failingWritesBackend{backend: testbackend.NewBackend(), transient: true}
 	ch, wb := newUploadStack(t, fb, Options{Policy: PolicyWriteBack})
 	ctx := context.Background()
 

@@ -18,7 +18,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"golang.org/x/net/http2"
 
 	"github.com/mem9-ai/drive9/pkg/tagutil"
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
@@ -156,6 +159,132 @@ func (e *StatusError) Error() string {
 
 func (e *StatusError) Is(target error) bool {
 	return target == ErrConflict && e.StatusCode == http.StatusConflict
+}
+
+// IsTransientHTTPStatus reports responses for which a write can be retried
+// after backoff. In particular, storage quota failures (507) are permanent.
+func IsTransientHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// HasTransientS3XMLCode reports whether an S3 error contains a retryable
+// code, such as RequestTimeout on HTTP 400 or OperationAborted on HTTP 409.
+func HasTransientS3XMLCode(msg string) bool {
+	_, rest, ok := strings.Cut(msg, "<Code>")
+	if !ok {
+		return false
+	}
+	code, _, ok := strings.Cut(rest, "</Code>")
+	if !ok {
+		return false
+	}
+	switch strings.TrimSpace(code) {
+	case "RequestTimeout", "SlowDown", "InternalError", "ServiceUnavailable", "OperationAborted", "RequestExpired":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTransientWriteError recognizes retryable API, metadata and object-store
+// failures. Callers must check their own lifetime before retrying an RPC timeout.
+func IsTransientWriteError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrConflict) {
+		return false
+	}
+	var status *StatusError
+	if errors.As(err, &status) {
+		return IsTransientHTTPStatus(status.StatusCode)
+	}
+	var meta *V2MetaError
+	if errors.As(err, &meta) {
+		return IsTransientHTTPStatus(meta.StatusCode) || meta.Code == V2MetaErrCodeTimeout
+	}
+	var put *presignedPutStatusError
+	if errors.As(err, &put) {
+		return IsTransientHTTPStatus(put.Status) || HasTransientS3XMLCode(put.Body)
+	}
+	// *url.Error implements net.Error even when wrapping local body-read or
+	// scheme/TLS errors; classify its underlying error instead.
+	var uerr *url.Error
+	if errors.As(err, &uerr) && uerr.Err != nil {
+		return IsTransientWriteError(uerr.Err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.ECONNABORTED, syscall.EPIPE,
+			syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.ETIMEDOUT:
+			return true
+		default:
+			return false
+		}
+	}
+	var timeout interface{ Timeout() bool }
+	return (errors.As(err, &timeout) && timeout.Timeout()) || isTransientHTTP2Error(err)
+}
+
+func isTransientHTTP2Error(err error) bool {
+	var stream http2.StreamError
+	var goAway http2.GoAwayError //nolint:staticcheck // Older x/net transports still return this type.
+	if errors.As(err, &stream) || errors.As(err, &goAway) {
+		return true
+	}
+	// net/http's bundled HTTP/2 errors aren't all exported. Match the
+	// transport's message formats, never codes embedded in paths or URLs.
+	for cause := errors.Unwrap(err); cause != nil; cause = errors.Unwrap(cause) {
+		err = cause
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if isTransientHTTP2Error(cause) {
+				return true
+			}
+		}
+		return false
+	}
+	msg := strings.TrimPrefix(err.Error(), "v2/meta presigned PUT: ")
+	if rest, ok := strings.CutPrefix(msg, "http2: Transport: cannot retry err ["); ok {
+		inner, _, found := strings.Cut(rest, "] after Request.Body was written")
+		if !found {
+			return false
+		}
+		msg = inner
+	}
+	if strings.HasPrefix(msg, "stream error: stream ID ") ||
+		strings.HasPrefix(msg, "http2: server sent GOAWAY") ||
+		strings.HasPrefix(msg, "http2: Transport received GOAWAY") ||
+		strings.HasPrefix(msg, "http2: Transport received Server's graceful shutdown GOAWAY") {
+		return true
+	}
+	code := strings.TrimPrefix(msg, "http2: ")
+	if rest, ok := strings.CutPrefix(code, "connection error: "); ok {
+		code, _, _ = strings.Cut(rest, ": ") // optional connection failure reason
+	} else {
+		code = strings.TrimPrefix(code, "closing connection with ")
+	}
+	return code == "ENHANCE_YOUR_CALM" || code == "INTERNAL_ERROR"
 }
 
 // IsNotFound reports whether err is an HTTP 404 StatusError.
@@ -682,6 +811,11 @@ func (c *Client) tenantStatus(ctx context.Context) (tenantStatusResponse, error)
 		// then.
 		return tenantStatusResponse{}, err
 	}
+	return c.cacheTenantStatus(body)
+}
+
+// cacheTenantStatus is called with statusFetchMu held.
+func (c *Client) cacheTenantStatus(body tenantStatusResponse) (tenantStatusResponse, error) {
 	if body.MigrationCapabilities != nil && (body.MaxUploadBytes <= 0 || body.InlineThreshold <= 0) {
 		return tenantStatusResponse{}, fmt.Errorf("invalid tenant status: migration capabilities require positive max_upload_bytes and inline_threshold")
 	}

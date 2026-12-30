@@ -358,6 +358,17 @@ func buildV2MainRuntime(
 		Perf:                    sharedCounters,
 		Logger:                  logger.L(),
 	})
+	boot := cfg.initialBootstrap
+	if boot != nil {
+		// Replay can change both the directory and workspace index. Let the
+		// normal Start probes run when recovery may be needed.
+		if pending, _ := hasV2PendingStaging(cacheBase, mountHash); pending {
+			boot = nil
+		} else {
+			root, page := remoteFS.SeedMountRoot(boot.Root, boot.Page)
+			cacheFS.SeedMountRoot(root, page, cfg.bootstrapStart)
+		}
+	}
 	builtTop = cacheFS
 
 	// Layer 3: Writeback buffer with spill-to-disk and crash-recovery WAL (omitted when ReadOnly).
@@ -445,6 +456,7 @@ func buildV2MainRuntime(
 	)
 	if cfg.EnableGitWorkspaces && binding.LayerID == "" {
 		gitFS, err = inofsgit.New(topFS, inofsgit.Config{
+			IndexAbsentAtMount:   boot != nil && boot.GitIndexAbsent,
 			Client:               cl,
 			LocalRoot:            viewLocalRoot,
 			RemoteRoot:           remoteRoot,

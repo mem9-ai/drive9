@@ -1,6 +1,7 @@
 package staging
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"crypto/sha256"
@@ -154,6 +155,7 @@ type WriteBackMeta struct {
 	PutGeneration    uint64      `json:"put_generation,omitempty"`
 	Kind             PendingKind `json:"kind"`
 	BaseRev          int64       `json:"base_rev,omitempty"`
+	ResourceID       string      `json:"resource_id,omitempty"` // Upload completion identity for PendingChmod.
 	ShadowSpill      bool        `json:"shadow_spill,omitempty"`
 	Mode             uint32      `json:"mode,omitempty"`
 	HasMode          bool        `json:"has_mode,omitempty"`
@@ -254,6 +256,21 @@ func (m *WriteBackMeta) withCreatedFile(createID string, created client.CreateFi
 		updated.CreatedMode = nil
 	}
 	return &updated
+}
+
+// withUploadedFile retires the create checkpoint. Only the landed inode
+// and the latest requested mode are needed for a chmod-only retry.
+func (m *WriteBackMeta) withUploadedFile(rev int64, resourceID string) WriteBackMeta {
+	updated := cloneWriteBackMeta(m)
+	updated.Kind = PendingChmod
+	updated.BaseRev = rev
+	updated.ResourceID = cmp.Or(resourceID, m.CreatedResourceID, m.ResourceID)
+	updated.CreateID = ""
+	updated.CreatedRev = 0
+	updated.CreatedResourceID = ""
+	updated.CreatedLayout = ""
+	updated.CreatedMode = nil
+	return updated
 }
 
 // LineageTrusted reports whether the meta's snapshot lineage is
@@ -1055,7 +1072,7 @@ func (c *WriteBackCache) RebasePendingNew(remotePath string, baseRev int64) erro
 // the chmod step remains. The generation guard prevents an old upload from
 // overwriting metadata for a newer local write.
 // Acquires per-path lock to serialize .meta writes with concurrent Put.
-func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64) (bool, error) {
+func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64, resourceID string) (bool, error) {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 
@@ -1065,25 +1082,18 @@ func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64) 
 		c.mu.Unlock()
 		return false, nil
 	}
-	updated := cloneWriteBackMeta(meta)
-	updated.Kind = PendingChmod
-	updated.BaseRev = 0
+	updated := meta.withUploadedFile(0, resourceID)
 	updated.Generation = c.nextGen.Add(1)
-	metaPath := c.MetaFile(remotePath)
 	c.mu.Unlock()
 
-	metaBytes, err := json.Marshal(updated)
-	if err != nil {
-		return false, fmt.Errorf("writeback marshal chmod-pending meta: %w", err)
-	}
-	if err := atomicWrite(metaPath, metaBytes); err != nil {
+	if err := c.persistMeta(&updated); err != nil {
+		// The data already landed. Keep subsequent attempts in this
+		// process chmod-only even if the durable checkpoint failed.
+		c.mu.Lock()
+		c.setMetaLocked(remotePath, &updated)
+		c.mu.Unlock()
 		return false, fmt.Errorf("writeback update chmod-pending meta: %w", err)
 	}
-
-	c.mu.Lock()
-	cp := updated
-	c.setMetaLocked(remotePath, &cp)
-	c.mu.Unlock()
 	return true, nil
 }
 
