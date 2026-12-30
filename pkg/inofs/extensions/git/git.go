@@ -53,6 +53,7 @@ type workspace struct {
 
 	mu                  sync.RWMutex
 	uploadMu            sync.Mutex
+	metadataMu          *semaphore.Weighted // serializes overlay and tree loads for this workspace
 	overlay             map[string]overlayEntry // rel path (no leading slash) -> entry
 	remoteOverlay       map[string]overlayEntry // server-confirmed remote overlay entries only
 	remoteOverlayLoaded bool
@@ -954,14 +955,14 @@ func (g *FS) Reload(ctx context.Context) {
 	g.refreshWorkspaces(ctx, true)
 }
 
-// Discovery and refresh share a single lock across remote calls. A canceled
-// waiter must be able to leave without waiting for the current owner's I/O.
-func (g *FS) lockDiscovery(ctx context.Context) error {
-	if err := g.ensureMu.Acquire(ctx, 1); err != nil {
+// A canceled waiter must be able to leave without waiting for registry
+// or workspace I/O to complete.
+func lockDiscovery(ctx context.Context, mu *semaphore.Weighted) error {
+	if err := mu.Acquire(ctx, 1); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		g.ensureMu.Release(1)
+		mu.Release(1)
 		return err
 	}
 	return nil
@@ -975,7 +976,7 @@ func (g *FS) ensureLoaded(ctx context.Context) {
 	if loaded || !armed {
 		return
 	}
-	if err := g.lockDiscovery(ctx); err != nil {
+	if err := lockDiscovery(ctx, g.ensureMu); err != nil {
 		return
 	}
 	g.mu.RLock()
@@ -1043,7 +1044,7 @@ func (g *FS) resolveBootstrapIndex(ctx context.Context) error {
 	return g.runForeground(ctx, func(ctx context.Context) error {
 		probeCtx, cancel := context.WithTimeout(ctx, defaultStartProbeTimeout)
 		defer cancel()
-		if err := g.lockDiscovery(probeCtx); err != nil {
+		if err := lockDiscovery(probeCtx, g.ensureMu); err != nil {
 			return err
 		}
 		if g.bootstrapState.Load() == bootstrapDiscover && g.maybeArmFromIndex(probeCtx) {
@@ -1067,9 +1068,11 @@ func (w *workspace) bootstrapReady() bool {
 	return w.remoteOverlayLoaded && (w.headCommit == "" || w.treeLoaded == w.headCommit)
 }
 
-// Called with ensureMu held after publishing the registry or retrying one
-// workspace. The normal hot path needs only the atomic state check.
+// Serialize publication against registry changes and other workspaces
+// finishing their initial loads. The hot path needs only the atomic check.
 func (g *FS) updateBootstrapState() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if g.bootstrapState.Load() == bootstrapReady {
 		return
 	}
@@ -1105,35 +1108,40 @@ func (g *FS) resolveBootstrapPath(ctx context.Context, parent uint64, name strin
 	if !found || w.bootstrapReady() {
 		return nil
 	}
-	if state == bootstrapDiscover {
-		// Discovery just attempted this workspace. Retry on the next access.
-		return inofs.ErrAgain
-	}
 	return g.runForeground(ctx, func(ctx context.Context) error {
 		probeCtx, cancel := context.WithTimeout(ctx, defaultStartProbeTimeout)
 		defer cancel()
-		if err := g.lockDiscovery(probeCtx); err != nil {
+		if err := lockDiscovery(probeCtx, w.metadataMu); err != nil {
 			return err
 		}
-		defer g.ensureMu.Release(1)
-		w, _, found := g.workspaceFor(p)
-		if !found || w.bootstrapReady() {
-			return nil
+		needsLoad := !w.bootstrapReady()
+		if needsLoad {
+			w.mu.RLock()
+			needOverlay := !w.remoteOverlayLoaded
+			w.mu.RUnlock()
+			if needOverlay {
+				g.loadRemoteOverlay(probeCtx, w)
+			}
+			g.refreshTree(probeCtx, w, false)
 		}
-		w.mu.RLock()
-		needOverlay := !w.remoteOverlayLoaded
-		w.mu.RUnlock()
-		if needOverlay {
-			g.loadRemoteOverlay(probeCtx, w)
-		}
-		g.refreshTree(probeCtx, w, false)
+		w.metadataMu.Release(1)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !w.bootstrapReady() {
+		// A concurrent registry refresh can remove or replace this root.
+		if current, _, _ := g.workspaceFor(p); current != w || !w.bootstrapReady() {
 			return inofs.ErrAgain
 		}
 		g.updateBootstrapState()
+		// The registry already bound the root. Invalidate the children
+		// that only became known when this workspace finished loading.
+		if needsLoad {
+			if ino, ok := g.dirInoForPath(w.rootPath()); ok {
+				for _, ev := range w.appendChildInvalidations(nil, ino) {
+					g.emitEvent(ev)
+				}
+			}
+		}
 		return nil
 	})
 }
@@ -1352,6 +1360,18 @@ func (g *FS) maybeDiscoverForMiss(ctx context.Context, parentPath, childPath str
 
 const maxWorkspaceInvalidationChildEvents = 256
 
+func (w *workspace) appendChildInvalidations(events []inofs.CacheEvent, ino uint64) []inofs.CacheEvent {
+	for _, name := range w.topLevelChildNames(maxWorkspaceInvalidationChildEvents) {
+		events = append(events, inofs.CacheEvent{
+			Kind:             inofs.EventEntryChanged,
+			ParentIno:        ino,
+			Name:             name,
+			KernelInvalidate: true,
+		})
+	}
+	return events
+}
+
 func (g *FS) bindAndCollectWorkspaceInvalidations(w *workspace) []inofs.CacheEvent {
 	if w == nil {
 		return nil
@@ -1366,14 +1386,7 @@ func (g *FS) bindAndCollectWorkspaceInvalidations(w *workspace) []inofs.CacheEve
 			Ino:              inofs.RootIno,
 			KernelInvalidate: true,
 		})
-		for _, name := range w.topLevelChildNames(maxWorkspaceInvalidationChildEvents) {
-			events = append(events, inofs.CacheEvent{
-				Kind:             inofs.EventEntryChanged,
-				ParentIno:        inofs.RootIno,
-				Name:             name,
-				KernelInvalidate: true,
-			})
-		}
+		events = w.appendChildInvalidations(events, inofs.RootIno)
 		return events
 	}
 
@@ -1386,14 +1399,7 @@ func (g *FS) bindAndCollectWorkspaceInvalidations(w *workspace) []inofs.CacheEve
 			Ino:              dirIno,
 			KernelInvalidate: true,
 		})
-		for _, name := range w.topLevelChildNames(maxWorkspaceInvalidationChildEvents) {
-			events = append(events, inofs.CacheEvent{
-				Kind:             inofs.EventEntryChanged,
-				ParentIno:        dirIno,
-				Name:             name,
-				KernelInvalidate: true,
-			})
-		}
+		events = w.appendChildInvalidations(events, dirIno)
 	}
 
 	parentPath := parentViewPath(root)
@@ -1418,7 +1424,7 @@ func (g *FS) bindAndCollectWorkspaceInvalidations(w *workspace) []inofs.CacheEve
 }
 
 func (g *FS) refreshWorkspaces(ctx context.Context, forced bool) {
-	if err := g.lockDiscovery(ctx); err != nil {
+	if err := lockDiscovery(ctx, g.ensureMu); err != nil {
 		return
 	}
 	g.refreshWorkspacesLocked(ctx, forced)
@@ -1474,6 +1480,7 @@ func (g *FS) refreshWorkspacesLocked(ctx context.Context, forced bool) {
 			}
 		} else {
 			w = &workspace{
+				metadataMu:    semaphore.NewWeighted(1),
 				id:            gw.WorkspaceID,
 				root:          root,
 				headCommit:    gw.HeadCommit,
@@ -1500,9 +1507,18 @@ func (g *FS) refreshWorkspacesLocked(ctx context.Context, forced bool) {
 	}
 	g.mu.Unlock()
 
-	for _, w := range ws {
-		g.loadRemoteOverlay(ctx, w)
-		g.refreshTree(ctx, w, forced)
+	// A deferred first lookup needs the registry to route names. Publish it
+	// without waiting for unrelated workspaces. Their first matching path
+	// loads metadata on demand, and periodic refresh still covers idle roots.
+	if g.bootstrapState.Load() != bootstrapDiscover {
+		for _, w := range ws {
+			if err := lockDiscovery(ctx, w.metadataMu); err != nil {
+				break
+			}
+			g.loadRemoteOverlay(ctx, w)
+			g.refreshTree(ctx, w, forced)
+			w.metadataMu.Release(1)
+		}
 	}
 
 	var invalidations []inofs.CacheEvent

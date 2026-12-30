@@ -167,8 +167,21 @@ func TestBootstrapPartialWorkspaceIsolation(t *testing.T) {
 			for name, ino := range dirs {
 				g.recordDirPath(ino, "/"+name)
 			}
+			var invalidated atomic.Bool
+			unsubscribe := g.Subscribe(func(ev inofs.CacheEvent) {
+				if ev.Kind == inofs.EventEntryChanged && ev.ParentIno == dirs["good"] && ev.Name == "tracked" && ev.KernelInvalidate {
+					invalidated.Store(true)
+				}
+			})
+			defer unsubscribe()
 			if _, err := g.Lookup(ctx, inofs.RootIno, "plain"); err != nil {
 				t.Fatal(err)
+			}
+			if failures.Load() != 0 || mock.listCalls.Load() != 1 {
+				t.Fatal("first ordinary lookup should load the registry without workspace metadata")
+			}
+			if _, err := g.ReadDir(ctx, dirs["bad"]); !errors.Is(err, inofs.ErrAgain) {
+				t.Fatalf("first incomplete listing = %v", err)
 			}
 			if _, err := g.ReadDirPage(ctx, inofs.RootIno, "", 20); err != nil {
 				t.Fatal(err)
@@ -178,6 +191,9 @@ func TestBootstrapPartialWorkspaceIsolation(t *testing.T) {
 			}
 			if attr, err := g.Lookup(ctx, dirs["good"], "tracked"); err != nil || !IsGitIno(attr.Ino) {
 				t.Fatalf("healthy lookup = %+v, %v", attr, err)
+			}
+			if !invalidated.Load() {
+				t.Error("missing invalidation for child discovered on first workspace lookup")
 			}
 			if failures.Load() != 1 || mock.listCalls.Load() != 1 {
 				t.Fatalf("unrelated activity retried discovery: failures=%d lists=%d", failures.Load(), mock.listCalls.Load())
@@ -268,6 +284,73 @@ func TestBootstrapWaiterCancellation(t *testing.T) {
 			unblock()
 			if err := <-owner; err != nil {
 				t.Fatalf("owner lookup after cancellation: %v", err)
+			}
+		})
+	}
+}
+
+func TestBootstrapStalledWorkspace(t *testing.T) {
+	for _, stage := range []string{"overlay", "tree"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			mock, _ := newMockGitServer(t)
+			mem := inofs.NewMemFS()
+			if _, err := mem.Mkdir(ctx, inofs.RootIno, "plain", 0o755); err != nil {
+				t.Fatal(err)
+			}
+			const head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			for _, id := range []string{"slow", "healthy"} {
+				mock.addWorkspace(client.GitWorkspace{WorkspaceID: id, RootPath: "/" + id, HeadCommit: head})
+			}
+			blocked := make(chan struct{})
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			g := newDeferredGitFS(t, mem, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/git-workspaces/slow/"+stage {
+					select {
+					case blocked <- struct{}{}:
+						<-release
+					case <-release:
+					}
+				}
+				mock.ServeHTTP(w, r)
+			})
+			lookup := func(name string) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					attr, err := g.Lookup(ctx, inofs.RootIno, name)
+					if err == nil && IsGitIno(attr.Ino) != (name != "plain") {
+						err = errors.New("unexpected lookup routing")
+					}
+					done <- err
+				}()
+				return done
+			}
+			owner := lookup("slow")
+			select {
+			case <-blocked:
+			case err := <-owner:
+				t.Fatalf("slow workspace lookup returned before probe: %v", err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("workspace metadata request did not start")
+			}
+			for _, name := range []string{"plain", "healthy"} {
+				select {
+				case err := <-lookup(name):
+					if err != nil {
+						t.Fatalf("%s lookup: %v", name, err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s lookup waited for the slow workspace", name)
+				}
+			}
+			unblock()
+			if err := <-owner; err != nil {
+				t.Fatalf("slow workspace after release: %v", err)
+			}
+			if mock.listCalls.Load() != 1 {
+				t.Fatalf("registry calls = %d, want 1", mock.listCalls.Load())
 			}
 		})
 	}
