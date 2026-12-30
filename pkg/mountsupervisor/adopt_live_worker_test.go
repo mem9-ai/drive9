@@ -648,12 +648,12 @@ func TestAdoptMigratedSourcePreservesLiveWorker(t *testing.T) {
 		t.Errorf("concurrent ensure: state=%s action=%s, want starting/wait", snap.State, got)
 	}
 	healthy := func(string) error { return nil }
-	if ok, err := waitForEnsure(snap, 0, healthy); ok || err == nil || errors.Is(err, mountstate.ErrTenantMigrated) {
-		t.Errorf("pending adoption must block success and cleanup: ready=%v err=%v", ok, err)
+	if action, err := waitForEnsure(snap, 0, healthy); action != "" || err == nil || errors.Is(err, mountstate.ErrTenantMigrated) {
+		t.Errorf("pending adoption must block success and cleanup: action=%q err=%v", action, err)
 	}
 	releaseStatus()
-	if ok, err := waitForEnsure(snap, 5*time.Second, healthy); ok || !errors.Is(err, mountstate.ErrTenantMigrated) {
-		t.Errorf("concurrent ensure: ready=%v err=%v, want migrated", ok, err)
+	if action, err := waitForEnsure(snap, 5*time.Second, healthy); action != "" || !errors.Is(err, mountstate.ErrTenantMigrated) {
+		t.Errorf("concurrent ensure: action=%q err=%v, want migrated", action, err)
 	}
 	var exit *SupervisorExitError
 	if err := <-done; !errors.As(err, &exit) || exit.Code != mountstate.ExitTenantMigrated ||

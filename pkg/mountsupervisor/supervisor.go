@@ -1501,20 +1501,21 @@ func clearStaleStopToken(mountPoint string, startedAt time.Time) {
 	}
 }
 
-// ResetCircuit clears restart budget for ensure --reset style recovery.
+// ResetCircuit clears an unowned circuit-open record. A live supervisor
+// owns its restart budget in memory. Ensure remounts it with a fresh budget.
 func ResetCircuit(mountPoint string) error {
-	st, _, err := mountstate.ReadSupervisorState(mountPoint)
-	if err != nil {
-		return err
-	}
-	// Resetting the budget must not publish a fictitious startup or
-	// overwrite the outcome of an adoption in progress.
-	if st.State != mountstate.SupervisorStateCircuitOpen {
-		return nil
-	}
-	st.RestartCount = 0
-	st.LastExitReason = ""
-	return mountstate.WriteSupervisorState(mountPoint, st)
+	// Take the same lock as newSupervisor before reading, so a successor
+	// cannot publish a new generation between the read and replacement.
+	_, err := TryExclusive(mountPoint, func() error {
+		st, _, err := mountstate.ReadSupervisorState(mountPoint)
+		if err != nil || st.State != mountstate.SupervisorStateCircuitOpen {
+			return err
+		}
+		st.RestartCount = 0
+		st.LastExitReason = ""
+		return mountstate.WriteSupervisorState(mountPoint, st)
+	})
+	return err
 }
 
 // StatusSnapshot merges supervisor + process + probe for mount status.
@@ -1567,25 +1568,37 @@ func DecideEnsureAction(snap StatusSnapshot, restart bool) EnsureAction {
 	if restart {
 		return EnsureRemount
 	}
+	// The adopter can exit while CollectStatus probes the local mount.
+	// Read the result of that generation before considering another adoption.
+	if snap.SupervisorPID > 0 && snap.SupervisorCreation != 0 {
+		switch snap.State {
+		case mountstate.SupervisorStateStarting, mountstate.SupervisorStateRestarting, mountstate.SupervisorStateFailed:
+			return EnsureWait
+		}
+	}
 	if SupervisorIdentityAlive(snap) {
 		if snap.State == mountstate.SupervisorStateRunning && snap.Healthy {
 			return EnsureAlreadyHealthy
 		}
 		return EnsureWait
 	}
+	return ensureWithoutSupervisor(snap)
+}
+
+func ensureWithoutSupervisor(snap StatusSnapshot) EnsureAction {
 	if snap.Healthy && WorkerIdentityAlive(snap) {
 		return EnsureAdopt
 	}
 	return EnsureRemount
 }
 
-// WaitForEnsure follows one live supervisor through startup or self-healing.
-// A false result without an error allows the caller to proceed with a remount.
-func WaitForEnsure(snap StatusSnapshot, timeout time.Duration) (bool, error) {
+// WaitForEnsure resolves EnsureWait for the observed supervisor generation.
+// Only a dead supervisor without a migration result can leave an adoptable worker.
+func WaitForEnsure(snap StatusSnapshot, timeout time.Duration) (EnsureAction, error) {
 	return waitForEnsure(snap, timeout, drive9fuse.ProbeMountLocalHealth)
 }
 
-func waitForEnsure(snap StatusSnapshot, timeout time.Duration, probeLocal func(string) error) (bool, error) {
+func waitForEnsure(snap StatusSnapshot, timeout time.Duration, probeLocal func(string) error) (EnsureAction, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		// Read after checking liveness so we still see the terminal result
@@ -1594,35 +1607,36 @@ func waitForEnsure(snap StatusSnapshot, timeout time.Duration, probeLocal func(s
 		alive := SupervisorIdentityAlive(snap)
 		st, _, err := mountstate.ReadSupervisorState(snap.MountPoint)
 		if err != nil {
-			return false, fmt.Errorf("read supervisor state: %w", err)
+			return "", fmt.Errorf("read supervisor state: %w", err)
 		}
 		if st.PID != snap.SupervisorPID || st.CreationTime != snap.SupervisorCreation {
-			return false, fmt.Errorf("supervisor changed while waiting for readiness")
+			return "", fmt.Errorf("supervisor changed while waiting for readiness")
 		}
-		switch st.State {
-		case mountstate.SupervisorStateFailed:
-			if st.LastExitCode == mountstate.ExitTenantMigrated {
-				return false, mountstate.ErrTenantMigrated
-			}
-			return false, nil
-		case mountstate.SupervisorStateCircuitOpen:
-			return false, nil
-		case mountstate.SupervisorStateRunning:
-			if alive && probeLocal(snap.MountPoint) == nil && SupervisorIdentityAlive(snap) {
-				return true, nil
-			}
+		if st.State == mountstate.SupervisorStateFailed && st.LastExitCode == mountstate.ExitTenantMigrated {
+			return "", mountstate.ErrTenantMigrated
 		}
 		if !alive {
-			return false, fmt.Errorf("supervisor exited before becoming ready")
+			if st.StopRequested || st.State == mountstate.SupervisorStateStopped || st.State == mountstate.SupervisorStateStopping {
+				return "", fmt.Errorf("supervisor stopped before becoming ready")
+			}
+			return ensureWithoutSupervisor(snap), nil
+		}
+		switch st.State {
+		case mountstate.SupervisorStateFailed, mountstate.SupervisorStateCircuitOpen:
+			return EnsureRemount, nil
+		case mountstate.SupervisorStateRunning:
+			if probeLocal(snap.MountPoint) == nil && SupervisorIdentityAlive(snap) {
+				return EnsureAlreadyHealthy, nil
+			}
 		}
 		if remaining := time.Until(deadline); remaining > 0 {
 			time.Sleep(min(remaining, 200*time.Millisecond))
 			continue
 		}
 		if st.State == mountstate.SupervisorStateStarting {
-			return false, fmt.Errorf("timed out waiting for supervisor startup")
+			return "", fmt.Errorf("timed out waiting for supervisor startup")
 		}
-		return false, nil
+		return EnsureRemount, nil
 	}
 }
 

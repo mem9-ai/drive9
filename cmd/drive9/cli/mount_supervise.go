@@ -269,22 +269,25 @@ func runMountEnsure(args []string) error {
 	// Ownership is always PID+creation (fail closed when creation missing).
 	// PID-only checks would skip adopt after supervisor death if the old PID
 	// was reused by an unrelated process.
-	switch mountsupervisor.DecideEnsureAction(snap, *restart) {
-	case mountsupervisor.EnsureAlreadyHealthy:
+	action := mountsupervisor.DecideEnsureAction(snap, *restart)
+	if action == mountsupervisor.EnsureAlreadyHealthy {
 		fmt.Fprintf(os.Stderr, "drive9: mount ensure: already healthy at %s\n", mp)
 		return nil
-	case mountsupervisor.EnsureWait:
+	}
+	if action == mountsupervisor.EnsureWait {
 		// A locally healthy orphan can still be awaiting the migration
 		// check. Leave it attached until this supervisor reports its result.
-		ready, err := mountsupervisor.WaitForEnsure(snap, 45*time.Second)
+		var err error
+		action, err = mountsupervisor.WaitForEnsure(snap, 45*time.Second)
 		if err != nil {
 			return fmt.Errorf("drive9 mount ensure: %w", err)
 		}
-		if ready {
+		if action == mountsupervisor.EnsureAlreadyHealthy {
 			fmt.Fprintf(os.Stderr, "drive9: mount ensure: recovered under existing supervisor\n")
 			return nil
 		}
-	case mountsupervisor.EnsureAdopt:
+	}
+	if action == mountsupervisor.EnsureAdopt {
 		// Dead/stale supervisor + live worker + healthy mount: adopt-by-monitor.
 		return ensureAdoptSupervisor(mp, snap)
 	}
