@@ -203,8 +203,15 @@ func gitChainIsolated(entries [][]byte, prefix, target, exe string, store bool) 
 	ownKey := "credential." + prefix + ".helper"
 	ownHelper := gitHelperCommand(exe, prefix)
 	started, found, conflict := false, false, false
-	username, pathFlag := "", ""
-	matches := make(map[string]bool)
+	username := ""
+	if store {
+		username = "drive9"
+	}
+	pathEnabled := false
+	matches, err := gitScopeMatches(entries, target)
+	if err != nil {
+		return false
+	}
 	for _, entry := range entries {
 		k, v, explicit := strings.Cut(string(entry), "\n")
 		if k == "" {
@@ -224,18 +231,9 @@ func gitChainIsolated(entries [][]byte, prefix, target, exe string, store bool) 
 		if store && field != "helper" {
 			continue
 		}
-		if section != "credential" && k != ownKey && section != "credential."+prefix {
-			scope := strings.TrimPrefix(section, "credential.")
-			match, ok := matches[scope]
-			if !ok {
-				var err error
-				match, err = gitCredentialScopeMatches(scope, target)
-				if err != nil {
-					return false
-				}
-				matches[scope] = match
-			}
-			if !match {
+		if section != "credential" {
+			match := matches[strings.TrimPrefix(section, "credential.")]
+			if !match.full && (match.partial == nil || !partialGitScopeMatches(match.partial, target, username)) {
 				continue
 			}
 		}
@@ -247,9 +245,12 @@ func gitChainIsolated(entries [][]byte, prefix, target, exe string, store bool) 
 			}
 			username = v
 		case "usehttppath":
-			pathFlag = v
 			if !explicit {
-				pathFlag = "true"
+				return false
+			}
+			pathEnabled, err = parseGitPathFlag(v)
+			if err != nil {
+				return false
 			}
 		case "helper":
 			switch {
@@ -264,58 +265,95 @@ func gitChainIsolated(entries [][]byte, prefix, target, exe string, store bool) 
 			}
 		}
 	}
-	return found && !conflict && (store || gitUsernameAllowed(username) && gitPathEnabled(pathFlag))
+	return found && !conflict && (store || gitUsernameAllowed(username) && pathEnabled)
 }
 
 func gitUsernameAllowed(username string) bool { return username == "" || username == "drive9" }
 
-func gitPathEnabled(value string) bool {
-	if value == "true" {
-		return true
+func parseGitPathFlag(value string) (bool, error) {
+	switch value {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
 	}
 	// Delegate numeric values and Git's other boolean spellings to Git.
 	out, err := exec.Command("git", "config", "--file", "-", "--no-includes", "--type=bool", "--default="+value, "--get", "credential.usehttppath").Output()
-	return err == nil && string(out) == "true\n"
+	return string(out) == "true\n", err
 }
 
-func gitCredentialScopeMatches(scope, remote string) (bool, error) {
-	if strings.ContainsAny(scope, "\r\n\t") {
-		return false, errors.New("invalid credential scope")
-	}
-	hasScheme := strings.Contains(scope, "://")
-	raw := scope
-	if !hasScheme {
-		raw = "https://" + scope
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Opaque != "" || strings.ContainsAny(u.Path+u.User.Username(), "\x00\r\n") {
-		return false, errors.New("invalid credential scope")
-	}
-	if !hasScheme || u.Host == "" {
-		if u.User != nil && !strings.HasPrefix(remote, "https://drive9@") {
-			return false, nil
+type gitScopeMatch struct {
+	full    bool
+	partial *url.URL
+}
+
+// Give each full URL a separate marker so overlapping patterns all survive
+// Git's most-specific-key selection. Never copy helper commands into stdin.
+func gitScopeMatches(entries [][]byte, target string) (map[string]gitScopeMatch, error) {
+	matches := make(map[string]gitScopeMatch)
+	markers := make(map[string]string)
+	var config strings.Builder
+	config.WriteString("[credential]\nbase = yes\n")
+	for _, entry := range entries {
+		key, _, _ := strings.Cut(string(entry), "\n")
+		key = strings.TrimPrefix(key, "credential.")
+		dot := strings.LastIndexByte(key, '.')
+		if dot < 0 {
+			continue
 		}
-		return partialGitScopeMatches(u, strings.Replace(remote, "https://drive9@", "https://", 1)), nil
+		scope := key[:dot]
+		if _, seen := matches[scope]; seen {
+			continue
+		}
+		if strings.ContainsAny(scope, "\r\n\t") {
+			return nil, errors.New("invalid credential scope")
+		}
+		hasScheme := strings.Contains(scope, "://")
+		raw := scope
+		if !hasScheme {
+			raw = "https://" + scope
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" || u.Opaque != "" || strings.ContainsAny(u.Path+u.User.Username(), "\x00\r\n") {
+			return nil, errors.New("invalid credential scope")
+		}
+		if !hasScheme || u.Host == "" {
+			matches[scope] = gitScopeMatch{partial: u}
+			continue
+		}
+		matches[scope] = gitScopeMatch{}
+		marker := fmt.Sprintf("m%d", len(markers))
+		markers["credential."+marker] = scope
+		fmt.Fprintf(&config, "[credential %q]\n%s = yes\n", scope, marker)
 	}
-	// Ask Git about one URL pattern at a time. Never pass helper commands.
-	cmd := exec.Command("git", "config", "--file", "-", "--no-includes", "--get-urlmatch", "credential.match", remote)
-	cmd.Stdin = strings.NewReader(fmt.Sprintf("[credential]\nmatch = no\n[credential %q]\nmatch = yes\n", scope))
+	if len(markers) == 0 {
+		return matches, nil
+	}
+	cmd := exec.Command("git", "config", "--file", "-", "--no-includes", "--get-urlmatch", "credential", target)
+	cmd.Stdin = strings.NewReader(config.String())
 	out, err := cmd.Output()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return string(out) == "yes\n", nil
+	for _, line := range strings.Split(string(out), "\n") {
+		key, _, _ := strings.Cut(line, " ")
+		if scope, ok := markers[key]; ok {
+			matches[scope] = gitScopeMatch{full: true}
+		}
+	}
+	return matches, nil
 }
 
 // git credential falls back to exact component comparison for partial
 // scopes, unlike --get-urlmatch's prefix matching for complete URLs.
 // Missing fields are wildcards. Only HTTPS and username drive9 are issued.
-func partialGitScopeMatches(scope *url.URL, remote string) bool {
+func partialGitScopeMatches(scope *url.URL, remote, username string) bool {
+	remote = strings.Replace(remote, "https://drive9@", "https://", 1)
 	host, path, _ := strings.Cut(strings.TrimPrefix(remote, "https://"), "/")
 	if scope.Scheme != "https" || (scope.Host != "" && scope.Host != host) {
 		return false
 	}
-	if scope.User != nil && scope.User.Username() != "drive9" {
+	if scope.User != nil && scope.User.Username() != username {
 		return false
 	}
 	if scope.RawQuery != "" || scope.Fragment != "" {

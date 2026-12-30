@@ -280,6 +280,50 @@ printf 'username=drive9\npassword=fake\n\n'
 		}
 		run("", "config", "--local", "--unset", "include.path")
 	}
+	{
+		config := filepath.Join(home, "path-settings")
+		run("", "config", "--local", "include.path", config)
+		for _, tc := range []struct {
+			config string
+			valid  bool
+		}{
+			{`[credential "drive9@example.invalid"]
+useHttpPath=false`, false},
+			{`[credential "https://drive9@example.invalid"]
+useHttpPath=false`, true},
+			{`[credential]
+useHttpPath`, false},
+			{`[credential]
+useHttpPath=invalid
+useHttpPath=true`, false},
+			{`[credential]
+useHttpPath=false
+useHttpPath=true`, true},
+			{`[credential "drive9@example.invalid"]
+useHttpPath=true
+[credential]
+username=alice
+[credential "drive9@example.invalid"]
+useHttpPath=false
+[credential]
+username=drive9`, true},
+			{`[credential "elsewhere.invalid"]
+useHttpPath=invalid`, true},
+		} {
+			if err := os.WriteFile(config, []byte(tc.config+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("git", "credential", "fill")
+			cmd.Stdin = strings.NewReader(in)
+			if err := cmd.Run(); (err == nil) != tc.valid {
+				t.Errorf("native Git: %q: %v", tc.config, err)
+			}
+			if err := checkGitHelperChain(d.Prefix, "shop", exe); (err == nil) != tc.valid {
+				t.Errorf("checker: %q: %v", tc.config, err)
+			}
+		}
+		run("", "config", "--local", "--unset", "include.path")
+	}
 	for field, bad := range map[string]string{"username": "alice", "useHttpPath": "false"} {
 		scoped := "credential." + d.Prefix + "." + field
 		key := "credential." + field
@@ -537,6 +581,30 @@ func TestGitLayerDenial(t *testing.T) {
 		srv.Close()
 		if err == nil || strings.Contains(err.Error(), "private-body") || strings.Contains(err.Error(), "main filesystem") != (code != "other") {
 			t.Fatalf("code %s: %v", code, err)
+		}
+	}
+}
+
+func TestGitBatchScopeMatches(t *testing.T) {
+	target := "https://example.invalid/git/team/shop.git"
+	var entries [][]byte
+	for i := 0; i < 30; i++ {
+		entries = append(entries, []byte(fmt.Sprintf("credential.https://example.invalid/git/team%d/.helper\nignored", i)))
+	}
+	for _, scope := range []string{"https://example.invalid:443", "https://example.invalid/git/", target} {
+		entries = append(entries, []byte("credential."+scope+".helper\nignored"))
+	}
+	matches, err := gitScopeMatches(entries, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 33 {
+		t.Fatalf("got %d scopes", len(matches))
+	}
+	for scope, match := range matches {
+		want := scope == "https://example.invalid:443" || scope == "https://example.invalid/git/" || scope == target
+		if match.full != want {
+			t.Errorf("scope %q matched=%v", scope, match.full)
 		}
 	}
 }
