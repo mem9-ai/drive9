@@ -5260,3 +5260,361 @@ func TestCacheExpiredAttrMaxRevDoesNotAuthorizeStaleL2OrMislabelFetch(t *testing
 		}
 	}
 }
+
+type stagedRenameFS struct {
+	*countingFS
+	onAfterRename func(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32)
+}
+
+func (f *stagedRenameFS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	err := f.mem.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+	if err == nil && f.onAfterRename != nil {
+		f.onAfterRename(ctx, oldParent, oldName, newParent, newName, flags)
+	}
+	return err
+}
+
+func (f *stagedRenameFS) WriteSegments(ctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+	return f.mem.WriteSegments(ctx, ino, segs, expectedSize)
+}
+
+func TestCacheRenamePreservesDentryAndExclusiveAttr(t *testing.T) {
+	t.Run("exclusive_file_rename_preserves_dentry_and_attr_zero_rpcs", func(t *testing.T) {
+		ctx := context.Background()
+		backend := newCountingFS()
+		cfs := New(backend, Config{
+			Exclusive:                true,
+			AttrTTL:                  time.Hour,
+			EntryTTL:                 time.Hour,
+			NegativeTTL:              time.Hour,
+			DirTTL:                   time.Hour,
+			DisableLookupDirPrefetch: true,
+			ReadaheadBlocks:          -1,
+		})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		d1, err := cfs.Mkdir(ctx, inofs.RootIno, "d1", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir d1: %v", err)
+		}
+		d2, err := cfs.Mkdir(ctx, inofs.RootIno, "d2", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir d2: %v", err)
+		}
+		srcAttr, fh, err := cfs.Create(ctx, d1.Ino, "f001", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create f001: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		beforeRename := time.Now()
+		if err := cfs.Rename(ctx, d1.Ino, "f001", d1.Ino, "f001.ren", 0); err != nil {
+			t.Fatalf("same-dir Rename: %v", err)
+		}
+
+		// Lookup on renamed file hits BOTH dentry and attr cache with 0 backend RPCs.
+		lookupsBefore := backend.lookups.Load()
+		getAttrsBefore := backend.getAttrs.Load()
+		got, err := cfs.Lookup(ctx, d1.Ino, "f001.ren")
+		if err != nil || got.Ino != srcAttr.Ino || got.Kind != inofs.KindRegular || got.Nlink != 1 {
+			t.Fatalf("Lookup(f001.ren) = (%+v, %v), want ino=%d", got, err, srcAttr.Ino)
+		}
+		if got.Ctime.Before(beforeRename) {
+			t.Fatalf("preserved Ctime %v < beforeRename %v", got.Ctime, beforeRename)
+		}
+		// Old name is negative-cached with 0 backend RPCs.
+		if _, err := cfs.Lookup(ctx, d1.Ino, "f001"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup(old f001) = %v, want ErrNotFound", err)
+		}
+		if backend.lookups.Load() != lookupsBefore || backend.getAttrs.Load() != getAttrsBefore {
+			t.Fatalf("expected 0 backend RPCs after same-dir Rename, got lookups=%d getAttrs=%d",
+				backend.lookups.Load()-lookupsBefore, backend.getAttrs.Load()-getAttrsBefore)
+		}
+
+		// Cross-directory rename overwriting an existing warm destination invalidates dstIno
+		// while preserving positive dentry + attr for srcIno with 0 RPCs on Lookup.
+		dstAttr, dfh, err := cfs.Create(ctx, d2.Ino, "target", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create dst target: %v", err)
+		}
+		_, _ = dfh.WriteAt(ctx, 0, []byte("old-dst-bytes"))
+		_ = dfh.Release(ctx)
+		if _, err := cfs.Link(ctx, dstAttr.Ino, d2.Ino, "target-link"); err != nil {
+			t.Fatalf("Link target-link: %v", err)
+		}
+		// Warm dstAttr + L1 data.
+		dstBuf := make([]byte, 32)
+		if n, err := cfs.ReadAt(ctx, dstAttr.Ino, 0, dstBuf); err != nil || string(dstBuf[:n]) != "old-dst-bytes" {
+			t.Fatalf("warm dst ReadAt = (%q, %v)", dstBuf[:n], err)
+		}
+
+		if err := cfs.Rename(ctx, d1.Ino, "f001.ren", d2.Ino, "target", 0); err != nil {
+			t.Fatalf("cross-dir overwrite Rename: %v", err)
+		}
+		lookupsBefore = backend.lookups.Load()
+		getAttrsBefore = backend.getAttrs.Load()
+		got2, err := cfs.Lookup(ctx, d2.Ino, "target")
+		if err != nil || got2.Ino != srcAttr.Ino {
+			t.Fatalf("Lookup(d2/target) = (%+v, %v), want ino=%d", got2, err, srcAttr.Ino)
+		}
+		if _, err := cfs.Lookup(ctx, d1.Ino, "f001.ren"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("Lookup(old d1/f001.ren) = %v, want ErrNotFound", err)
+		}
+		if backend.lookups.Load() != lookupsBefore || backend.getAttrs.Load() != getAttrsBefore {
+			t.Fatalf("expected 0 backend RPCs after cross-dir Rename, got lookups=%d getAttrs=%d",
+				backend.lookups.Load()-lookupsBefore, backend.getAttrs.Load()-getAttrsBefore)
+		}
+		// Overwritten dstIno must have been invalidated (Nlink 2 -> 1 fetched from backend, L1 cleared).
+		if cfs.data.hasBlock(dstAttr.Ino, 0) {
+			t.Fatal("overwritten dstIno L1 data must be invalidated")
+		}
+		gotDst, err := cfs.GetAttr(ctx, dstAttr.Ino)
+		if err != nil || gotDst.Nlink != 1 {
+			t.Fatalf("overwritten dstIno GetAttr = (%+v, %v), want Nlink=1", gotDst, err)
+		}
+		if backend.getAttrs.Load() != getAttrsBefore+1 {
+			t.Fatalf("overwritten dstIno GetAttr should have hit backend: delta=%d", backend.getAttrs.Load()-getAttrsBefore)
+		}
+	})
+
+	t.Run("non_exclusive_and_dir_rename_preserve_dentry_only_invalidate_attr", func(t *testing.T) {
+		ctx := context.Background()
+		backend := newCountingFS()
+		cfs := New(backend, Config{
+			Exclusive:                false,
+			AttrTTL:                  time.Hour,
+			EntryTTL:                 time.Hour,
+			NegativeTTL:              time.Hour,
+			DirTTL:                   time.Hour,
+			DisableLookupDirPrefetch: true,
+			ReadaheadBlocks:          -1,
+		})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		fAttr, fh, err := cfs.Create(ctx, inofs.RootIno, "shared.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		if err := cfs.Rename(ctx, inofs.RootIno, "shared.txt", inofs.RootIno, "shared.ren", 0); err != nil {
+			t.Fatalf("Rename file: %v", err)
+		}
+
+		// Positive dentry is preserved (0 backend Lookups), but attr is invalidated (1 GetAttr).
+		lookupsBefore := backend.lookups.Load()
+		getAttrsBefore := backend.getAttrs.Load()
+		got, err := cfs.Lookup(ctx, inofs.RootIno, "shared.ren")
+		if err != nil || got.Ino != fAttr.Ino {
+			t.Fatalf("Lookup(shared.ren) = (%+v, %v), want ino=%d", got, err, fAttr.Ino)
+		}
+		if backend.lookups.Load() != lookupsBefore {
+			t.Fatalf("expected 0 backend Lookup calls after non-exclusive Rename, got %d", backend.lookups.Load()-lookupsBefore)
+		}
+		if backend.getAttrs.Load() != getAttrsBefore+1 {
+			t.Fatalf("expected 1 backend GetAttr call after non-exclusive Rename, got %d", backend.getAttrs.Load()-getAttrsBefore)
+		}
+
+		// Exclusive mode directory rename: preserves dentry, invalidates dir attr.
+		exclBackend := newCountingFS()
+		excl := New(exclBackend, Config{
+			Exclusive:                true,
+			AttrTTL:                  time.Hour,
+			EntryTTL:                 time.Hour,
+			DirTTL:                   time.Hour,
+			DisableLookupDirPrefetch: true,
+			ReadaheadBlocks:          -1,
+		})
+		t.Cleanup(func() { _ = excl.Stop(ctx) })
+		dirAttr, err := excl.Mkdir(ctx, inofs.RootIno, "sub", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		if err := excl.Rename(ctx, inofs.RootIno, "sub", inofs.RootIno, "sub2", 0); err != nil {
+			t.Fatalf("Rename dir: %v", err)
+		}
+		lookupsBefore = exclBackend.lookups.Load()
+		getAttrsBefore = exclBackend.getAttrs.Load()
+		gotDir, err := excl.Lookup(ctx, inofs.RootIno, "sub2")
+		if err != nil || gotDir.Ino != dirAttr.Ino {
+			t.Fatalf("Lookup(sub2) = (%+v, %v), want ino=%d", gotDir, err, dirAttr.Ino)
+		}
+		if exclBackend.lookups.Load() != lookupsBefore || exclBackend.getAttrs.Load() != getAttrsBefore+1 {
+			t.Fatalf("dir Rename Lookup: lookups=%d getAttrs=%d, want (0, 1)",
+				exclBackend.lookups.Load()-lookupsBefore, exclBackend.getAttrs.Load()-getAttrsBefore)
+		}
+	})
+
+	t.Run("exchange_failed_and_same_inode_hardlink_rename", func(t *testing.T) {
+		ctx := context.Background()
+		backend := newCountingFS()
+		cfs := New(backend, Config{
+			Exclusive:                true,
+			AttrTTL:                  time.Hour,
+			EntryTTL:                 time.Hour,
+			NegativeTTL:              time.Hour,
+			DirTTL:                   time.Hour,
+			DisableLookupDirPrefetch: true,
+			ReadaheadBlocks:          -1,
+		})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		a, af, err := cfs.Create(ctx, inofs.RootIno, "a", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create a: %v", err)
+		}
+		_ = af.Release(ctx)
+		b, bf, err := cfs.Create(ctx, inofs.RootIno, "b", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create b: %v", err)
+		}
+		_ = bf.Release(ctx)
+
+		// Failed RenameNoReplace must not preserve stale positive dentry for (root, b) -> a.
+		if err := cfs.Rename(ctx, inofs.RootIno, "a", inofs.RootIno, "b", inofs.RenameNoReplace); !errors.Is(err, inofs.ErrExist) {
+			t.Fatalf("RenameNoReplace = %v, want ErrExist", err)
+		}
+		gotB, err := cfs.Lookup(ctx, inofs.RootIno, "b")
+		if err != nil || gotB.Ino != b.Ino {
+			t.Fatalf("Lookup(b) after failed RenameNoReplace = (%+v, %v), want ino=%d", gotB, err, b.Ino)
+		}
+
+		// RenameExchange must invalidate both dentries and attrs (not map b -> a from old cache blindly).
+		if err := cfs.Rename(ctx, inofs.RootIno, "a", inofs.RootIno, "b", inofs.RenameExchange); err != nil {
+			t.Fatalf("RenameExchange: %v", err)
+		}
+		if _, res := cfs.meta.getDentry(inofs.RootIno, "b", time.Now()); res != lookupMiss {
+			t.Fatalf("RenameExchange left dentry cached: res=%v", res)
+		}
+		gotAfterExch, err := cfs.Lookup(ctx, inofs.RootIno, "b")
+		if err != nil || gotAfterExch.Ino != a.Ino {
+			t.Fatalf("Lookup(b) after RenameExchange = (%+v, %v), want ino=%d", gotAfterExch, err, a.Ino)
+		}
+
+		// Same-inode hardlink rename is a POSIX no-op: oldName must NOT become negative-cached.
+		if _, err := cfs.Link(ctx, a.Ino, inofs.RootIno, "a-link"); err != nil {
+			t.Fatalf("Link a-link: %v", err)
+		}
+		if err := cfs.Rename(ctx, inofs.RootIno, "b", inofs.RootIno, "a-link", 0); err != nil {
+			t.Fatalf("same-inode hardlink Rename: %v", err)
+		}
+		gotStillThere, err := cfs.Lookup(ctx, inofs.RootIno, "b")
+		if err != nil || gotStillThere.Ino != a.Ino {
+			t.Fatalf("Lookup(b) after same-inode hardlink rename = (%+v, %v), want ino=%d", gotStillThere, err, a.Ino)
+		}
+	})
+
+	t.Run("concurrent_newparent_unlink_and_src_setattr_fence_preservation", func(t *testing.T) {
+		ctx := context.Background()
+
+		// Subcase 1: Concurrent Unlink on newParent while Rename is returning must prevent
+		// Rename from resurrecting a stale positive dentry at (newParent, newName).
+		t.Run("concurrent_unlink_on_newparent", func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			var enterOnce, relOnce sync.Once
+			unblock := func() { relOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+
+			backend := &stagedRenameFS{
+				countingFS: newCountingFS(),
+				onAfterRename: func(_ context.Context, _ uint64, oldName string, _ uint64, _ string, _ uint32) {
+					if oldName == "src" {
+						enterOnce.Do(func() { close(entered); <-release })
+					}
+				},
+			}
+			cfs := New(backend, Config{
+				Exclusive:                true,
+				AttrTTL:                  time.Hour,
+				EntryTTL:                 time.Hour,
+				NegativeTTL:              time.Hour,
+				DirTTL:                   time.Hour,
+				DisableLookupDirPrefetch: true,
+				ReadaheadBlocks:          -1,
+			})
+			t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+			_, fh, err := cfs.Create(ctx, inofs.RootIno, "src", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create src: %v", err)
+			}
+			_ = fh.Release(ctx)
+
+			done := make(chan error, 1)
+			go func() {
+				done <- cfs.Rename(ctx, inofs.RootIno, "src", inofs.RootIno, "dst", 0)
+			}()
+			<-entered
+
+			// Unlink "dst" while Rename("src"->"dst") is paused after Inner.Rename.
+			if err := cfs.Unlink(ctx, inofs.RootIno, "dst"); err != nil {
+				unblock()
+				t.Fatalf("concurrent Unlink(dst): %v", err)
+			}
+			unblock()
+			if err := <-done; err != nil {
+				t.Fatalf("Rename: %v", err)
+			}
+
+			// Lookup("dst") MUST return ErrNotFound, never the stale resurrected positive dentry!
+			if got, err := cfs.Lookup(ctx, inofs.RootIno, "dst"); !errors.Is(err, inofs.ErrNotFound) {
+				t.Fatalf("Lookup(dst) after concurrent Unlink = (%+v, %v), want ErrNotFound", got, err)
+			}
+		})
+
+		// Subcase 2: Concurrent SetAttr(Mode) on srcIno during Rename must prevent Rename
+		// from overwriting the new mode with pre-rename srcAttr.
+		t.Run("concurrent_setattr_on_src", func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			var enterOnce, relOnce sync.Once
+			unblock := func() { relOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+
+			backend := &stagedRenameFS{
+				countingFS: newCountingFS(),
+				onAfterRename: func(_ context.Context, _ uint64, oldName string, _ uint64, _ string, _ uint32) {
+					if oldName == "chmod-src" {
+						enterOnce.Do(func() { close(entered); <-release })
+					}
+				},
+			}
+			cfs := New(backend, Config{
+				Exclusive:                true,
+				AttrTTL:                  time.Hour,
+				EntryTTL:                 time.Hour,
+				NegativeTTL:              time.Hour,
+				DirTTL:                   time.Hour,
+				DisableLookupDirPrefetch: true,
+				ReadaheadBlocks:          -1,
+			})
+			t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+			srcAttr, fh, err := cfs.Create(ctx, inofs.RootIno, "chmod-src", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create chmod-src: %v", err)
+			}
+			_ = fh.Release(ctx)
+
+			done := make(chan error, 1)
+			go func() {
+				done <- cfs.Rename(ctx, inofs.RootIno, "chmod-src", inofs.RootIno, "chmod-dst", 0)
+			}()
+			<-entered
+
+			newMode := uint32(0o600)
+			if _, err := cfs.SetAttr(ctx, srcAttr.Ino, inofs.SetAttrRequest{Mode: &newMode}); err != nil {
+				unblock()
+				t.Fatalf("concurrent SetAttr(Mode): %v", err)
+			}
+			unblock()
+			if err := <-done; err != nil {
+				t.Fatalf("Rename: %v", err)
+			}
+
+			got, err := cfs.Lookup(ctx, inofs.RootIno, "chmod-dst")
+			if err != nil || got.Mode&0o777 != 0o600 {
+				t.Fatalf("Lookup(chmod-dst) after concurrent SetAttr(Mode) = (mode=%#o, err=%v), want 0600", got.Mode&0o777, err)
+			}
+		})
+	})
+}

@@ -1597,6 +1597,533 @@ func TestCacheLookupHitReinternsEvictedInodeViaTryPinIno(t *testing.T) {
 	backend.UnpinIno(102)
 }
 
+func TestCacheActiveWriteSegmentsNonOverlappingL1ReadHits(t *testing.T) {
+	t.Run("non_overlapping_same_block_and_other_block_hit_l1_zero_backend_reads", func(t *testing.T) {
+		ctx := context.Background()
+		const blockSize = 64 * 1024 // 16 x 4 KiB pages per L1 block
+		const fileSize = 3 * blockSize
+
+		backend := newFullCountingFS()
+		cfs := New(backend, Config{
+			Exclusive:       true,
+			AttrTTL:         time.Hour,
+			EntryTTL:        time.Hour,
+			DirTTL:          time.Hour,
+			DataTTL:         time.Hour,
+			BlockSize:       blockSize,
+			MaxDataBytes:    8 * 1024 * 1024,
+			ReadaheadBlocks: -1,
+		})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		attr, fh, err := cfs.Create(ctx, inofs.RootIno, "randrw.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		seed := makePatternPayload(fileSize)
+		seedSz := int64(len(seed))
+		if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seed}}, &seedSz); err != nil {
+			t.Fatalf("seed WriteSegments: %v", err)
+		}
+
+		// Pause an extending non-shrinking WriteSegments writing:
+		//   - page 4 inside block 0: [16KiB, 20KiB)
+		//   - tail append past old EOF: [fileSize, fileSize+4KiB)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enterOnce, relOnce sync.Once
+		unblock := func() { relOnce.Do(func() { close(release) }) }
+		t.Cleanup(unblock)
+		backend.onWriteSegments = func(_ context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64) {
+			enterOnce.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+
+		patchPage4 := bytes.Repeat([]byte{0xEE}, 4096)
+		appendPage := bytes.Repeat([]byte{0xDD}, 4096)
+		newSize := int64(fileSize + 4096)
+		writeDone := make(chan error, 1)
+		go func() {
+			_, werr := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{
+				{Offset: fileSize, Data: appendPage}, // intentionally unsorted to test sorting
+				{Offset: 4 * 4096, Data: patchPage4},
+			}, &newSize)
+			writeDone <- werr
+		}()
+		<-entered
+
+		readsBefore := backend.readAts.Load()
+
+		// 1. Disjoint 4 KiB read inside the SAME 64 KiB block 0 (page 2: [8KiB, 12KiB)) hits L1 (0 RPCs).
+		gotSameBlk := make([]byte, 4096)
+		if n, err := cfs.ReadAt(ctx, attr.Ino, 2*4096, gotSameBlk); err != nil || n != 4096 || !bytes.Equal(gotSameBlk, seed[2*4096:3*4096]) {
+			t.Fatalf("same-block non-overlapping ReadAt: n=%d err=%v", n, err)
+		}
+
+		// 2. Adjacent reads right before [12KiB, 16KiB) and right after [20KiB, 24KiB) the active segment hit L1 (0 RPCs).
+		adjBefore := make([]byte, 4096)
+		if n, err := cfs.ReadAt(ctx, attr.Ino, 3*4096, adjBefore); err != nil || n != 4096 || !bytes.Equal(adjBefore, seed[3*4096:4*4096]) {
+			t.Fatalf("adjacent-before ReadAt: n=%d err=%v", n, err)
+		}
+		adjAfter := make([]byte, 4096)
+		if n, err := cfs.ReadAt(ctx, attr.Ino, 5*4096, adjAfter); err != nil || n != 4096 || !bytes.Equal(adjAfter, seed[5*4096:6*4096]) {
+			t.Fatalf("adjacent-after ReadAt: n=%d err=%v", n, err)
+		}
+
+		// 3. Multi-block non-overlapping read spanning blocks 1 and 2 hits L1 (0 RPCs).
+		crossOff := int64(2*blockSize - 2048)
+		crossBuf := make([]byte, 4096)
+		if n, err := cfs.ReadAt(ctx, attr.Ino, crossOff, crossBuf); err != nil || n != 4096 || !bytes.Equal(crossBuf, seed[crossOff:crossOff+4096]) {
+			t.Fatalf("cross-block non-overlapping ReadAt: n=%d err=%v", n, err)
+		}
+
+		if delta := backend.readAts.Load() - readsBefore; delta != 0 {
+			t.Fatalf("expected 0 backend ReadAt calls for non-overlapping L1 hits during active WriteSegments, got %d", delta)
+		}
+
+		// 4. Overlapping read (exact and 1-byte boundary) MUST bypass L1 to backend and see committed patchPage4.
+		ovExact := make([]byte, 4096)
+		if n, err := cfs.ReadAt(ctx, attr.Ino, 4*4096, ovExact); err != nil || n != 4096 || !bytes.Equal(ovExact, patchPage4) {
+			t.Fatalf("overlapping exact ReadAt: n=%d err=%v", n, err)
+		}
+		ovEdge := make([]byte, 4096)
+		if n, err := cfs.ReadAt(ctx, attr.Ino, 4*4096-1, ovEdge); err != nil || n != 4096 || ovEdge[0] != seed[4*4096-1] || !bytes.Equal(ovEdge[1:], patchPage4[:4095]) {
+			t.Fatalf("overlapping 1-byte-edge ReadAt: n=%d err=%v", n, err)
+		}
+
+		// 5. Read extending past pre-write size MUST bypass L1 to backend and see appendPage.
+		tailRead := make([]byte, 8192)
+		if n, err := cfs.ReadAt(ctx, attr.Ino, fileSize-4096, tailRead); err != nil || n != 8192 ||
+			!bytes.Equal(tailRead[:4096], seed[fileSize-4096:fileSize]) || !bytes.Equal(tailRead[4096:], appendPage) {
+			t.Fatalf("past-prevSize ReadAt: n=%d err=%v", n, err)
+		}
+		if delta := backend.readAts.Load() - readsBefore; delta != 3 {
+			t.Fatalf("expected 3 backend ReadAt calls (exact overlap, edge overlap, past-prevSize), got %d", delta)
+		}
+
+		unblock()
+		if err := <-writeDone; err != nil {
+			t.Fatalf("WriteSegments: %v", err)
+		}
+		backend.onWriteSegments = nil
+
+		// Post-commit readback across the whole file hits L1 with 0 backend reads.
+		want := append(append([]byte(nil), seed...), appendPage...)
+		copy(want[4*4096:5*4096], patchPage4)
+		readsAfter := backend.readAts.Load()
+		gotAll := readAllViaCache(t, ctx, cfs, attr.Ino, newSize, blockSize)
+		if !bytes.Equal(gotAll, want) {
+			t.Fatal("post-commit file content mismatch")
+		}
+		if delta := backend.readAts.Load() - readsAfter; delta != 0 {
+			t.Fatalf("expected 0 backend ReadAt calls after write-through commit, got %d", delta)
+		}
+	})
+
+	t.Run("shrinking_truncating_strictcas_coldattr_and_overlap_bypass_l1", func(t *testing.T) {
+		ctx := context.Background()
+		const blockSize = 4096
+
+		newSeeded := func(t *testing.T) (*fullCountingFS, *FS, inofs.Attr, []byte) {
+			t.Helper()
+			backend := newFullCountingFS()
+			cfs := New(backend, Config{
+				Exclusive:       true,
+				AttrTTL:         time.Hour,
+				EntryTTL:        time.Hour,
+				DirTTL:          time.Hour,
+				DataTTL:         time.Hour,
+				BlockSize:       blockSize,
+				MaxDataBytes:    4 * 1024 * 1024,
+				ReadaheadBlocks: -1,
+			})
+			t.Cleanup(func() { _ = cfs.Stop(ctx) })
+			attr, fh, err := cfs.Create(ctx, inofs.RootIno, "f.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			_ = fh.Release(ctx)
+			seed := makePatternPayload(4 * blockSize)
+			sz := int64(len(seed))
+			a, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seed}}, &sz)
+			if err != nil {
+				t.Fatalf("seed WriteSegments: %v", err)
+			}
+			return backend, cfs, a, seed
+		}
+
+		// Case A: Shrinking WriteSegments (expectedSize < prevSize) bypasses L1 even for non-overlapping block 0.
+		t.Run("shrinking_write_segments", func(t *testing.T) {
+			backend, cfs, attr, _ := newSeeded(t)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var enterOnce, relOnce sync.Once
+			unblock := func() { relOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+			backend.onWriteSegments = func(_ context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64) {
+				enterOnce.Do(func() { close(entered); <-release })
+			}
+			shrinkSz := int64(2 * blockSize)
+			done := make(chan error, 1)
+			go func() {
+				_, werr := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: blockSize, Data: bytes.Repeat([]byte{'S'}, blockSize)}}, &shrinkSz)
+				done <- werr
+			}()
+			<-entered
+			readsBefore := backend.readAts.Load()
+			buf := make([]byte, blockSize)
+			if n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf); err != nil || n != blockSize {
+				t.Fatalf("ReadAt during shrinking WriteSegments: n=%d err=%v", n, err)
+			}
+			if backend.readAts.Load() != readsBefore+1 {
+				t.Fatalf("shrinking WriteSegments must bypass L1: backend ReadAt delta=%d, want 1", backend.readAts.Load()-readsBefore)
+			}
+			unblock()
+			if err := <-done; err != nil {
+				t.Fatalf("WriteSegments: %v", err)
+			}
+		})
+
+		// Case B: Strict CAS WriteSegments bypasses L1 even for non-overlapping block 0.
+		t.Run("strict_cas_write_segments", func(t *testing.T) {
+			backend, cfs, attr, _ := newSeeded(t)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var enterOnce, relOnce sync.Once
+			unblock := func() { relOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+			backend.onWriteSegments = func(_ context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64) {
+				enterOnce.Do(func() { close(entered); <-release })
+			}
+			strictCtx := inofs.WithWriteCAS(ctx, inofs.WriteCASOptions{ExpectedRevision: attr.Revision, Strict: true})
+			done := make(chan error, 1)
+			go func() {
+				_, werr := cfs.WriteSegments(strictCtx, attr.Ino, []inofs.WriteSegment{{Offset: 2 * blockSize, Data: bytes.Repeat([]byte{'C'}, blockSize)}}, nil)
+				done <- werr
+			}()
+			<-entered
+			readsBefore := backend.readAts.Load()
+			buf := make([]byte, blockSize)
+			if n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf); err != nil || n != blockSize {
+				t.Fatalf("ReadAt during strictCAS WriteSegments: n=%d err=%v", n, err)
+			}
+			if backend.readAts.Load() != readsBefore+1 {
+				t.Fatalf("strictCAS WriteSegments must bypass L1: backend ReadAt delta=%d, want 1", backend.readAts.Load()-readsBefore)
+			}
+			unblock()
+			if err := <-done; err != nil {
+				t.Fatalf("strict WriteSegments: %v", err)
+			}
+		})
+
+		// Case C: Cold attrMap (hasPrevAttr == false) forces full-write bypass.
+		t.Run("cold_attr_write_segments", func(t *testing.T) {
+			backend, cfs, attr, _ := newSeeded(t)
+			cfs.meta.invalidateAttr(attr.Ino)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var enterOnce, relOnce sync.Once
+			unblock := func() { relOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+			backend.onWriteSegments = func(_ context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64) {
+				enterOnce.Do(func() { close(entered); <-release })
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, werr := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 2 * blockSize, Data: bytes.Repeat([]byte{'K'}, blockSize)}}, nil)
+				done <- werr
+			}()
+			<-entered
+			readsBefore := backend.readAts.Load()
+			buf := make([]byte, blockSize)
+			if n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf); err != nil || n != blockSize {
+				t.Fatalf("ReadAt during cold-attr WriteSegments: n=%d err=%v", n, err)
+			}
+			if backend.readAts.Load() != readsBefore+1 {
+				t.Fatalf("cold-attr WriteSegments must bypass L1: backend ReadAt delta=%d, want 1", backend.readAts.Load()-readsBefore)
+			}
+			unblock()
+			if err := <-done; err != nil {
+				t.Fatalf("WriteSegments: %v", err)
+			}
+		})
+
+		// Case D: Concurrent SetAttr(Size) bypasses L1 even for block 0.
+		t.Run("setattr_size_active", func(t *testing.T) {
+			mem := inofs.NewMemFS()
+			entered, release := make(chan struct{}), make(chan struct{})
+			var enterOnce, relOnce sync.Once
+			unblock := func() { relOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+			backend := &inflightWriteAttrFS{
+				BaseFS: inofs.BaseFS{Inner: mem},
+				mem:    mem,
+				onBeforeSetAttr: func(_ context.Context, _ uint64, req inofs.SetAttrRequest) {
+					if req.Size != nil {
+						enterOnce.Do(func() { close(entered); <-release })
+					}
+				},
+			}
+			cfs := New(backend, Config{
+				Exclusive:       true,
+				AttrTTL:         time.Hour,
+				EntryTTL:        time.Hour,
+				DirTTL:          time.Hour,
+				DataTTL:         time.Hour,
+				BlockSize:       blockSize,
+				ReadaheadBlocks: -1,
+			})
+			t.Cleanup(func() { _ = cfs.Stop(ctx) })
+			attr, fh, err := cfs.Create(ctx, inofs.RootIno, "trunc.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			_ = fh.Release(ctx)
+			sz4 := int64(4 * blockSize)
+			if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: makePatternPayload(4 * blockSize)}}, &sz4); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			newSz := int64(2 * blockSize)
+			done := make(chan error, 1)
+			go func() {
+				_, serr := cfs.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Size: &newSz})
+				done <- serr
+			}()
+			<-entered
+			readsBefore := backend.readAts.Load()
+			buf := make([]byte, blockSize)
+			if n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf); err != nil || n != blockSize {
+				t.Fatalf("ReadAt during SetAttr(Size): n=%d err=%v", n, err)
+			}
+			if backend.readAts.Load() != readsBefore+1 {
+				t.Fatalf("SetAttr(Size) must bypass L1: backend ReadAt delta=%d, want 1", backend.readAts.Load()-readsBefore)
+			}
+			unblock()
+			if err := <-done; err != nil {
+				t.Fatalf("SetAttr(Size): %v", err)
+			}
+		})
+
+		// Case E: Second concurrent WriteSegments on same inode disables ranged L1 hits.
+		t.Run("second_overlapping_write_segments", func(t *testing.T) {
+			backend, cfs, attr, _ := newSeeded(t)
+			w1Entered, w1Release := make(chan struct{}), make(chan struct{})
+			w2Entered, w2Release := make(chan struct{}), make(chan struct{})
+			var w1Once, w2Once, r1Once, r2Once sync.Once
+			unblock1 := func() { r1Once.Do(func() { close(w1Release) }) }
+			unblock2 := func() { r2Once.Do(func() { close(w2Release) }) }
+			t.Cleanup(func() { unblock1(); unblock2() })
+			backend.onWriteSegments = func(_ context.Context, _ uint64, segs []inofs.WriteSegment, _ *int64) {
+				if len(segs) == 1 && segs[0].Offset == 2*blockSize {
+					w1Once.Do(func() { close(w1Entered); <-w1Release })
+				}
+				if len(segs) == 1 && segs[0].Offset == 3*blockSize {
+					w2Once.Do(func() { close(w2Entered); <-w2Release })
+				}
+			}
+			d1, d2 := make(chan error, 1), make(chan error, 1)
+			go func() {
+				_, werr := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 2 * blockSize, Data: bytes.Repeat([]byte{'1'}, blockSize)}}, nil)
+				d1 <- werr
+			}()
+			<-w1Entered
+
+			// With only W1 active, block 0 hits L1 (0 RPCs).
+			readsBefore := backend.readAts.Load()
+			buf := make([]byte, blockSize)
+			if n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf); err != nil || n != blockSize || backend.readAts.Load() != readsBefore {
+				t.Fatalf("single W1 non-overlapping read failed or missed L1: n=%d err=%v delta=%d", n, err, backend.readAts.Load()-readsBefore)
+			}
+
+			// Start W2 concurrently: now block 0 MUST bypass L1 to backend.
+			go func() {
+				_, werr := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 3 * blockSize, Data: bytes.Repeat([]byte{'2'}, blockSize)}}, nil)
+				d2 <- werr
+			}()
+			<-w2Entered
+			if n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf); err != nil || n != blockSize {
+				t.Fatalf("ReadAt with W1+W2 active: n=%d err=%v", n, err)
+			}
+			if backend.readAts.Load() != readsBefore+1 {
+				t.Fatalf("overlapping W1+W2 must bypass L1: delta=%d, want 1", backend.readAts.Load()-readsBefore)
+			}
+			unblock2()
+			if err := <-d2; err != nil {
+				t.Fatalf("W2: %v", err)
+			}
+			// Even after W2 finishes while W1 is still active, W1's seq is no longer current -> must still bypass L1.
+			if n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf); err != nil || n != blockSize {
+				t.Fatalf("ReadAt after W2 finished with W1 still active: n=%d err=%v", n, err)
+			}
+			if backend.readAts.Load() != readsBefore+2 {
+				t.Fatalf("stale W1 after W2 must bypass L1: delta=%d, want 2", backend.readAts.Load()-readsBefore)
+			}
+			unblock1()
+			if err := <-d1; err != nil {
+				t.Fatalf("W1: %v", err)
+			}
+		})
+	})
+
+	t.Run("l1_miss_during_active_write_falls_back_without_polluting_l1_or_l2", func(t *testing.T) {
+		ctx := context.Background()
+		const blockSize = 4096
+		backend := newFullCountingFS()
+		diskDir := t.TempDir()
+		cfs := New(backend, Config{
+			Exclusive:          true,
+			AttrTTL:            time.Hour,
+			EntryTTL:           time.Hour,
+			DirTTL:             time.Hour,
+			DataTTL:            time.Hour,
+			BlockSize:          blockSize,
+			MaxDataBytes:       4 * 1024 * 1024,
+			DiskCacheDir:       diskDir,
+			DiskCacheMaxBytes:  4 * 1024 * 1024,
+			DiskCacheFreeRatio: -1,
+			ReadaheadBlocks:    -1,
+		})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		attr, fh, err := cfs.Create(ctx, inofs.RootIno, "miss.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		seed := makePatternPayload(3 * blockSize)
+		sz := int64(len(seed))
+		if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seed}}, &sz); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		// Evict block 1 from L1 and clear L2 so block 1 is cold while blocks 0 & 2 stay warm in L1.
+		cfs.data.mu.Lock()
+		if elem, ok := cfs.data.blocks[blockKey{ino: attr.Ino, blockIdx: 1}]; ok {
+			cfs.data.removeElemLocked(elem)
+		}
+		cfs.data.mu.Unlock()
+		cfs.data.invalidateInodeL2(attr.Ino)
+		if files := listDiskBlockFiles(t, diskDir); len(files) != 0 {
+			t.Fatalf("expected 0 L2 files after invalidateInodeL2, got %v", files)
+		}
+
+		entered, release := make(chan struct{}), make(chan struct{})
+		var enterOnce, relOnce sync.Once
+		unblock := func() { relOnce.Do(func() { close(release) }) }
+		t.Cleanup(unblock)
+		backend.onWriteSegments = func(_ context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64) {
+			enterOnce.Do(func() { close(entered); <-release })
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, werr := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 2 * blockSize, Data: bytes.Repeat([]byte{'W'}, blockSize)}}, nil)
+			done <- werr
+		}()
+		<-entered
+
+		readsBefore := backend.readAts.Load()
+		// 1. Single-block miss on disjoint block 1 falls back to backend without polluting L1/L2.
+		got1 := make([]byte, blockSize)
+		if n, err := cfs.ReadAt(ctx, attr.Ino, blockSize, got1); err != nil || n != blockSize || !bytes.Equal(got1, seed[blockSize:2*blockSize]) {
+			t.Fatalf("disjoint miss ReadAt(blk1): n=%d err=%v", n, err)
+		}
+		// 2. Multi-block read [blk0 (hit), blk1 (miss)] falls back cleanly to backend without polluting L1/L2.
+		got01 := make([]byte, 2*blockSize)
+		if n, err := cfs.ReadAt(ctx, attr.Ino, 0, got01); err != nil || n != 2*blockSize || !bytes.Equal(got01, seed[:2*blockSize]) {
+			t.Fatalf("disjoint partial-hit ReadAt(blk0..1): n=%d err=%v", n, err)
+		}
+		if delta := backend.readAts.Load() - readsBefore; delta != 2 {
+			t.Fatalf("expected 2 backend ReadAt calls for misses during active write, got %d", delta)
+		}
+		if cfs.data.hasBlock(attr.Ino, 1) {
+			t.Fatal("L1 miss during active WriteSegments must not populate L1")
+		}
+		if files := listDiskBlockFiles(t, diskDir); len(files) != 0 {
+			t.Fatalf("L1 miss during active WriteSegments must not populate L2, got %v", files)
+		}
+
+		unblock()
+		if err := <-done; err != nil {
+			t.Fatalf("WriteSegments: %v", err)
+		}
+	})
+
+	t.Run("concurrent_readers_do_not_evict_newly_committed_l1_blocks", func(t *testing.T) {
+		ctx := context.Background()
+		const blockSize = 16 * 1024
+		backend := newFullCountingFS()
+		cfs := New(backend, Config{
+			Exclusive:       true,
+			AttrTTL:         time.Hour,
+			EntryTTL:        time.Hour,
+			DirTTL:          time.Hour,
+			DataTTL:         time.Hour,
+			BlockSize:       blockSize,
+			MaxDataBytes:    4 * 1024 * 1024,
+			ReadaheadBlocks: -1,
+		})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		attr, fh, err := cfs.Create(ctx, inofs.RootIno, "race-commit.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		seed := makePatternPayload(2 * blockSize)
+		sz := int64(len(seed))
+		if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seed}}, &sz); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+
+		stopCh := make(chan struct{})
+		errCh := make(chan error, 8)
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				buf := make([]byte, 4096)
+				for {
+					select {
+					case <-stopCh:
+						return
+					default:
+					}
+					n, rerr := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+					if rerr != nil || n != 4096 || !bytes.Equal(buf, seed[:4096]) {
+						errCh <- fmt.Errorf("concurrent non-overlapping ReadAt mismatch: n=%d err=%v", n, rerr)
+						return
+					}
+				}
+			}()
+		}
+
+		// Repeatedly commit disjoint writes to block 1 while readers hammer block 0.
+		for i := range 50 {
+			patch := bytes.Repeat([]byte{byte(i + 1)}, 4096)
+			if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: blockSize, Data: patch}}, nil); err != nil {
+				close(stopCh)
+				wg.Wait()
+				t.Fatalf("WriteSegments iter %d: %v", i, err)
+			}
+		}
+		close(stopCh)
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			t.Fatal(e)
+		}
+		// Block 0 and block 1 must STILL be hot in L1 (never wiped by stale-rev invalidation).
+		if !cfs.data.hasBlock(attr.Ino, 0) || !cfs.data.hasBlock(attr.Ino, 1) {
+			t.Fatalf("expected blocks 0 and 1 to remain hot in L1: blk0=%v blk1=%v",
+				cfs.data.hasBlock(attr.Ino, 0), cfs.data.hasBlock(attr.Ino, 1))
+		}
+	})
+}
+
 /* Benchmarks */
 
 func BenchmarkCacheSequentialReadHit(b *testing.B) {

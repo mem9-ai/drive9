@@ -1340,6 +1340,15 @@ func (w *FS) Recover(ctx context.Context) error {
 		return nil
 	}
 
+	w.mu.Lock()
+	w.deleteOpenAttrLocked(0)
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.deleteOpenAttrLocked(0)
+		w.mu.Unlock()
+	}()
+
 	resolver, hasResolver := inofs.As[inofs.NodeIDResolver](w.Inner)
 	if !hasResolver {
 		w.cfg.Logger.Warn("writeback recovery skipped: inner filesystem does not implement NodeIDResolver",

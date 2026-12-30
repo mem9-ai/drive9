@@ -307,10 +307,15 @@ func (h *toctouHookFS) InternNodeID(ctx context.Context, nodeID string) (uint64,
 
 func newTOCTOUTestWB(t *testing.T, hook *toctouHookFS) *FS {
 	t.Helper()
+	return newTOCTOUTestWBWithExclusive(t, hook, true)
+}
+
+func newTOCTOUTestWBWithExclusive(t *testing.T, hook *toctouHookFS, exclusive bool) *FS {
+	t.Helper()
 	wb, err := New(hook, Config{
 		Policy:              PolicyWriteBack,
 		SyncMode:            SyncStrict,
-		Exclusive:           true,
+		Exclusive:           exclusive,
 		FlushInterval:       time.Hour,
 		StreamingChunkBytes: -1,
 	})
@@ -358,7 +363,7 @@ func TestGetAttrRetriesWhenFlushCompletesDuringInnerGetAttr(t *testing.T) {
 	t.Run("grow_27_to_54", func(t *testing.T) {
 		ctx := context.Background()
 		hook := newToctouHookFS()
-		wb := newTOCTOUTestWB(t, hook)
+		wb := newTOCTOUTestWBWithExclusive(t, hook, false)
 
 		visIno, realIno, f := setupFile27Dirty54(t, ctx, wb, "w1.log")
 
@@ -424,7 +429,7 @@ func TestGetAttrRetriesWhenFlushCompletesDuringInnerGetAttr(t *testing.T) {
 	t.Run("truncate_54_to_10", func(t *testing.T) {
 		ctx := context.Background()
 		hook := newToctouHookFS()
-		wb := newTOCTOUTestWB(t, hook)
+		wb := newTOCTOUTestWBWithExclusive(t, hook, false)
 
 		visIno, realIno, f := setupFile27Dirty54(t, ctx, wb, "trunc.log")
 		if err := f.Fsync(ctx, false); err != nil {
@@ -630,210 +635,219 @@ func TestLookupRetriesWhenFlushCompletesDuringInnerLookup(t *testing.T) {
 }
 
 func TestReadDirRefreshesAttrWhenFlushCompletesDuringInnerReadDir(t *testing.T) {
-	t.Run("ReadDir", func(t *testing.T) {
-		ctx := context.Background()
-		hook := newToctouHookFS()
-		wb := newTOCTOUTestWB(t, hook)
-
-		visIno, realIno, f := setupFile27Dirty54(t, ctx, wb, "w1.log")
-
-		// Create a second clean file whose attr must NOT trigger any extra GetAttr RPC.
-		uAttr, uf, err := wb.Create(ctx, inofs.RootIno, "untouched.log", 0o644, uint32(os.O_RDWR|os.O_CREATE))
-		if err != nil {
-			t.Fatalf("create untouched.log: %v", err)
+	for _, exclusive := range []bool{false, true} {
+		mode := "shared"
+		wantGetAttr := 1
+		if exclusive {
+			mode = "exclusive"
+			wantGetAttr = 0
 		}
-		t.Cleanup(func() { _ = uf.Release(ctx) })
-		if _, err := uf.WriteAt(ctx, 0, []byte("0123456789")); err != nil {
-			t.Fatalf("write untouched.log: %v", err)
-		}
-		if err := uf.Fsync(ctx, false); err != nil {
-			t.Fatalf("fsync untouched.log: %v", err)
-		}
-		untouchedRealIno := resolveBackendIno(wb, uAttr.Ino)
 
-		staleSnapshotted := make(chan struct{})
-		flushCompleted := make(chan struct{})
+		t.Run("ReadDir_"+mode, func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			wb := newTOCTOUTestWBWithExclusive(t, hook, exclusive)
 
-		hook.mu.Lock()
-		hook.getAttrCalls[realIno] = 0
-		hook.getAttrCalls[untouchedRealIno] = 0
-		hook.onReadDir = func(ctx context.Context, ino uint64, callNum int, base func() ([]inofs.DirEntry, error)) ([]inofs.DirEntry, error) {
-			if callNum != 1 {
-				return base()
-			}
-			staleEntries, err := base()
+			visIno, realIno, f := setupFile27Dirty54(t, ctx, wb, "w1.log")
+
+			// Create a second clean file whose attr must NOT trigger any extra GetAttr RPC.
+			uAttr, uf, err := wb.Create(ctx, inofs.RootIno, "untouched.log", 0o644, uint32(os.O_RDWR|os.O_CREATE))
 			if err != nil {
-				return nil, err
+				t.Fatalf("create untouched.log: %v", err)
 			}
-			close(staleSnapshotted)
-			<-flushCompleted
-			return staleEntries, nil
-		}
-		hook.mu.Unlock()
-
-		type rdRes struct {
-			entries []inofs.DirEntry
-			err     error
-		}
-		resCh := make(chan rdRes, 1)
-		go func() {
-			entries, err := wb.ReadDir(ctx, inofs.RootIno)
-			resCh <- rdRes{entries: entries, err: err}
-		}()
-
-		<-staleSnapshotted
-		if err := f.Fsync(ctx, false); err != nil {
-			t.Fatalf("fsync2: %v", err)
-		}
-		wb.mu.Lock()
-		_, stillInMap := wb.inodes[realIno]
-		wb.mu.Unlock()
-		if stillInMap {
-			t.Fatalf("expected w.inodes[%d] deleted after Fsync", realIno)
-		}
-		close(flushCompleted)
-
-		res := <-resCh
-		if res.err != nil {
-			t.Fatalf("ReadDir returned error: %v", res.err)
-		}
-		byName := make(map[string]inofs.DirEntry, len(res.entries))
-		for _, e := range res.entries {
-			byName[e.Name] = e
-		}
-		w1Entry, ok := byName["w1.log"]
-		if !ok || w1Entry.Attr == nil {
-			t.Fatalf("missing w1.log entry or nil attr: %+v", w1Entry)
-		}
-		if w1Entry.Ino != visIno || w1Entry.Attr.Ino != visIno {
-			t.Fatalf("w1.log ino mismatch: entry=%d attr=%d want=%d", w1Entry.Ino, w1Entry.Attr.Ino, visIno)
-		}
-		if w1Entry.Attr.Size != 54 {
-			t.Fatalf("ReadDir returned stale w1.log Size=%d, want 54", w1Entry.Attr.Size)
-		}
-		uEntry, ok := byName["untouched.log"]
-		if !ok || uEntry.Attr == nil || uEntry.Attr.Size != 10 {
-			t.Fatalf("untouched.log mismatch: %+v", uEntry)
-		}
-		if got := hook.getAttrCount(realIno); got != 1 {
-			t.Fatalf("Inner.GetAttr calls for flushed w1.log = %d, want 1", got)
-		}
-		if got := hook.getAttrCount(untouchedRealIno); got != 0 {
-			t.Fatalf("Inner.GetAttr calls for clean untouched.log = %d, want 0", got)
-		}
-	})
-
-	t.Run("ReadDirPage", func(t *testing.T) {
-		ctx := context.Background()
-		hook := newToctouHookFS()
-		hook.pinOnReadLookup.Store(true)
-		wb := newTOCTOUTestWB(t, hook)
-
-		visIno, realIno, f := setupFile27Dirty54(t, ctx, wb, "w1.log")
-
-		uAttr, uf, err := wb.Create(ctx, inofs.RootIno, "untouched.log", 0o644, uint32(os.O_RDWR|os.O_CREATE))
-		if err != nil {
-			t.Fatalf("create untouched.log: %v", err)
-		}
-		if _, err := uf.WriteAt(ctx, 0, []byte("0123456789")); err != nil {
-			t.Fatalf("write untouched.log: %v", err)
-		}
-		if err := uf.Fsync(ctx, false); err != nil {
-			t.Fatalf("fsync untouched.log: %v", err)
-		}
-		untouchedRealIno := resolveBackendIno(wb, uAttr.Ino)
-
-		staleSnapshotted := make(chan struct{})
-		flushCompleted := make(chan struct{})
-
-		hook.mu.Lock()
-		hook.getAttrCalls[realIno] = 0
-		hook.getAttrCalls[untouchedRealIno] = 0
-		hook.onReadDirPage = func(ctx context.Context, ino uint64, cursor string, limit int, callNum int, base func() (inofs.DirPage, error)) (inofs.DirPage, error) {
-			if callNum != 1 {
-				return base()
+			t.Cleanup(func() { _ = uf.Release(ctx) })
+			if _, err := uf.WriteAt(ctx, 0, []byte("0123456789")); err != nil {
+				t.Fatalf("write untouched.log: %v", err)
 			}
-			stalePage, err := base()
+			if err := uf.Fsync(ctx, false); err != nil {
+				t.Fatalf("fsync untouched.log: %v", err)
+			}
+			untouchedRealIno := resolveBackendIno(wb, uAttr.Ino)
+
+			staleSnapshotted := make(chan struct{})
+			flushCompleted := make(chan struct{})
+
+			hook.mu.Lock()
+			hook.getAttrCalls[realIno] = 0
+			hook.getAttrCalls[untouchedRealIno] = 0
+			hook.onReadDir = func(ctx context.Context, ino uint64, callNum int, base func() ([]inofs.DirEntry, error)) ([]inofs.DirEntry, error) {
+				if callNum != 1 {
+					return base()
+				}
+				staleEntries, err := base()
+				if err != nil {
+					return nil, err
+				}
+				close(staleSnapshotted)
+				<-flushCompleted
+				return staleEntries, nil
+			}
+			hook.mu.Unlock()
+
+			type rdRes struct {
+				entries []inofs.DirEntry
+				err     error
+			}
+			resCh := make(chan rdRes, 1)
+			go func() {
+				entries, err := wb.ReadDir(ctx, inofs.RootIno)
+				resCh <- rdRes{entries: entries, err: err}
+			}()
+
+			<-staleSnapshotted
+			if err := f.Fsync(ctx, false); err != nil {
+				t.Fatalf("fsync2: %v", err)
+			}
+			wb.mu.Lock()
+			_, stillInMap := wb.inodes[realIno]
+			wb.mu.Unlock()
+			if stillInMap {
+				t.Fatalf("expected w.inodes[%d] deleted after Fsync", realIno)
+			}
+			close(flushCompleted)
+
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("ReadDir returned error: %v", res.err)
+			}
+			byName := make(map[string]inofs.DirEntry, len(res.entries))
+			for _, e := range res.entries {
+				byName[e.Name] = e
+			}
+			w1Entry, ok := byName["w1.log"]
+			if !ok || w1Entry.Attr == nil {
+				t.Fatalf("missing w1.log entry or nil attr: %+v", w1Entry)
+			}
+			if w1Entry.Ino != visIno || w1Entry.Attr.Ino != visIno {
+				t.Fatalf("w1.log ino mismatch: entry=%d attr=%d want=%d", w1Entry.Ino, w1Entry.Attr.Ino, visIno)
+			}
+			if w1Entry.Attr.Size != 54 {
+				t.Fatalf("ReadDir returned stale w1.log Size=%d, want 54", w1Entry.Attr.Size)
+			}
+			uEntry, ok := byName["untouched.log"]
+			if !ok || uEntry.Attr == nil || uEntry.Attr.Size != 10 {
+				t.Fatalf("untouched.log mismatch: %+v", uEntry)
+			}
+			if got := hook.getAttrCount(realIno); got != wantGetAttr {
+				t.Fatalf("Inner.GetAttr calls for flushed w1.log = %d, want %d", got, wantGetAttr)
+			}
+			if got := hook.getAttrCount(untouchedRealIno); got != 0 {
+				t.Fatalf("Inner.GetAttr calls for clean untouched.log = %d, want 0", got)
+			}
+		})
+
+		t.Run("ReadDirPage_"+mode, func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			hook.pinOnReadLookup.Store(true)
+			wb := newTOCTOUTestWBWithExclusive(t, hook, exclusive)
+
+			visIno, realIno, f := setupFile27Dirty54(t, ctx, wb, "w1.log")
+
+			uAttr, uf, err := wb.Create(ctx, inofs.RootIno, "untouched.log", 0o644, uint32(os.O_RDWR|os.O_CREATE))
 			if err != nil {
-				return inofs.DirPage{}, err
+				t.Fatalf("create untouched.log: %v", err)
 			}
-			close(staleSnapshotted)
-			<-flushCompleted
-			return stalePage, nil
-		}
-		hook.mu.Unlock()
+			if _, err := uf.WriteAt(ctx, 0, []byte("0123456789")); err != nil {
+				t.Fatalf("write untouched.log: %v", err)
+			}
+			if err := uf.Fsync(ctx, false); err != nil {
+				t.Fatalf("fsync untouched.log: %v", err)
+			}
+			untouchedRealIno := resolveBackendIno(wb, uAttr.Ino)
 
-		outerReceipt := inofs.NewLookupPinReceipt()
-		pageCtx := inofs.WithLookupPin(ctx, outerReceipt)
+			staleSnapshotted := make(chan struct{})
+			flushCompleted := make(chan struct{})
 
-		type pageRes struct {
-			page inofs.DirPage
-			err  error
-		}
-		resCh := make(chan pageRes, 1)
-		go func() {
-			pg, err := wb.ReadDirPage(pageCtx, inofs.RootIno, "", 100)
-			resCh <- pageRes{page: pg, err: err}
-		}()
+			hook.mu.Lock()
+			hook.getAttrCalls[realIno] = 0
+			hook.getAttrCalls[untouchedRealIno] = 0
+			hook.onReadDirPage = func(ctx context.Context, ino uint64, cursor string, limit int, callNum int, base func() (inofs.DirPage, error)) (inofs.DirPage, error) {
+				if callNum != 1 {
+					return base()
+				}
+				stalePage, err := base()
+				if err != nil {
+					return inofs.DirPage{}, err
+				}
+				close(staleSnapshotted)
+				<-flushCompleted
+				return stalePage, nil
+			}
+			hook.mu.Unlock()
 
-		<-staleSnapshotted
-		if err := f.Fsync(ctx, false); err != nil {
-			t.Fatalf("fsync2: %v", err)
-		}
-		wb.mu.Lock()
-		_, stillInMap := wb.inodes[realIno]
-		wb.mu.Unlock()
-		if stillInMap {
-			t.Fatalf("expected w.inodes[%d] deleted after Fsync", realIno)
-		}
-		close(flushCompleted)
+			outerReceipt := inofs.NewLookupPinReceipt()
+			pageCtx := inofs.WithLookupPin(ctx, outerReceipt)
 
-		res := <-resCh
-		if res.err != nil {
-			t.Fatalf("ReadDirPage returned error: %v", res.err)
-		}
-		byName := make(map[string]inofs.DirEntry, len(res.page.Entries))
-		for _, e := range res.page.Entries {
-			byName[e.Name] = e
-		}
-		w1Entry, ok := byName["w1.log"]
-		if !ok || w1Entry.Attr == nil {
-			t.Fatalf("missing w1.log entry or nil attr: %+v", w1Entry)
-		}
-		if w1Entry.Ino != visIno || w1Entry.Attr.Ino != visIno {
-			t.Fatalf("w1.log ino mismatch: entry=%d attr=%d want=%d", w1Entry.Ino, w1Entry.Attr.Ino, visIno)
-		}
-		if w1Entry.Attr.Size != 54 {
-			t.Fatalf("ReadDirPage returned stale w1.log Size=%d, want 54", w1Entry.Attr.Size)
-		}
-		uEntry, ok := byName["untouched.log"]
-		if !ok || uEntry.Attr == nil || uEntry.Attr.Size != 10 {
-			t.Fatalf("untouched.log mismatch: %+v", uEntry)
-		}
-		if got := hook.getAttrCount(realIno); got != 1 {
-			t.Fatalf("Inner.GetAttr calls for flushed w1.log = %d, want 1", got)
-		}
-		if got := hook.getAttrCount(untouchedRealIno); got != 0 {
-			t.Fatalf("Inner.GetAttr calls for clean untouched.log = %d, want 0", got)
-		}
+			type pageRes struct {
+				page inofs.DirPage
+				err  error
+			}
+			resCh := make(chan pageRes, 1)
+			go func() {
+				pg, err := wb.ReadDirPage(pageCtx, inofs.RootIno, "", 100)
+				resCh <- pageRes{page: pg, err: err}
+			}()
 
-		// Release all pins and open handles and verify zero leaked pins on Inner.
-		outerReceipt.ReleaseAll(wb)
-		_ = f.Release(ctx)
-		_ = uf.Release(ctx)
-		if pins := hook.pinCount(realIno); pins != 0 {
-			t.Fatalf("inner pin leak on w1.log: pinCount(%d) = %d, want 0", realIno, pins)
-		}
-		if pins := hook.pinCount(untouchedRealIno); pins != 0 {
-			t.Fatalf("inner pin leak on untouched.log: pinCount(%d) = %d, want 0", untouchedRealIno, pins)
-		}
-	})
+			<-staleSnapshotted
+			if err := f.Fsync(ctx, false); err != nil {
+				t.Fatalf("fsync2: %v", err)
+			}
+			wb.mu.Lock()
+			_, stillInMap := wb.inodes[realIno]
+			wb.mu.Unlock()
+			if stillInMap {
+				t.Fatalf("expected w.inodes[%d] deleted after Fsync", realIno)
+			}
+			close(flushCompleted)
+
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("ReadDirPage returned error: %v", res.err)
+			}
+			byName := make(map[string]inofs.DirEntry, len(res.page.Entries))
+			for _, e := range res.page.Entries {
+				byName[e.Name] = e
+			}
+			w1Entry, ok := byName["w1.log"]
+			if !ok || w1Entry.Attr == nil {
+				t.Fatalf("missing w1.log entry or nil attr: %+v", w1Entry)
+			}
+			if w1Entry.Ino != visIno || w1Entry.Attr.Ino != visIno {
+				t.Fatalf("w1.log ino mismatch: entry=%d attr=%d want=%d", w1Entry.Ino, w1Entry.Attr.Ino, visIno)
+			}
+			if w1Entry.Attr.Size != 54 {
+				t.Fatalf("ReadDirPage returned stale w1.log Size=%d, want 54", w1Entry.Attr.Size)
+			}
+			uEntry, ok := byName["untouched.log"]
+			if !ok || uEntry.Attr == nil || uEntry.Attr.Size != 10 {
+				t.Fatalf("untouched.log mismatch: %+v", uEntry)
+			}
+			if got := hook.getAttrCount(realIno); got != wantGetAttr {
+				t.Fatalf("Inner.GetAttr calls for flushed w1.log = %d, want %d", got, wantGetAttr)
+			}
+			if got := hook.getAttrCount(untouchedRealIno); got != 0 {
+				t.Fatalf("Inner.GetAttr calls for clean untouched.log = %d, want 0", got)
+			}
+
+			// Release all pins and open handles and verify zero leaked pins on Inner.
+			outerReceipt.ReleaseAll(wb)
+			_ = f.Release(ctx)
+			_ = uf.Release(ctx)
+			if pins := hook.pinCount(realIno); pins != 0 {
+				t.Fatalf("inner pin leak on w1.log: pinCount(%d) = %d, want 0", realIno, pins)
+			}
+			if pins := hook.pinCount(untouchedRealIno); pins != 0 {
+				t.Fatalf("inner pin leak on untouched.log: pinCount(%d) = %d, want 0", untouchedRealIno, pins)
+			}
+		})
+	}
 
 	t.Run("ReadDirPage_OmitNotFoundAndFallbackNilOnError", func(t *testing.T) {
 		ctx := context.Background()
 		hook := newToctouHookFS()
 		hook.pinOnReadLookup.Store(true)
-		wb := newTOCTOUTestWB(t, hook)
+		wb := newTOCTOUTestWBWithExclusive(t, hook, false)
 
 		goneVis, goneReal, goneFile := setupFile27Dirty54(t, ctx, wb, "gone.log")
 		errVis, errReal, errFile := setupFile27Dirty54(t, ctx, wb, "err.log")
@@ -1035,6 +1049,11 @@ func TestCopyFileRangePartialErrorRecordsFlushCommit(t *testing.T) {
 			if err := df.Fsync(ctx, false); err != nil {
 				t.Fatalf("fsync dst: %v", err)
 			}
+			// Release dst handle so Exclusive openAttr is cold and concurrent
+			// GetAttr enters Inner.GetAttr to exercise the TOCTOU retry path.
+			if err := df.Release(ctx); err != nil {
+				t.Fatalf("release dst: %v", err)
+			}
 
 			dstVis := dstAttr.Ino
 			dstReal := resolveBackendIno(wb, dstVis)
@@ -1112,39 +1131,56 @@ func TestCopyFileRangePartialErrorRecordsFlushCommit(t *testing.T) {
 }
 
 func TestGetAttrRetryExhaustionReturnsErrAgain(t *testing.T) {
-	ctx := context.Background()
-	hook := newToctouHookFS()
-	wb := newTOCTOUTestWB(t, hook)
-
-	visIno, realIno, _ := setupFile27Dirty54(t, ctx, wb, "exhaust_getattr.log")
-
-	hook.mu.Lock()
-	hook.getAttrCalls[realIno] = 0
-	hook.onGetAttr = func(ctx context.Context, ino uint64, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
-		if ino != realIno {
-			return base()
+	for _, exclusive := range []bool{false, true} {
+		mode := "shared"
+		if exclusive {
+			mode = "exclusive_cold"
 		}
-		staleAttr, err := base()
-		if err != nil {
-			return inofs.Attr{}, err
-		}
-		// Simulate a flush commit completing during every Inner.GetAttr attempt.
-		wb.mu.Lock()
-		wb.recordInodeFlushCommitLocked(realIno)
-		wb.mu.Unlock()
-		return staleAttr, nil
-	}
-	hook.mu.Unlock()
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			wb := newTOCTOUTestWBWithExclusive(t, hook, exclusive)
 
-	attr, err := wb.GetAttr(ctx, visIno)
-	if !errors.Is(err, inofs.ErrAgain) {
-		t.Fatalf("GetAttr exhaustion err = %v (attr=%+v), want ErrAgain", err, attr)
-	}
-	if attr.Size != 0 {
-		t.Fatalf("GetAttr exhaustion returned non-zero attr size %d, want 0", attr.Size)
-	}
-	if got := hook.getAttrCount(realIno); got != maxFlushAttrRetries {
-		t.Fatalf("Inner.GetAttr calls = %d, want %d", got, maxFlushAttrRetries)
+			visIno, realIno, f := setupFile27Dirty54(t, ctx, wb, "exhaust_getattr.log")
+			if exclusive {
+				// Flush & close so openAttr is evicted and GetAttr reaches Inner.GetAttr.
+				if err := f.Fsync(ctx, false); err != nil {
+					t.Fatalf("fsync: %v", err)
+				}
+				if err := f.Release(ctx); err != nil {
+					t.Fatalf("release: %v", err)
+				}
+			}
+
+			hook.mu.Lock()
+			hook.getAttrCalls[realIno] = 0
+			hook.onGetAttr = func(ctx context.Context, ino uint64, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+				if ino != realIno {
+					return base()
+				}
+				staleAttr, err := base()
+				if err != nil {
+					return inofs.Attr{}, err
+				}
+				// Simulate a flush commit completing during every Inner.GetAttr attempt.
+				wb.mu.Lock()
+				wb.recordInodeFlushCommitLocked(realIno)
+				wb.mu.Unlock()
+				return staleAttr, nil
+			}
+			hook.mu.Unlock()
+
+			attr, err := wb.GetAttr(ctx, visIno)
+			if !errors.Is(err, inofs.ErrAgain) {
+				t.Fatalf("GetAttr exhaustion err = %v (attr=%+v), want ErrAgain", err, attr)
+			}
+			if attr.Size != 0 {
+				t.Fatalf("GetAttr exhaustion returned non-zero attr size %d, want 0", attr.Size)
+			}
+			if got := hook.getAttrCount(realIno); got != maxFlushAttrRetries {
+				t.Fatalf("Inner.GetAttr calls = %d, want %d", got, maxFlushAttrRetries)
+			}
+		})
 	}
 }
 
@@ -2349,6 +2385,384 @@ func TestDrainWaitsForBackgroundSpillRelease(t *testing.T) {
 		close(release)
 		if err := <-done; err != nil || wb.SpilledBytes() != 0 {
 			t.Fatalf("drain = %v, spilled bytes = %d", err, wb.SpilledBytes())
+		}
+	})
+}
+
+func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T) {
+	t.Run("zero_getattr_during_active_writes_flushes_and_base_rev_capture", func(t *testing.T) {
+		ctx := context.Background()
+		hook := newToctouHookFS()
+		cacheDir := t.TempDir()
+		wb, err := New(hook, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncStrict,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: 4096,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start wb: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		attr0, f, err := wb.Create(ctx, inofs.RootIno, "hot-write.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+
+		// Pause WriteSegments mid-flight to verify GetAttr serves from openAttr + overlay
+		// with zero Inner.GetAttr calls while a remote flush is active.
+		writeEntered := make(chan struct{})
+		releaseWrite := make(chan struct{})
+		var enterOnce, releaseOnce sync.Once
+		unblockWrite := func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+		t.Cleanup(unblockWrite)
+
+		hook.mu.Lock()
+		hook.onWriteSegments = func(ctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+			enterOnce.Do(func() { close(writeEntered) })
+			<-releaseWrite
+			return base()
+		}
+		hook.mu.Unlock()
+
+		// Write 4 KiB to trigger streaming materialization + WriteSegments.
+		chunk1 := bytes.Repeat([]byte{'A'}, 4096)
+		if _, err := f.WriteAt(ctx, 0, chunk1); err != nil {
+			t.Fatalf("write chunk1: %v", err)
+		}
+		select {
+		case <-writeEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for streaming WriteSegments")
+		}
+		realIno := resolveBackendIno(wb, attr0.Ino)
+
+		// Write a second 4 KiB chunk while chunk1 is in-flight, and call GetAttr repeatedly.
+		chunk2 := bytes.Repeat([]byte{'B'}, 4096)
+		if _, err := f.WriteAt(ctx, 4096, chunk2); err != nil {
+			t.Fatalf("write chunk2: %v", err)
+		}
+		for i := range 5 {
+			ga, gerr := wb.GetAttr(ctx, attr0.Ino)
+			if gerr != nil {
+				t.Fatalf("in-flight GetAttr #%d: %v", i, gerr)
+			}
+			if ga.Size != 8192 {
+				t.Fatalf("in-flight GetAttr #%d size = %d, want 8192", i, ga.Size)
+			}
+		}
+		if got := hook.getAttrCount(realIno); got != 0 {
+			t.Fatalf("Inner.GetAttr calls during in-flight streaming = %d, want 0", got)
+		}
+
+		// Finish streaming & flush so w.inodes[realIno] is deleted while f stays open.
+		unblockWrite()
+		if err := f.Fsync(ctx, false); err != nil {
+			t.Fatalf("fsync: %v", err)
+		}
+		wb.mu.Lock()
+		_, dirtyExists := wb.inodes[realIno]
+		cachedAttr, hasOpenAttr := wb.openAttr[realIno]
+		wb.mu.Unlock()
+		if dirtyExists {
+			t.Fatalf("expected w.inodes[%d] deleted after Fsync", realIno)
+		}
+		if !hasOpenAttr || cachedAttr.Size != 8192 || cachedAttr.Revision <= 0 {
+			t.Fatalf("openAttr after Fsync = (%+v, ok=%v), want Size=8192 Revision>0", cachedAttr, hasOpenAttr)
+		}
+
+		// Subsequent WriteAt must capture baseRevision from openAttr (0 Inner.GetAttr calls),
+		// and subsequent Flush WAL must carry that exact BaseRevision.
+		if _, err := f.WriteAt(ctx, 8192, []byte("tail")); err != nil {
+			t.Fatalf("post-flush WriteAt: %v", err)
+		}
+		ga, err := wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Size != 8196 {
+			t.Fatalf("post-flush GetAttr = (%+v, %v), want Size=8196", ga, err)
+		}
+		if got := hook.getAttrCount(realIno); got != 0 {
+			t.Fatalf("Inner.GetAttr calls after post-flush WriteAt+GetAttr = %d, want 0", got)
+		}
+		wb.mu.Lock()
+		buf := wb.inodes[realIno]
+		gotBaseRev := buf.baseRevision
+		gotBaseSize := buf.baseSize
+		wb.mu.Unlock()
+		if gotBaseRev != cachedAttr.Revision || gotBaseSize != 8192 {
+			t.Fatalf("captured baseRev/baseSize = (%d, %d), want (%d, 8192)", gotBaseRev, gotBaseSize, cachedAttr.Revision)
+		}
+
+		// WithBypassCache must still reach Inner.GetAttr.
+		if _, err := wb.GetAttr(inofs.WithBypassCache(ctx), attr0.Ino); err != nil {
+			t.Fatalf("bypass GetAttr: %v", err)
+		}
+		if got := hook.getAttrCount(realIno); got != 1 {
+			t.Fatalf("Inner.GetAttr calls after WithBypassCache = %d, want 1", got)
+		}
+
+		// Closing after flushing must evict openAttr so closed inodes never leak or go stale.
+		if err := f.Fsync(ctx, false); err != nil {
+			t.Fatalf("final fsync: %v", err)
+		}
+		if err := f.Release(ctx); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+		wb.mu.Lock()
+		_, leaked := wb.openAttr[realIno]
+		wb.mu.Unlock()
+		if leaked {
+			t.Fatalf("openAttr[%d] leaked after final Release on clean inode", realIno)
+		}
+	})
+
+	t.Run("shared_mode_never_short_circuits_open_attr", func(t *testing.T) {
+		ctx := context.Background()
+		hook := newToctouHookFS()
+		wb, err := New(hook, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncStrict,
+			Exclusive:           false,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+			CacheDir:            t.TempDir(),
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		attr0, f, err := wb.Create(ctx, inofs.RootIno, "shared.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		t.Cleanup(func() { _ = f.Release(ctx) })
+		if _, err := f.WriteAt(ctx, 0, []byte("hello")); err != nil {
+			t.Fatalf("write1: %v", err)
+		}
+		if err := f.Fsync(ctx, false); err != nil {
+			t.Fatalf("fsync1: %v", err)
+		}
+		realIno := resolveBackendIno(wb, attr0.Ino)
+
+		hook.mu.Lock()
+		hook.getAttrCalls[realIno] = 0
+		hook.mu.Unlock()
+
+		if _, err := wb.GetAttr(ctx, attr0.Ino); err != nil {
+			t.Fatalf("GetAttr: %v", err)
+		}
+		if got := hook.getAttrCount(realIno); got != 1 {
+			t.Fatalf("shared GetAttr calls = %d, want 1", got)
+		}
+		// WriteAt after clean flush must also call Inner.GetAttr for baseRevision in shared mode.
+		if _, err := f.WriteAt(ctx, 5, []byte("world")); err != nil {
+			t.Fatalf("write2: %v", err)
+		}
+		if got := hook.getAttrCount(realIno); got != 2 {
+			t.Fatalf("shared WriteAt baseRev GetAttr calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("invalidations_on_link_unlink_rename_fallocate_copy_otrunc_and_flush_error", func(t *testing.T) {
+		ctx := context.Background()
+		hook := newToctouHookFS()
+		wb := newTOCTOUTestWB(t, hook)
+
+		attr0, f, err := wb.Create(ctx, inofs.RootIno, "mut.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		t.Cleanup(func() { _ = f.Release(ctx) })
+		if _, err := f.WriteAt(ctx, 0, []byte("0123456789")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := f.Fsync(ctx, false); err != nil {
+			t.Fatalf("fsync: %v", err)
+		}
+		realIno := resolveBackendIno(wb, attr0.Ino)
+
+		// 1. Link invalidates openAttr -> GetAttr observes Nlink=2.
+		if _, err := wb.Link(ctx, attr0.Ino, inofs.RootIno, "mut-link.bin"); err != nil {
+			t.Fatalf("Link: %v", err)
+		}
+		ga, err := wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Nlink != 2 {
+			t.Fatalf("GetAttr after Link = (%+v, %v), want Nlink=2", ga, err)
+		}
+
+		// 2. Unlink hardlink invalidates openAttr -> GetAttr observes Nlink=1.
+		if err := wb.Unlink(ctx, inofs.RootIno, "mut-link.bin"); err != nil {
+			t.Fatalf("Unlink hardlink: %v", err)
+		}
+		ga, err = wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Nlink != 1 {
+			t.Fatalf("GetAttr after Unlink = (%+v, %v), want Nlink=1", ga, err)
+		}
+
+		// 3. Fallocate invalidates openAttr -> GetAttr observes extended Size=64.
+		if err := wb.Fallocate(ctx, attr0.Ino, 0, 64, 0); err != nil {
+			t.Fatalf("Fallocate: %v", err)
+		}
+		ga, err = wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Size != 64 {
+			t.Fatalf("GetAttr after Fallocate = (%+v, %v), want Size=64", ga, err)
+		}
+
+		// 4. CopyFileRange invalidates openAttr -> GetAttr observes updated Size=100.
+		srcAttr, sf, err := wb.Create(ctx, inofs.RootIno, "cfr-src.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create src: %v", err)
+		}
+		t.Cleanup(func() { _ = sf.Release(ctx) })
+		if _, err := sf.WriteAt(ctx, 0, bytes.Repeat([]byte{'X'}, 36)); err != nil {
+			t.Fatalf("write src: %v", err)
+		}
+		if err := sf.Fsync(ctx, false); err != nil {
+			t.Fatalf("fsync src: %v", err)
+		}
+		if _, err := wb.CopyFileRange(ctx, srcAttr.Ino, 0, attr0.Ino, 64, 36); err != nil {
+			t.Fatalf("CopyFileRange: %v", err)
+		}
+		ga, err = wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Size != 100 {
+			t.Fatalf("GetAttr after CopyFileRange = (%+v, %v), want Size=100", ga, err)
+		}
+
+		// 5. Open(O_TRUNC) invalidates openAttr -> GetAttr observes Size=0.
+		tf, err := wb.Open(ctx, attr0.Ino, uint32(os.O_RDWR|os.O_TRUNC))
+		if err != nil {
+			t.Fatalf("Open(O_TRUNC): %v", err)
+		}
+		_ = tf.Release(ctx)
+		ga, err = wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Size != 0 {
+			t.Fatalf("GetAttr after Open(O_TRUNC) = (%+v, %v), want Size=0", ga, err)
+		}
+
+		// 6. Failed flush invalidates openAttr.
+		if _, err := f.WriteAt(ctx, 0, []byte("fail-flush")); err != nil {
+			t.Fatalf("write before failed flush: %v", err)
+		}
+		flushErr := errors.New("simulated WriteSegments error")
+		hook.mu.Lock()
+		hook.onWriteSegments = func(_ context.Context, ino uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+			if ino == realIno {
+				return inofs.Attr{}, flushErr
+			}
+			return base()
+		}
+		hook.mu.Unlock()
+		if err := f.Fsync(ctx, false); !errors.Is(err, flushErr) {
+			t.Fatalf("Fsync error = %v, want %v", err, flushErr)
+		}
+		wb.mu.Lock()
+		_, cachedAfterErr := wb.openAttr[realIno]
+		wb.mu.Unlock()
+		if cachedAfterErr {
+			t.Fatalf("openAttr[%d] was not invalidated after failed flush", realIno)
+		}
+		hook.mu.Lock()
+		hook.onWriteSegments = nil
+		hook.mu.Unlock()
+		if err := f.Fsync(ctx, false); err != nil {
+			t.Fatalf("retry Fsync: %v", err)
+		}
+
+		// 7. Rename overwriting a hardlinked open file invalidates openAttr -> Nlink drops 2 -> 1;
+		//    overwriting the last link invalidates openAttr -> MemFS returns ErrNotFound instead of stale openAttr.
+		if _, err := wb.Link(ctx, attr0.Ino, inofs.RootIno, "mut-keep.bin"); err != nil {
+			t.Fatalf("Link mut-keep.bin: %v", err)
+		}
+		ga, err = wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Nlink != 2 {
+			t.Fatalf("GetAttr after Link mut-keep.bin = (%+v, %v), want Nlink=2", ga, err)
+		}
+		if err := wb.Rename(ctx, inofs.RootIno, "cfr-src.bin", inofs.RootIno, "mut.bin", 0); err != nil {
+			t.Fatalf("Rename overwrite: %v", err)
+		}
+		wb.mu.Lock()
+		_, cachedAfterRename := wb.openAttr[realIno]
+		wb.mu.Unlock()
+		if cachedAfterRename {
+			t.Fatalf("openAttr[%d] was not cleared on Rename", realIno)
+		}
+		ga, err = wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Nlink != 1 {
+			t.Fatalf("GetAttr after overwriting Rename of hardlinked file = (%+v, %v), want Nlink=1", ga, err)
+		}
+		if err := wb.Rename(ctx, inofs.RootIno, "mut.bin", inofs.RootIno, "mut-keep.bin", 0); err != nil {
+			t.Fatalf("Rename overwrite final link: %v", err)
+		}
+		if _, err := wb.GetAttr(ctx, attr0.Ino); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("GetAttr after final-link overwriting Rename = %v, want ErrNotFound", err)
+		}
+
+		// 8. Directories are never cached in openAttr even when dirty via SetAttr.
+		dirAttr, err := wb.Mkdir(ctx, inofs.RootIno, "subdir", 0o755)
+		if err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		mode700 := uint32(0o700)
+		if _, err := wb.SetAttr(ctx, dirAttr.Ino, inofs.SetAttrRequest{Mode: &mode700}); err != nil {
+			t.Fatalf("SetAttr dir: %v", err)
+		}
+		wb.mu.Lock()
+		_, dirCached := wb.openAttr[dirAttr.Ino]
+		wb.mu.Unlock()
+		if dirCached {
+			t.Fatalf("directory inode %d must never be cached in openAttr", dirAttr.Ino)
+		}
+	})
+
+	t.Run("closesync_exclusive_unlink_invalidates_open_attr", func(t *testing.T) {
+		ctx := context.Background()
+		hook := newToctouHookFS()
+		wb, err := New(hook, Config{
+			Policy:              PolicyCloseSync,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+		attr0, f, err := wb.Create(ctx, inofs.RootIno, "cs.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		t.Cleanup(func() { _ = f.Release(ctx) })
+		if _, err := f.WriteAt(ctx, 0, []byte("hello")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := f.Flush(ctx); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		if _, err := wb.Link(ctx, attr0.Ino, inofs.RootIno, "cs-link.bin"); err != nil {
+			t.Fatalf("Link: %v", err)
+		}
+		ga, err := wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Nlink != 2 {
+			t.Fatalf("GetAttr after Link = (%+v, %v), want Nlink=2", ga, err)
+		}
+		// Unlink in CloseSync takes the !async direct Inner.Unlink path; must clear openAttr.
+		if err := wb.Unlink(ctx, inofs.RootIno, "cs-link.bin"); err != nil {
+			t.Fatalf("Unlink: %v", err)
+		}
+		ga, err = wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Nlink != 1 {
+			t.Fatalf("GetAttr after CloseSync Unlink = (%+v, %v), want Nlink=1", ga, err)
 		}
 	})
 }

@@ -3,7 +3,9 @@ package cache
 import (
 	"context"
 	"errors"
+	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,6 +63,8 @@ type FS struct {
 	inoMutMu           sync.Mutex
 	inoExtGen          map[uint64]uint64
 	inoActiveWrite     map[uint64]int
+	inoFullWrite       map[uint64]int
+	inoActiveSegWrite  map[uint64]*activeSegWrite
 	inoWriteSeq        map[uint64]uint64
 	activeTruncCreates int
 	truncCreateSeq     uint64
@@ -110,6 +114,8 @@ func New(inner inofs.Filesystem, cfg Config) *FS {
 		dirRenameWaitTimeout: 5 * time.Second,
 		inoExtGen:            make(map[uint64]uint64),
 		inoActiveWrite:       make(map[uint64]int),
+		inoFullWrite:         make(map[uint64]int),
+		inoActiveSegWrite:    make(map[uint64]*activeSegWrite),
 		inoWriteSeq:          make(map[uint64]uint64),
 		bgCancels:            make(map[uint64]context.CancelFunc),
 		bgSem:                make(chan struct{}, 8),
@@ -194,12 +200,95 @@ func (c *FS) spawnBGLocked(sem chan struct{}, fn func(context.Context), finish f
 	return true
 }
 
+type byteRange struct {
+	start int64
+	end   int64
+}
+
+type activeSegWrite struct {
+	seq            uint64
+	extGen         uint64
+	resetGen       uint64
+	truncCreateSeq uint64
+	prevRev        int64
+	prevSize       int64
+	ranges         []byteRange // sorted, disjoint [start, end) intervals
+}
+
+func (w *activeSegWrite) overlaps(off, end int64) bool {
+	if len(w.ranges) == 0 {
+		return false
+	}
+	idx := sort.Search(len(w.ranges), func(i int) bool {
+		return w.ranges[i].end > off
+	})
+	return idx < len(w.ranges) && w.ranges[idx].start < end
+}
+
+func buildSortedByteRanges(segments []inofs.WriteSegment) ([]byteRange, bool) {
+	if len(segments) == 0 {
+		return nil, true
+	}
+	ranges := make([]byteRange, 0, len(segments))
+	sorted := true
+	needMerge := false
+	var prevStart, prevEnd int64
+	for _, seg := range segments {
+		if seg.Offset < 0 {
+			return nil, false
+		}
+		n := int64(len(seg.Data))
+		if n == 0 {
+			continue
+		}
+		if n > math.MaxInt64-seg.Offset {
+			return nil, false
+		}
+		end := seg.Offset + n
+		if len(ranges) > 0 {
+			if seg.Offset < prevStart {
+				sorted = false
+			} else if seg.Offset <= prevEnd {
+				needMerge = true
+			}
+		}
+		prevStart = seg.Offset
+		prevEnd = end
+		ranges = append(ranges, byteRange{start: seg.Offset, end: end})
+	}
+	if len(ranges) <= 1 || (sorted && !needMerge) {
+		return ranges, true
+	}
+	if !sorted {
+		sort.Slice(ranges, func(i, j int) bool {
+			if ranges[i].start != ranges[j].start {
+				return ranges[i].start < ranges[j].start
+			}
+			return ranges[i].end < ranges[j].end
+		})
+	}
+	out := ranges[:1]
+	for _, r := range ranges[1:] {
+		last := &out[len(out)-1]
+		if r.start <= last.end {
+			if r.end > last.end {
+				last.end = r.end
+			}
+		} else {
+			out = append(out, r)
+		}
+	}
+	return out, true
+}
+
 type inodeWriteToken struct {
 	extGen         uint64
 	resetGen       uint64
 	seq            uint64
 	truncCreateSeq uint64
 	overlapped     bool
+	fullWrite      bool
+	segWrite       *activeSegWrite
 }
 
 type inodeReadFence struct {
@@ -236,6 +325,8 @@ func (c *FS) beginInodeExtWrite(ino uint64) {
 	}
 	c.inoExtGen[ino]++
 	c.inoActiveWrite[ino]++
+	c.inoFullWrite[ino]++
+	delete(c.inoActiveSegWrite, ino)
 	c.activeWrites.Add(1)
 	c.inoMutMu.Unlock()
 }
@@ -249,6 +340,11 @@ func (c *FS) endInodeExtWrite(ino uint64) {
 		c.inoActiveWrite[ino]--
 	} else {
 		delete(c.inoActiveWrite, ino)
+	}
+	if c.inoFullWrite[ino] > 1 {
+		c.inoFullWrite[ino]--
+	} else {
+		delete(c.inoFullWrite, ino)
 	}
 	c.activeWrites.Add(-1)
 	if _, exists := c.inoExtGen[ino]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
@@ -270,6 +366,8 @@ func (c *FS) beginTruncCreate(existingIno uint64) {
 		}
 		c.inoExtGen[existingIno]++
 		c.inoActiveWrite[existingIno]++
+		c.inoFullWrite[existingIno]++
+		delete(c.inoActiveSegWrite, existingIno)
 	}
 	c.activeWrites.Add(1)
 	c.inoMutMu.Unlock()
@@ -286,6 +384,11 @@ func (c *FS) endTruncCreate(existingIno, createdIno uint64) {
 			c.inoActiveWrite[existingIno]--
 		} else {
 			delete(c.inoActiveWrite, existingIno)
+		}
+		if c.inoFullWrite[existingIno] > 1 {
+			c.inoFullWrite[existingIno]--
+		} else {
+			delete(c.inoFullWrite, existingIno)
 		}
 		if _, exists := c.inoExtGen[existingIno]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
 			c.extResetGen.Add(1)
@@ -310,24 +413,99 @@ func (c *FS) bumpResetGen() {
 	c.inoMutMu.Unlock()
 }
 
-func (c *FS) beginInodeWrite(ino uint64) inodeWriteToken {
+func (c *FS) beginInodeFullWrite(ino uint64, now time.Time) (inodeWriteToken, inofs.Attr, bool) {
+	return c.beginInodeWriteTracked(ino, now, false, nil, nil, false)
+}
+
+func (c *FS) beginInodeSegWrite(
+	ino uint64,
+	now time.Time,
+	expectedSize *int64,
+	ranges []byteRange,
+	rangesOK bool,
+) (inodeWriteToken, inofs.Attr, bool) {
+	return c.beginInodeWriteTracked(ino, now, true, expectedSize, ranges, rangesOK)
+}
+
+func (c *FS) beginInodeWriteTracked(
+	ino uint64,
+	now time.Time,
+	allowRanged bool,
+	expectedSize *int64,
+	ranges []byteRange,
+	rangesOK bool,
+) (inodeWriteToken, inofs.Attr, bool) {
 	c.inoMutMu.Lock()
 	defer c.inoMutMu.Unlock()
+
+	prevAttr, hasPrevAttr, maxRev := c.meta.takeAttr(ino, now)
+
 	if len(c.inoWriteSeq) >= maxTrackedExtInvGens && len(c.inoActiveWrite) == 0 {
 		c.extResetGen.Add(1)
 		clear(c.inoWriteSeq)
 	}
 	c.inoWriteSeq[ino]++
 	seq := c.inoWriteSeq[ino]
+	overlapped := c.inoActiveWrite[ino] > 0 || c.activeTruncCreates > 0
 	c.inoActiveWrite[ino]++
 	c.activeWrites.Add(1)
-	return inodeWriteToken{
+
+	tok := inodeWriteToken{
 		extGen:         c.inoExtGen[ino],
 		resetGen:       c.extResetGen.Load(),
 		seq:            seq,
 		truncCreateSeq: c.truncCreateSeq,
-		overlapped:     c.inoActiveWrite[ino] > 1 || c.activeTruncCreates > 0,
+		overlapped:     overlapped,
 	}
+
+	ranged := allowRanged &&
+		!overlapped &&
+		rangesOK &&
+		hasPrevAttr &&
+		!prevAttr.Virtual &&
+		prevAttr.Revision > 0 &&
+		prevAttr.Revision >= maxRev &&
+		prevAttr.Size > 0 &&
+		(expectedSize == nil || *expectedSize >= prevAttr.Size)
+
+	if ranged {
+		sw := &activeSegWrite{
+			seq:            seq,
+			extGen:         tok.extGen,
+			resetGen:       tok.resetGen,
+			truncCreateSeq: tok.truncCreateSeq,
+			prevRev:        prevAttr.Revision,
+			prevSize:       prevAttr.Size,
+			ranges:         ranges,
+		}
+		c.inoActiveSegWrite[ino] = sw
+		tok.segWrite = sw
+	} else {
+		delete(c.inoActiveSegWrite, ino)
+		c.inoFullWrite[ino]++
+		tok.fullWrite = true
+	}
+
+	return tok, prevAttr, hasPrevAttr
+}
+
+func (c *FS) releaseActiveWriteLocked(ino uint64, tok inodeWriteToken) {
+	if c.inoActiveWrite[ino] > 1 {
+		c.inoActiveWrite[ino]--
+	} else {
+		delete(c.inoActiveWrite, ino)
+	}
+	if tok.fullWrite {
+		if c.inoFullWrite[ino] > 1 {
+			c.inoFullWrite[ino]--
+		} else {
+			delete(c.inoFullWrite, ino)
+		}
+	}
+	if tok.segWrite != nil && c.inoActiveSegWrite[ino] == tok.segWrite {
+		delete(c.inoActiveSegWrite, ino)
+	}
+	c.activeWrites.Add(-1)
 }
 
 func (c *FS) snapshotInodeReadFence(ino uint64) (inodeReadFence, bool) {
@@ -398,14 +576,9 @@ func (c *FS) snapshotActiveWrites() map[uint64]struct{} {
 	return out
 }
 
-func (c *FS) endInodeWriteError(ino uint64) {
+func (c *FS) endInodeWriteError(ino uint64, tok inodeWriteToken) {
 	c.inoMutMu.Lock()
-	if c.inoActiveWrite[ino] > 1 {
-		c.inoActiveWrite[ino]--
-	} else {
-		delete(c.inoActiveWrite, ino)
-	}
-	c.activeWrites.Add(-1)
+	c.releaseActiveWriteLocked(ino, tok)
 	if _, exists := c.inoExtGen[ino]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
 		c.extResetGen.Add(1)
 		clear(c.inoExtGen)
@@ -445,28 +618,19 @@ func (c *FS) commitWriteThrough(
 	var concurrentExt bool
 
 	c.inoMutMu.Lock()
-	releaseActiveWrite := func() {
-		if c.inoActiveWrite[ino] > 1 {
-			c.inoActiveWrite[ino]--
-		} else {
-			delete(c.inoActiveWrite, ino)
-		}
-		c.activeWrites.Add(-1)
-	}
 	concurrentLocal := tok.overlapped || c.inoWriteSeq[ino] != tok.seq || c.inoActiveWrite[ino] > 1
 	concurrentExt = c.inoExtGen[ino] != tok.extGen ||
 		c.extResetGen.Load() != tok.resetGen ||
 		c.activeTruncCreates > 0 ||
 		c.truncCreateSeq != tok.truncCreateSeq
 
-	if attr.Revision > 0 {
-		c.meta.observeRev(ino, attr.Revision)
-	}
-
 	switch {
 	case concurrentExt || concurrentLocal:
 		c.meta.invalidateAttr(ino)
 		c.data.invalidateInodeL1(ino)
+		if attr.Revision > 0 {
+			c.meta.observeRev(ino, attr.Revision)
+		}
 		invalidateL2 = true
 	case attr.Revision <= 0:
 		c.data.invalidateInodeL1(ino)
@@ -474,7 +638,7 @@ func (c *FS) commitWriteThrough(
 		c.meta.putAttrIfNewer(attr, now)
 	default:
 		if curAttr, ok := c.meta.getAttr(ino, now); ok && curAttr.Revision > attr.Revision {
-			releaseActiveWrite()
+			c.releaseActiveWriteLocked(ino, tok)
 			c.inoMutMu.Unlock()
 			return
 		}
@@ -491,13 +655,16 @@ func (c *FS) commitWriteThrough(
 			// retry after a concurrent client's mutation jumps by >=2 revisions,
 			// so stale prevRev bytes must never be merged with our partial write.
 			contiguous := prevRev > 0 && attr.Revision == prevRev+1 && (len(normalized) > 0 || hasSizeChange)
+			// Advance/invalidate L1 BEFORE putAttrIfNewer advances inoMaxRev so a
+			// concurrent reader observing the new revision never mistakes in-flight
+			// prevRev L1 blocks for stale data and wipes freshly committed L1/L2.
 			l2Writes, invalidateL2 = c.data.applyWriteThroughL1(
 				ino, prevRev, attr.Revision, attr.Size, normalized, touched, contiguous, now,
 			)
 			c.meta.putAttrIfNewer(attr, now)
 		}
 	}
-	releaseActiveWrite()
+	c.releaseActiveWriteLocked(ino, tok)
 	c.inoMutMu.Unlock()
 
 	if invalidateL2 {
@@ -789,14 +956,12 @@ func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		return attr, nil
 	}
 
-	prevAttr, hasPrevAttr := c.meta.getAttr(ino, time.Now())
-	tok := c.beginInodeWrite(ino)
-	c.meta.invalidateAttr(ino)
+	tok, prevAttr, hasPrevAttr := c.beginInodeFullWrite(ino, time.Now())
 	attr, err := c.Inner.SetAttr(ctx, ino, req)
 	if err != nil {
 		c.meta.invalidateAttr(ino)
 		c.data.invalidateInode(ino)
-		c.endInodeWriteError(ino)
+		c.endInodeWriteError(ino, tok)
 		c.cacheGen.Add(1)
 		return inofs.Attr{}, err
 	}
@@ -1717,53 +1882,76 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	defer fence.finish()
 
 	c.cacheGen.Add(1)
-	c.meta.bumpDirMutGens(oldParent, newParent)
-	if hasInvSrc {
-		c.meta.bumpInoAttrMut(invSrcIno)
-		if isPotentialDir || !fence.identitiesValid || !hasSrc || invSrcIno != srcIno {
-			c.meta.bumpDirMutGen(invSrcIno)
-		}
+	type renameSrcInoSnap struct {
+		ok             bool
+		extGen         uint64
+		writeSeq       uint64
+		extResetGen    uint64
+		truncCreateSeq uint64
 	}
-	if hasSrc && (!hasInvSrc || srcIno != invSrcIno) {
-		c.meta.bumpInoAttrMut(srcIno)
-		if isPotentialDir || !fence.identitiesValid {
-			c.meta.bumpDirMutGen(srcIno)
+	var srcInoSnap renameSrcInoSnap
+	wantSrcAttr := c.cfg.Exclusive && !exchange && hasSrc && srcIno != 0 && !isPotentialDir && fence.identitiesValid
+	if wantSrcAttr {
+		c.inoMutMu.Lock()
+		if c.activeTruncCreates == 0 && c.inoActiveWrite[srcIno] == 0 {
+			srcInoSnap = renameSrcInoSnap{
+				ok:             true,
+				extGen:         c.inoExtGen[srcIno],
+				writeSeq:       c.inoWriteSeq[srcIno],
+				extResetGen:    c.extResetGen.Load(),
+				truncCreateSeq: c.truncCreateSeq,
+			}
 		}
+		c.inoMutMu.Unlock()
 	}
-	if hasInvDst {
-		c.meta.bumpInoAttrMut(invDstIno)
-		if isPotentialDstDir || !fence.identitiesValid || !hasDst || invDstIno != dstIno {
-			c.meta.bumpDirMutGen(invDstIno)
-		}
-	}
-	if hasDst && (!hasInvDst || dstIno != invDstIno) {
-		c.meta.bumpInoAttrMut(dstIno)
-		if isPotentialDstDir || !fence.identitiesValid {
-			c.meta.bumpDirMutGen(dstIno)
-		}
-	}
+
+	invSrcMaybeDir := isPotentialDir || !hasSrc || invSrcIno != srcIno
+	invDstMaybeDir := isPotentialDstDir || !hasDst || invDstIno != dstIno
+	preCommit := c.meta.prepareRename(
+		pre.metaSnap,
+		oldParent, newParent,
+		hasInvSrc, invSrcIno, invSrcMaybeDir || !fence.identitiesValid,
+		hasSrc, srcIno, isPotentialDir || !fence.identitiesValid,
+		hasInvDst, invDstIno, invDstMaybeDir || !fence.identitiesValid,
+		hasDst, dstIno, isPotentialDstDir || !fence.identitiesValid,
+		srcInoSnap.ok,
+		time.Now(),
+	)
+
 	err := c.Inner.Rename(ctx, oldParent, oldName, newParent, newName, flags)
-	c.meta.invalidateAttr(oldParent)
-	c.meta.invalidateAttr(newParent)
-	c.meta.invalidateDentry(oldParent, oldName)
-	c.meta.invalidateDentry(newParent, newName)
-	c.meta.invalidateDirListingOnly(oldParent)
-	c.meta.invalidateDirListingOnly(newParent)
-	invalidateMoved := func(ino uint64, maybeDir bool) {
-		c.meta.invalidateAttr(ino)
-		if maybeDir || !fence.identitiesValid {
-			c.meta.invalidateDirListingOnly(ino)
-		}
-	}
-	if hasInvSrc {
-		invalidateMoved(invSrcIno, isPotentialDir || !hasSrc || invSrcIno != srcIno)
-	}
-	if hasSrc && (!hasInvSrc || srcIno != invSrcIno) {
-		invalidateMoved(srcIno, isPotentialDir)
+	afterNow := time.Now()
+	sameInoDst := hasSrc && hasDst && srcIno == dstIno
+	if err == nil && !exchange && srcInoSnap.ok && preCommit.hasSrcAttr {
+		c.inoMutMu.Lock()
+		srcInoClean := c.activeTruncCreates == 0 &&
+			c.inoActiveWrite[srcIno] == 0 &&
+			c.inoExtGen[srcIno] == srcInoSnap.extGen &&
+			c.inoWriteSeq[srcIno] == srcInoSnap.writeSeq &&
+			c.extResetGen.Load() == srcInoSnap.extResetGen &&
+			c.truncCreateSeq == srcInoSnap.truncCreateSeq
+		c.meta.commitRename(
+			oldParent, oldName, newParent, newName,
+			err, exchange, fence.identitiesValid,
+			hasInvSrc, invSrcIno, invSrcMaybeDir,
+			hasSrc, srcIno, isPotentialDir,
+			sameInoDst, preCommit, srcInoClean, afterNow,
+		)
+		c.inoMutMu.Unlock()
+	} else {
+		c.meta.commitRename(
+			oldParent, oldName, newParent, newName,
+			err, exchange, fence.identitiesValid,
+			hasInvSrc, invSrcIno, invSrcMaybeDir,
+			hasSrc, srcIno, isPotentialDir,
+			sameInoDst, preCommit, false, afterNow,
+		)
 	}
 	invalidateDst := func(ino uint64, maybeDir bool) {
 		if exchange {
-			invalidateMoved(ino, maybeDir)
+			c.meta.invalidateAttr(ino)
+			if maybeDir || !fence.identitiesValid {
+				c.meta.invalidateDirListingOnly(ino)
+			}
 			return
 		}
 		c.bumpInodeExtGen(ino)
@@ -1772,13 +1960,10 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 		c.data.invalidateInode(ino)
 	}
 	if hasInvDst && (!hasSrc || invDstIno != srcIno) && (!hasInvSrc || invDstIno != invSrcIno) {
-		invalidateDst(invDstIno, isPotentialDstDir || !hasDst || invDstIno != dstIno)
+		invalidateDst(invDstIno, invDstMaybeDir)
 	}
 	if hasDst && (!hasSrc || dstIno != srcIno) && (!hasInvDst || dstIno != invDstIno) {
 		invalidateDst(dstIno, isPotentialDstDir)
-	}
-	if err == nil && !exchange && (oldParent != newParent || oldName != newName) {
-		c.meta.putDentryNegative(oldParent, oldName, time.Now())
 	}
 	if err == nil {
 		c.applyRenameDirParents(
@@ -1854,6 +2039,11 @@ func (c *FS) readAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 
 	fence, writeActive := c.snapshotInodeReadFence(ino)
 	if writeActive {
+		if c.data.published == nil {
+			if n, ok := c.tryReadActiveWriteL1(ino, off, dst); ok {
+				return n, nil
+			}
+		}
 		// While a write/truncate is actively in flight on this inode, bypass
 		// cached L1/L2 blocks and size shortcuts so concurrent readers never
 		// mix pre-write L1 blocks with post-write backend tail blocks or cache
@@ -2067,6 +2257,112 @@ func (c *FS) readAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		c.maybeSpawnReadahead(ino, firstBlock, actualLast, actualLastLen)
 	}
 	return written, nil
+}
+
+// tryReadActiveWriteL1 serves [off, off+len(dst)) directly from L1 RAM while a
+// single non-shrinking WriteSegments is in flight on ino, provided every byte
+// lies within the pre-write size, is disjoint from every in-flight segment,
+// hits L1 RAM, and passes a post-probe fence check. It never populates L1/L2
+// or invalidates newly committed L1 blocks.
+func (c *FS) tryReadActiveWriteL1(ino uint64, off int64, dst []byte) (int, bool) {
+	nLen := int64(len(dst))
+	if nLen <= 0 || off < 0 || nLen > math.MaxInt64-off {
+		return 0, false
+	}
+	end := off + nLen
+
+	c.inoMutMu.Lock()
+	seg := c.inoActiveSegWrite[ino]
+	eligible := seg != nil &&
+		c.activeTruncCreates == 0 &&
+		c.inoFullWrite[ino] == 0 &&
+		c.inoActiveWrite[ino] == 1 &&
+		c.inoWriteSeq[ino] == seg.seq &&
+		c.inoExtGen[ino] == seg.extGen &&
+		c.extResetGen.Load() == seg.resetGen &&
+		c.truncCreateSeq == seg.truncCreateSeq &&
+		end <= seg.prevSize
+	c.inoMutMu.Unlock()
+	if !eligible || seg.overlaps(off, end) {
+		return 0, false
+	}
+
+	readInoGen, readResetGen := c.data.readEpoch(ino)
+	if c.meta.maxRev(ino) > seg.prevRev {
+		return 0, false
+	}
+
+	bs := c.data.blockSize()
+	firstBlock := off / bs
+	lastBlock := (end - 1) / bs
+	numBlocks := int(lastBlock - firstBlock + 1)
+
+	var stackBufs [8]*blockBuf
+	var bufs []*blockBuf
+	if numBlocks <= len(stackBufs) {
+		bufs = stackBufs[:numBlocks]
+	} else {
+		bufs = make([]*blockBuf, numBlocks)
+	}
+	releaseBufs := func() {
+		for i := range bufs {
+			if bufs[i] != nil {
+				bufs[i].Release()
+				bufs[i] = nil
+			}
+		}
+	}
+	defer releaseBufs()
+
+	now := time.Now()
+	for i := range numBlocks {
+		blkIdx := firstBlock + int64(i)
+		buf, hit := c.data.getRefExactRev(ino, blkIdx, seg.prevRev, now)
+		if !hit {
+			return 0, false
+		}
+		blkStart := blkIdx * bs
+		needEnd := min(end, blkStart+bs)
+		if int64(buf.Len()) < needEnd-blkStart {
+			buf.Release()
+			return 0, false
+		}
+		bufs[i] = buf
+	}
+
+	c.inoMutMu.Lock()
+	stillValid := c.activeTruncCreates == 0 &&
+		c.inoFullWrite[ino] == 0 &&
+		c.inoActiveWrite[ino] == 1 &&
+		c.inoActiveSegWrite[ino] == seg &&
+		c.inoWriteSeq[ino] == seg.seq &&
+		c.inoExtGen[ino] == seg.extGen &&
+		c.extResetGen.Load() == seg.resetGen &&
+		c.truncCreateSeq == seg.truncCreateSeq
+	c.inoMutMu.Unlock()
+	if !stillValid || !c.data.isReadEpochCurrent(ino, readInoGen, readResetGen) || c.meta.maxRev(ino) > seg.prevRev {
+		return 0, false
+	}
+
+	written := 0
+	for i := range numBlocks {
+		c.recordCacheHit("read", true)
+		data := bufs[i].Bytes()
+		blkIdx := firstBlock + int64(i)
+		inBlkOff := int64(0)
+		if blkIdx == firstBlock {
+			inBlkOff = off - blkIdx*bs
+		}
+		if inBlkOff >= int64(len(data)) {
+			break
+		}
+		n := copy(dst[written:], data[inBlkOff:])
+		written += n
+		if written >= len(dst) {
+			break
+		}
+	}
+	return written, true
 }
 
 func (c *FS) readBlocksSequential(
@@ -2286,14 +2582,13 @@ func (c *FS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.Wri
 		return attr, err
 	}
 	c.cacheGen.Add(1)
-	prevAttr, hasPrevAttr := c.meta.getAttr(ino, time.Now())
-	tok := c.beginInodeWrite(ino)
-	c.meta.invalidateAttr(ino)
+	ranges, rangesOK := buildSortedByteRanges(segments)
+	tok, prevAttr, hasPrevAttr := c.beginInodeSegWrite(ino, time.Now(), expectedSize, ranges, rangesOK)
 	attr, err := inofs.ForwardWriteSegments(ctx, c.Inner, ino, segments, expectedSize)
 	if err != nil {
 		c.meta.invalidateAttr(ino)
 		c.data.invalidateInode(ino)
-		c.endInodeWriteError(ino)
+		c.endInodeWriteError(ino, tok)
 		c.cacheGen.Add(1)
 		return inofs.Attr{}, err
 	}

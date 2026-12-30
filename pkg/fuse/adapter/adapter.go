@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -565,11 +566,19 @@ func (a *Adapter) fillAttrOut(attr inofs.Attr, out *gofuse.AttrOut) {
 	a.fillAttr(attr, &out.Attr)
 }
 
-func (a *Adapter) openOutFlags() uint32 {
-	if *a.cfg.KeepCache {
-		return gofuse.FOPEN_KEEP_CACHE
+func openOutFlagsForOS(goos string, keepCache bool) uint32 {
+	var flags uint32
+	if keepCache {
+		flags |= gofuse.FOPEN_KEEP_CACHE
 	}
-	return 0
+	if goos == "linux" {
+		flags |= gofuse.FOPEN_PARALLEL_DIRECT_WRITES
+	}
+	return flags
+}
+
+func (a *Adapter) openOutFlags() uint32 {
+	return openOutFlagsForOS(runtime.GOOS, *a.cfg.KeepCache)
 }
 
 func (a *Adapter) openDirOutFlags() uint32 {

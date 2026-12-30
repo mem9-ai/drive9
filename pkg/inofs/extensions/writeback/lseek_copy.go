@@ -239,12 +239,16 @@ func (w *FS) CopyFileRange(
 	w.mu.Unlock()
 
 	if srcClean && dstClean {
+		w.mu.Lock()
+		w.beginDirectMutLocked(resDst)
+		w.mu.Unlock()
 		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
+		w.mu.Lock()
+		w.endDirectMutLocked(resDst, nil)
 		if n > 0 || err != nil {
-			w.mu.Lock()
 			w.recordInodeFlushCommitLocked(resDst)
-			w.mu.Unlock()
 		}
+		w.mu.Unlock()
 		return n, err
 	}
 
@@ -260,13 +264,15 @@ func (w *FS) CopyFileRange(
 		w.mu.Lock()
 		resSrc = w.resolveInoLocked(srcIno)
 		resDst = w.resolveInoLocked(dstIno)
+		w.beginDirectMutLocked(resDst)
 		w.mu.Unlock()
 		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
+		w.mu.Lock()
+		w.endDirectMutLocked(resDst, nil)
 		if n > 0 || err != nil {
-			w.mu.Lock()
 			w.recordInodeFlushCommitLocked(resDst)
-			w.mu.Unlock()
 		}
+		w.mu.Unlock()
 		return n, err
 	}
 

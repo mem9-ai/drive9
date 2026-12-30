@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -3280,5 +3281,137 @@ func TestAdapterGetAttrAndLookupZeroAttrTimeoutOnOverlappingMutation(t *testing.
 					afterOut.AttrValid, afterOut.Size)
 			}
 		})
+	}
+}
+
+func TestAdapterOpenOutFlagsParallelDirectWrites(t *testing.T) {
+	if got := openOutFlagsForOS("linux", true); got != gofuse.FOPEN_KEEP_CACHE|gofuse.FOPEN_PARALLEL_DIRECT_WRITES {
+		t.Fatalf("openOutFlagsForOS(linux, true) = %#x, want %#x", got, gofuse.FOPEN_KEEP_CACHE|gofuse.FOPEN_PARALLEL_DIRECT_WRITES)
+	}
+	if got := openOutFlagsForOS("linux", false); got != gofuse.FOPEN_PARALLEL_DIRECT_WRITES {
+		t.Fatalf("openOutFlagsForOS(linux, false) = %#x, want %#x", got, gofuse.FOPEN_PARALLEL_DIRECT_WRITES)
+	}
+	if got := openOutFlagsForOS("darwin", true); got != gofuse.FOPEN_KEEP_CACHE {
+		t.Fatalf("openOutFlagsForOS(darwin, true) = %#x, want %#x", got, gofuse.FOPEN_KEEP_CACHE)
+	}
+	if got := openOutFlagsForOS("darwin", false); got != 0 {
+		t.Fatalf("openOutFlagsForOS(darwin, false) = %#x, want 0", got)
+	}
+
+	ctx := context.Background()
+	for _, keepCache := range []bool{true, false} {
+		kc := keepCache
+		mem := inofs.NewMemFS()
+		wb, err := writeback.New(mem, writeback.Config{
+			Policy:              writeback.PolicyWriteBack,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			StreamingChunkBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("new writeback: %v", err)
+		}
+		a := New(wb, Config{Exclusive: true, KeepCache: &kc})
+		if err := a.Start(ctx); err != nil {
+			t.Fatalf("start adapter: %v", err)
+		}
+		t.Cleanup(func() { _ = a.Stop(ctx) })
+
+		wantFileFlags := openOutFlagsForOS(runtime.GOOS, keepCache)
+
+		var cOut gofuse.CreateOut
+		if st := a.Create(nil, &gofuse.CreateIn{
+			InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+			Flags:    uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL),
+			Mode:     0o644,
+		}, "parallel.bin", &cOut); st != gofuse.OK {
+			t.Fatalf("Create: %v", st)
+		}
+		if cOut.OpenFlags != wantFileFlags {
+			t.Fatalf("Create OpenFlags(keepCache=%v) = %#x, want %#x", keepCache, cOut.OpenFlags, wantFileFlags)
+		}
+
+		var oOut gofuse.OpenOut
+		if st := a.Open(nil, &gofuse.OpenIn{
+			InHeader: gofuse.InHeader{NodeId: cOut.NodeId},
+			Flags:    uint32(os.O_RDWR),
+		}, &oOut); st != gofuse.OK {
+			t.Fatalf("Open: %v", st)
+		}
+		if oOut.OpenFlags != wantFileFlags {
+			t.Fatalf("Open OpenFlags(keepCache=%v) = %#x, want %#x", keepCache, oOut.OpenFlags, wantFileFlags)
+		}
+
+		// OpenDir must never set FOPEN_PARALLEL_DIRECT_WRITES.
+		var dOut gofuse.OpenOut
+		if st := a.OpenDir(nil, &gofuse.OpenIn{
+			InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+		}, &dOut); st != gofuse.OK {
+			t.Fatalf("OpenDir: %v", st)
+		}
+		if dOut.OpenFlags&gofuse.FOPEN_PARALLEL_DIRECT_WRITES != 0 {
+			t.Fatalf("OpenDir unexpectedly set FOPEN_PARALLEL_DIRECT_WRITES: %#x", dOut.OpenFlags)
+		}
+		a.ReleaseDir(&gofuse.ReleaseIn{Fh: dOut.Fh})
+
+		// Verify concurrent non-overlapping writes on the same handle/inode are race-free.
+		const workers = 16
+		const blockSize = 4096
+		var wg sync.WaitGroup
+		errCh := make(chan gofuse.Status, workers)
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				payload := bytes.Repeat([]byte{byte('a' + idx)}, blockSize)
+				n, st := a.Write(nil, &gofuse.WriteIn{
+					InHeader: gofuse.InHeader{NodeId: cOut.NodeId},
+					Fh:       oOut.Fh,
+					Offset:   uint64(idx * blockSize),
+				}, payload)
+				if st != gofuse.OK || n != blockSize {
+					errCh <- st
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errCh)
+		for st := range errCh {
+			t.Fatalf("concurrent Write failed: %v", st)
+		}
+
+		a.inoMutMu.Lock()
+		active := a.inoActiveWrites[cOut.NodeId]
+		a.inoMutMu.Unlock()
+		if active != 0 {
+			t.Fatalf("inoActiveWrites leaked after concurrent writes: got %d, want 0", active)
+		}
+
+		if err := a.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		buf := make([]byte, workers*blockSize)
+		res, st := a.Read(nil, &gofuse.ReadIn{
+			InHeader: gofuse.InHeader{NodeId: cOut.NodeId},
+			Fh:       cOut.Fh,
+			Offset:   0,
+			Size:     uint32(len(buf)),
+		}, buf)
+		if st != gofuse.OK {
+			t.Fatalf("Read: %v", st)
+		}
+		gotBytes, st := res.Bytes(buf)
+		if st != gofuse.OK || len(gotBytes) != len(buf) {
+			t.Fatalf("Read bytes len=%d st=%v, want %d OK", len(gotBytes), st, len(buf))
+		}
+		for i := range workers {
+			want := bytes.Repeat([]byte{byte('a' + i)}, blockSize)
+			if !bytes.Equal(gotBytes[i*blockSize:(i+1)*blockSize], want) {
+				t.Fatalf("block %d mismatch after concurrent writes", i)
+			}
+		}
+
+		a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: cOut.NodeId}, Fh: oOut.Fh})
+		a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: cOut.NodeId}, Fh: cOut.Fh})
 	}
 }

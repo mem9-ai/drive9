@@ -364,6 +364,7 @@ func (w *FS) streamFlushBatch(
 				}
 			}
 			w.mu.Lock()
+			w.deleteOpenAttrLocked(realIno)
 			if w.inodes[realIno] == buf {
 				buf.restoreInFlightTruncateLocked(false)
 			}
@@ -374,6 +375,7 @@ func (w *FS) streamFlushBatch(
 
 		w.mu.Lock()
 		if w.unlinkedInos[realIno] || w.inodes[realIno] != buf {
+			w.deleteOpenAttrLocked(realIno)
 			w.recordInodeFlushCommitLocked(realIno)
 			w.mu.Unlock()
 			return false
@@ -391,6 +393,11 @@ func (w *FS) streamFlushBatch(
 			truncSyncNow     bool
 		)
 		updateBufCommittedAttrLocked(buf, tAttr)
+		if tAttr.Kind == inofs.KindRegular {
+			w.setOpenAttrLocked(realIno, tAttr)
+		} else {
+			w.deleteOpenAttrLocked(realIno)
+		}
 		if tAttr.Revision > 0 {
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
@@ -429,6 +436,7 @@ func (w *FS) streamFlushBatch(
 			w.syncBufAccountingLocked(buf)
 			if w.inodes[realIno] == buf {
 				delete(w.inodes, realIno)
+				w.gcOpenAttrLocked(realIno)
 				w.syncInoPinLocked(realIno)
 			}
 			w.recordInodeFlushCommitLocked(realIno)
@@ -558,6 +566,7 @@ func (w *FS) streamFlushBatch(
 			errSyncNow     bool
 		)
 		w.mu.Lock()
+		w.deleteOpenAttrLocked(realIno)
 		buf.clearInFlightMetaLocked()
 		buf.intervals.restoreUnder(&buf.inFlight)
 		buf.intervalGen++
@@ -616,9 +625,21 @@ func (w *FS) streamFlushBatch(
 			delete(w.inodes, realIno)
 			w.syncInoPinLocked(realIno)
 		}
+		if hasCommittedAttr && committedAttr.Kind == inofs.KindRegular {
+			w.setOpenAttrLocked(realIno, committedAttr)
+		} else {
+			w.deleteOpenAttrLocked(realIno)
+		}
 	} else {
 		if hasCommittedAttr {
 			updateBufCommittedAttrLocked(buf, committedAttr)
+			if committedAttr.Kind == inofs.KindRegular {
+				w.setOpenAttrLocked(realIno, committedAttr)
+			} else {
+				w.deleteOpenAttrLocked(realIno)
+			}
+		} else {
+			w.deleteOpenAttrLocked(realIno)
 		}
 		buf.stageOpID = newStageOpID()
 		if buf.stagedOnDisk {

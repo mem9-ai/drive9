@@ -179,6 +179,36 @@ func (d *dataCache) getRef(ino uint64, blockIdx int64, knownRev int64, now time.
 	return blk.buf.Retain(), true, false
 }
 
+// getRefExactRev looks up a cached L1 block only when its recorded revision
+// strictly equals exactRev (> 0). Used by active-write non-overlapping L1 reads
+// so unversioned (revision == 0) or mismatched-revision blocks are never served
+// and newer blocks are never evicted.
+func (d *dataCache) getRefExactRev(ino uint64, blockIdx int64, exactRev int64, now time.Time) (*blockBuf, bool) {
+	if !d.enabled() || exactRev <= 0 {
+		return nil, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	elem, ok := d.blocks[blockKey{ino: ino, blockIdx: blockIdx}]
+	if !ok {
+		return nil, false
+	}
+	blk := elem.Value.(*cachedBlock)
+	if !blk.expiresAt.IsZero() && now.After(blk.expiresAt) {
+		d.removeElemLocked(elem)
+		return nil, false
+	}
+	if blk.revision != exactRev {
+		return nil, false
+	}
+	d.lru.MoveToFront(elem)
+	if il := d.inoLRU[ino]; il != nil && blk.inoElem != nil {
+		il.MoveToFront(blk.inoElem)
+	}
+	return blk.buf.Retain(), true
+}
+
 func (d *dataCache) blockLocked(ino uint64, blockIdx, knownRev int64, now time.Time) (*cachedBlock, bool) {
 	key := blockKey{ino: ino, blockIdx: blockIdx}
 	elem, ok := d.blocks[key]
@@ -196,9 +226,17 @@ func (d *dataCache) blockLocked(ino uint64, blockIdx, knownRev int64, now time.T
 		}
 		return nil, false
 	}
-	if knownRev > 0 && blk.revision > 0 && blk.revision != knownRev {
-		// Revision mismatch: signal caller to invalidate entire inode data.
-		return nil, true
+	if knownRev > 0 && blk.revision > 0 {
+		if blk.revision < knownRev {
+			// Stale cached block behind knownRev: signal caller to invalidate entire inode data.
+			return nil, true
+		}
+		if blk.revision > knownRev {
+			// Cached block is strictly newer than the caller's knownRev snapshot
+			// (e.g., a concurrent write-through already advanced L1). Do not serve
+			// it under an older read fence and do not invalidate newer L1/L2 data.
+			return nil, false
+		}
 	}
 	d.lru.MoveToFront(elem)
 	if il := d.inoLRU[ino]; il != nil && blk.inoElem != nil {

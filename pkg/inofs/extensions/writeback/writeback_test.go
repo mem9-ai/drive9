@@ -2371,3 +2371,210 @@ func TestReadAtFailsClosedWhenFlushAndReplaceNeverStabilizes(t *testing.T) {
 		}
 	})
 }
+
+func TestInteractiveFsyncFollowedByFlushDoesNotWaitOnInFlightCreate(t *testing.T) {
+	for _, lazy := range []bool{false, true} {
+		name := "eager_staging"
+		if lazy {
+			name = "lazy_staging"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			mem := inofs.NewMemFS()
+			gated := newGatedBatchCreateFS(mem)
+			cacheDir := t.TempDir()
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var enterOnce, releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+
+			gated.onBatchCreate = func(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
+				enterOnce.Do(func() { close(entered) })
+				<-release
+				return mem.BatchCreate(ctx, items)
+			}
+
+			wb, err := New(gated, Config{
+				Policy:              PolicyWriteBack,
+				SyncMode:            SyncInteractive,
+				LazyStaging:         lazy,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				StreamingChunkBytes: -1,
+				CacheDir:            cacheDir,
+				WriteCacheFreeRatio: -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb: %v", err)
+			}
+			if err := wb.Start(ctx); err != nil {
+				t.Fatalf("start wb: %v", err)
+			}
+			t.Cleanup(func() {
+				unblock()
+				_ = wb.Stop(ctx)
+			})
+
+			attr, f, err := wb.Create(ctx, inofs.RootIno, "fsmark-s1.dat", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			payload := []byte("fsmark-interactive-4k-payload")
+			if _, err := f.WriteAt(ctx, 0, payload); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			// Fsync(SyncInteractive) writes & fsyncs temp WAL, sets bypassDebounce=true,
+			// and wakes background BatchCreate (which blocks inside gated.onBatchCreate).
+			if err := f.Fsync(ctx, false); err != nil {
+				t.Fatalf("interactive Fsync: %v", err)
+			}
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for background BatchCreate to enter inFlightCreates")
+			}
+
+			// Immediately calling Flush (close() right after fsync() in fsmark -S 1)
+			// MUST return immediately without stalling on the in-flight BatchCreate!
+			flushDone := make(chan error, 1)
+			go func() {
+				flushDone <- f.Flush(ctx)
+			}()
+			select {
+			case ferr := <-flushDone:
+				if ferr != nil {
+					t.Fatalf("Flush after interactive Fsync failed: %v", ferr)
+				}
+			case <-time.After(100 * time.Millisecond):
+				unblock()
+				t.Fatalf("Flush after interactive Fsync stalled waiting on inFlightCreates")
+			}
+
+			// Also verify repeat interactive Fsync with no new writes returns immediately.
+			fsyncDone := make(chan error, 1)
+			go func() {
+				fsyncDone <- f.Fsync(ctx, true)
+			}()
+			select {
+			case serr := <-fsyncDone:
+				if serr != nil {
+					t.Fatalf("repeat interactive Fsync failed: %v", serr)
+				}
+			case <-time.After(100 * time.Millisecond):
+				unblock()
+				t.Fatalf("repeat interactive Fsync stalled waiting on inFlightCreates")
+			}
+
+			// Release BatchCreate, close, drain, and verify remote data + clean staging dir.
+			unblock()
+			if err := f.Release(ctx); err != nil {
+				t.Fatalf("release: %v", err)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("drain: %v", err)
+			}
+			if wb.StagedCount() != 0 {
+				t.Fatalf("StagedCount after drain = %d, want 0", wb.StagedCount())
+			}
+			realIno := resolveBackendIno(wb, attr.Ino)
+			got := make([]byte, len(payload))
+			n, err := mem.ReadAt(ctx, realIno, 0, got)
+			if err != nil || n != len(payload) || !bytes.Equal(got, payload) {
+				t.Fatalf("remote payload = (%q, %d, %v), want %q", got[:n], n, err, payload)
+			}
+		})
+	}
+
+	t.Run("new_write_after_fsync_still_stages_newer_dirty_gen", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		gated := newGatedBatchCreateFS(mem)
+		cacheDir := t.TempDir()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var enterOnce, releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(unblock)
+
+		gated.onBatchCreate = func(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
+			enterOnce.Do(func() { close(entered) })
+			<-release
+			return mem.BatchCreate(ctx, items)
+		}
+
+		wb, err := New(gated, Config{
+			Policy:              PolicyWriteBack,
+			SyncMode:            SyncInteractive,
+			LazyStaging:         false,
+			Exclusive:           true,
+			FlushInterval:       time.Hour,
+			FlushDebounce:       time.Hour,
+			StreamingChunkBytes: -1,
+			CacheDir:            cacheDir,
+			WriteCacheFreeRatio: -1,
+		})
+		if err != nil {
+			t.Fatalf("new wb: %v", err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatalf("start wb: %v", err)
+		}
+		t.Cleanup(func() {
+			unblock()
+			_ = wb.Stop(ctx)
+		})
+
+		attr, f, err := wb.Create(ctx, inofs.RootIno, "dirty-after-fsync.dat", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		if _, err := f.WriteAt(ctx, 0, []byte("v1-data")); err != nil {
+			t.Fatalf("write1: %v", err)
+		}
+		if err := f.Fsync(ctx, false); err != nil {
+			t.Fatalf("fsync1: %v", err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for BatchCreate")
+		}
+
+		// Write newer bytes after Fsync while BatchCreate is in-flight;
+		// Flush must NOT falsely fast-path return because dirtyGen advanced!
+		if _, err := f.WriteAt(ctx, 0, []byte("v2-newer")); err != nil {
+			t.Fatalf("write2: %v", err)
+		}
+		flushDone := make(chan error, 1)
+		go func() {
+			flushDone <- f.Flush(ctx)
+		}()
+		select {
+		case ferr := <-flushDone:
+			unblock()
+			t.Fatalf("Flush after post-fsync write skipped staging while inFlightCreates was active: err=%v", ferr)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		unblock()
+		if ferr := <-flushDone; ferr != nil {
+			t.Fatalf("Flush failed: %v", ferr)
+		}
+		if err := f.Release(ctx); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+		if err := wb.Drain(ctx); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+		realIno := resolveBackendIno(wb, attr.Ino)
+		got := make([]byte, 8)
+		n, err := mem.ReadAt(ctx, realIno, 0, got)
+		if err != nil || n != 8 || string(got) != "v2-newer" {
+			t.Fatalf("remote payload = (%q, %d, %v), want v2-newer", got[:n], n, err)
+		}
+	})
+}

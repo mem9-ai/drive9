@@ -76,6 +76,14 @@ type renameParentsMetaSnap struct {
 	newParentGen   uint64
 }
 
+type renamePreCommitFence struct {
+	parentsValidBeforeBump bool
+	parents                renameParentsMetaSnap
+	hasSrcAttr             bool
+	srcAttr                inofs.Attr
+	srcAttrFence           attrFence
+}
+
 type metaCache struct {
 	cfg      Config
 	resolver inofs.NodeIDResolver
@@ -202,6 +210,167 @@ func (m *metaCache) renameParentsUnchanged(oldParent, newParent uint64, snap ren
 		m.dirMutGen[newParent] == snap.newParentGen
 }
 
+// prepareRename atomically captures any fresh srcAttr (when requested), bumps
+// parent dirMutGens and affected inode mutation sequences, and snapshots the
+// post-bump fences used by commitRename to detect concurrent mutations during
+// Inner.Rename.
+func (m *metaCache) prepareRename(
+	preSnap renameParentsMetaSnap,
+	oldParent, newParent uint64,
+	hasInvSrc bool, invSrcIno uint64, bumpInvSrcDir bool,
+	hasSrc bool, srcIno uint64, bumpSrcDir bool,
+	hasInvDst bool, invDstIno uint64, bumpInvDstDir bool,
+	hasDst bool, dstIno uint64, bumpDstDir bool,
+	wantSrcAttr bool,
+	now time.Time,
+) renamePreCommitFence {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var res renamePreCommitFence
+	res.parentsValidBeforeBump = m.resetGen == preSnap.resetGen &&
+		m.dirMutResetGen == preSnap.dirMutResetGen &&
+		m.dirMutGen[oldParent] == preSnap.oldParentGen &&
+		m.dirMutGen[newParent] == preSnap.newParentGen
+
+	if wantSrcAttr && res.parentsValidBeforeBump && hasSrc && srcIno != 0 && m.attrEnabled() {
+		if elem, ok := m.attrMap[srcIno]; ok {
+			item := elem.Value.(*attrEntry)
+			if !now.After(item.expiresAt) && item.attr.Kind != inofs.KindDir {
+				res.srcAttr = item.attr
+				res.hasSrcAttr = true
+			}
+		}
+	}
+
+	m.bumpDirMutGenLocked(oldParent)
+	if newParent != oldParent {
+		m.bumpDirMutGenLocked(newParent)
+	}
+	if hasInvSrc {
+		m.bumpInoAttrMutLocked(invSrcIno)
+		if bumpInvSrcDir {
+			m.bumpDirMutGenLocked(invSrcIno)
+		}
+	}
+	if hasSrc && (!hasInvSrc || srcIno != invSrcIno) {
+		m.bumpInoAttrMutLocked(srcIno)
+		if bumpSrcDir {
+			m.bumpDirMutGenLocked(srcIno)
+		}
+	}
+	if hasInvDst {
+		m.bumpInoAttrMutLocked(invDstIno)
+		if bumpInvDstDir {
+			m.bumpDirMutGenLocked(invDstIno)
+		}
+	}
+	if hasDst && (!hasInvDst || dstIno != invDstIno) {
+		m.bumpInoAttrMutLocked(dstIno)
+		if bumpDstDir {
+			m.bumpDirMutGenLocked(dstIno)
+		}
+	}
+
+	res.parents = renameParentsMetaSnap{
+		resetGen:       m.resetGen,
+		dirMutResetGen: m.dirMutResetGen,
+		oldParentGen:   m.dirMutGen[oldParent],
+		newParentGen:   m.dirMutGen[newParent],
+	}
+	if res.hasSrcAttr {
+		res.srcAttrFence = attrFence{
+			resetGen:     m.resetGen,
+			attrResetGen: m.attrResetGen,
+			inoAttrSeq:   m.inoAttrMutSeq[srcIno],
+		}
+	}
+	return res
+}
+
+// commitRename applies post-Rename invalidations and, on successful
+// non-exchange renames whose parent/inode fences remained uncontested,
+// preserves the moved positive dentry at (newParent, newName) and (when
+// permitted) the moved regular/symlink inode's attribute with updated Ctime.
+func (m *metaCache) commitRename(
+	oldParent uint64, oldName string,
+	newParent uint64, newName string,
+	renameErr error, exchange, identitiesValid bool,
+	hasInvSrc bool, invSrcIno uint64, invSrcMaybeDir bool,
+	hasSrc bool, srcIno uint64, srcMaybeDir bool,
+	sameInoDst bool,
+	preCommit renamePreCommitFence,
+	allowPreserveSrcAttr bool,
+	now time.Time,
+) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	oldParentClean := m.resetGen == preCommit.parents.resetGen &&
+		m.dirMutResetGen == preCommit.parents.dirMutResetGen &&
+		m.dirMutGen[oldParent] == preCommit.parents.oldParentGen
+	newParentClean := m.resetGen == preCommit.parents.resetGen &&
+		m.dirMutResetGen == preCommit.parents.dirMutResetGen &&
+		m.dirMutGen[newParent] == preCommit.parents.newParentGen
+	parentsClean := preCommit.parentsValidBeforeBump && oldParentClean && newParentClean
+	srcAttrClean := allowPreserveSrcAttr &&
+		parentsClean &&
+		preCommit.hasSrcAttr &&
+		m.resetGen == preCommit.srcAttrFence.resetGen &&
+		m.attrResetGen == preCommit.srcAttrFence.attrResetGen &&
+		m.inoAttrMutSeq[srcIno] == preCommit.srcAttrFence.inoAttrSeq &&
+		(preCommit.srcAttr.Revision == 0 || m.inoMaxRev[srcIno] <= preCommit.srcAttr.Revision)
+
+	m.invalidateAttrLocked(oldParent)
+	if newParent != oldParent {
+		m.invalidateAttrLocked(newParent)
+	}
+	m.invalidateDentryLocked(oldParent, oldName)
+	m.invalidateDentryLocked(newParent, newName)
+	m.invalidateDirListingOnlyLocked(oldParent)
+	if newParent != oldParent {
+		m.invalidateDirListingOnlyLocked(newParent)
+	}
+
+	if hasInvSrc && (!hasSrc || invSrcIno != srcIno) {
+		m.invalidateAttrLocked(invSrcIno)
+		if invSrcMaybeDir || !identitiesValid {
+			m.invalidateDirListingOnlyLocked(invSrcIno)
+		}
+	}
+	if hasSrc {
+		if srcAttrClean {
+			m.bumpInoAttrMutLocked(srcIno)
+			preserved := preCommit.srcAttr
+			if now.After(preserved.Ctime) {
+				preserved.Ctime = now
+			}
+			m.putAttrIfNewerLocked(preserved, now)
+		} else {
+			m.invalidateAttrLocked(srcIno)
+		}
+		if srcMaybeDir || !identitiesValid {
+			m.invalidateDirListingOnlyLocked(srcIno)
+		}
+	}
+
+	if renameErr == nil && !exchange {
+		if (oldParent != newParent || oldName != newName) && oldParentClean && !sameInoDst {
+			if m.negEntryEnabled(oldName) && oldName != "." && oldName != ".." {
+				m.putDentryLocked(oldParent, oldName, false, 0, now.Add(m.cfg.NegativeTTL))
+			}
+		}
+		if hasSrc && srcIno != 0 && identitiesValid && parentsClean && newName != "." && newName != ".." {
+			if m.cfg.PreparePublishedPage != nil {
+				m.bumpDirObservedLocked(newParent)
+			}
+			if m.posEntryEnabled() {
+				m.putDentryLocked(newParent, newName, true, srcIno, now.Add(m.cfg.EntryTTL))
+			}
+		}
+	}
+}
+
 // bumpDirObservedLocked advances only dirMutGen[dirIno] without touching
 // inoAttrMutSeq. Published directories use this when Lookup or a partial page
 // observes children so an in-flight older listing cannot install as complete,
@@ -239,14 +408,6 @@ func (m *metaCache) bumpDirMutGen(dirIno uint64) {
 	}
 	m.mu.Lock()
 	m.bumpDirMutGenLocked(dirIno)
-	m.mu.Unlock()
-}
-
-func (m *metaCache) bumpDirMutGens(dirInos ...uint64) {
-	m.mu.Lock()
-	for _, ino := range dirInos {
-		m.bumpDirMutGenLocked(ino)
-	}
 	m.mu.Unlock()
 }
 
@@ -456,6 +617,28 @@ func (m *metaCache) invalidateAttr(ino uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.invalidateAttrLocked(ino)
+}
+
+// takeAttr atomically reads any fresh cached attribute and observed revision
+// high-water mark for ino, then invalidates ino's cached attribute and bumps
+// its attribute-mutation sequence.
+func (m *metaCache) takeAttr(ino uint64, now time.Time) (inofs.Attr, bool, int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var attr inofs.Attr
+	var ok bool
+	if m.attrEnabled() {
+		if elem, exists := m.attrMap[ino]; exists {
+			item := elem.Value.(*attrEntry)
+			if !now.After(item.expiresAt) {
+				attr = item.attr
+				ok = true
+			}
+		}
+	}
+	maxRev := m.inoMaxRev[ino]
+	m.invalidateAttrLocked(ino)
+	return attr, ok, maxRev
 }
 
 func (m *metaCache) invalidateAttrLocked(ino uint64) {

@@ -356,6 +356,9 @@ type FS struct {
 	inFlightLinks          map[uint64]int
 	linkGen                uint64
 	inFlightOpens          map[uint64]int
+	inFlightDirectMut      map[uint64]int
+	inFlightGlobalMut      int
+	openAttr               map[uint64]inofs.Attr
 	tempToReal             map[uint64]uint64
 	realToTemp             map[uint64]uint64
 	openCounts             map[uint64]int
@@ -432,6 +435,8 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 		inFlightCreates:     make(map[uint64]chan struct{}),
 		inFlightLinks:       make(map[uint64]int),
 		inFlightOpens:       make(map[uint64]int),
+		inFlightDirectMut:   make(map[uint64]int),
+		openAttr:            make(map[uint64]inofs.Attr),
 		tempToReal:          make(map[uint64]uint64),
 		realToTemp:          make(map[uint64]uint64),
 		openCounts:          make(map[uint64]int),
@@ -666,6 +671,98 @@ func (w *FS) inodeFlushedSinceLocked(ino, since uint64) bool {
 	return w.flushGenFloor > since || w.inodeFlushGen[ino] > since
 }
 
+func (w *FS) useOpenAttr() bool {
+	return w.cfg.Exclusive && w.cfg.Policy != PolicyWriteSync
+}
+
+func (w *FS) setOpenAttrLocked(realIno uint64, attr inofs.Attr) {
+	if !w.useOpenAttr() || realIno <= inofs.RootIno || IsTempIno(realIno) {
+		return
+	}
+	if attr.Kind != inofs.KindRegular || w.unlinkedInos[realIno] {
+		return
+	}
+	if w.inFlightGlobalMut > 0 || w.inFlightLinks[realIno] > 0 || w.inFlightDirectMut[realIno] > 0 {
+		delete(w.openAttr, realIno)
+		return
+	}
+	if w.openCounts[realIno] == 0 && w.inodes[realIno] == nil {
+		delete(w.openAttr, realIno)
+		return
+	}
+	if attr.Ino == 0 {
+		attr.Ino = realIno
+	}
+	w.openAttr[realIno] = attr
+}
+
+func (w *FS) canReadOpenAttrLocked(realIno uint64) (inofs.Attr, bool) {
+	if !w.useOpenAttr() || realIno <= inofs.RootIno || IsTempIno(realIno) {
+		return inofs.Attr{}, false
+	}
+	if w.inFlightGlobalMut > 0 || w.inFlightLinks[realIno] > 0 || w.inFlightDirectMut[realIno] > 0 {
+		return inofs.Attr{}, false
+	}
+	a, ok := w.openAttr[realIno]
+	if !ok || a.Kind != inofs.KindRegular {
+		return inofs.Attr{}, false
+	}
+	return a, true
+}
+
+func (w *FS) deleteOpenAttrLocked(realIno uint64) {
+	if realIno == 0 {
+		clear(w.openAttr)
+		return
+	}
+	delete(w.openAttr, realIno)
+}
+
+func (w *FS) gcOpenAttrLocked(realIno uint64) {
+	if w.openCounts[realIno] == 0 && w.inodes[realIno] == nil {
+		delete(w.openAttr, realIno)
+	}
+}
+
+func (w *FS) beginDirectMutLocked(realIno uint64) {
+	if !w.useOpenAttr() {
+		return
+	}
+	if realIno == 0 {
+		w.inFlightGlobalMut++
+		clear(w.openAttr)
+		return
+	}
+	w.inFlightDirectMut[realIno]++
+	delete(w.openAttr, realIno)
+}
+
+func (w *FS) endDirectMutLocked(realIno uint64, fresh *inofs.Attr) {
+	if !w.useOpenAttr() {
+		return
+	}
+	if realIno == 0 {
+		if w.inFlightGlobalMut > 0 {
+			w.inFlightGlobalMut--
+		}
+		clear(w.openAttr)
+		if fresh != nil {
+			w.setOpenAttrLocked(fresh.Ino, *fresh)
+		}
+		return
+	}
+	if c := w.inFlightDirectMut[realIno]; c <= 1 {
+		delete(w.inFlightDirectMut, realIno)
+	} else {
+		w.inFlightDirectMut[realIno] = c - 1
+	}
+	if fresh != nil && fresh.Kind == inofs.KindRegular {
+		w.setOpenAttrLocked(realIno, *fresh)
+	} else {
+		delete(w.openAttr, realIno)
+	}
+}
+
 func applyBufOverlayToAttrLocked(buf *inodeBuf, attr *inofs.Attr) {
 	if buf == nil || attr == nil {
 		return
@@ -839,7 +936,14 @@ func (w *FS) captureBaseRevisionIfClean(ctx context.Context, ino uint64) (int64,
 	_, isTemp := w.tempNodes[resolved]
 	buf := w.inodes[resolved]
 	snapSeq := w.flushDoneSeq
+	preFlushGen := w.flushCommitGen
 	needFetch := !isTemp && !IsTempIno(resolved) && (buf == nil || !buf.hasBaseRevision)
+	if needFetch {
+		if a, ok := w.canReadOpenAttrLocked(resolved); ok && a.Revision > 0 {
+			w.mu.Unlock()
+			return a.Revision, a.Size, true, snapSeq, nil
+		}
+	}
 	w.mu.Unlock()
 	if !needFetch {
 		return 0, 0, false, snapSeq, nil
@@ -847,6 +951,13 @@ func (w *FS) captureBaseRevisionIfClean(ctx context.Context, ino uint64) (int64,
 	attr, err := w.Inner.GetAttr(ctx, resolved)
 	if err != nil {
 		return 0, 0, false, snapSeq, err
+	}
+	if w.useOpenAttr() {
+		w.mu.Lock()
+		if !w.inodeFlushedSinceLocked(resolved, preFlushGen) && attr.Ino == resolved {
+			w.setOpenAttrLocked(resolved, attr)
+		}
+		w.mu.Unlock()
 	}
 	if attr.Revision <= 0 {
 		return 0, 0, false, snapSeq, nil
@@ -880,8 +991,12 @@ func (w *FS) refreshBaseRevLocked(
 		if hasBaseRev && w.flushDoneSeq == snapSeq {
 			return resolved, baseRev, baseSize, true, nil
 		}
+		if a, ok := w.canReadOpenAttrLocked(resolved); ok && a.Revision > 0 {
+			return resolved, a.Revision, a.Size, true, nil
+		}
 		target := resolved
 		seqBefore := w.flushDoneSeq
+		preFlushGen := w.flushCommitGen
 		w.mu.Unlock()
 		attr, err := w.Inner.GetAttr(ctx, target)
 		w.mu.Lock()
@@ -896,6 +1011,9 @@ func (w *FS) refreshBaseRevLocked(
 			snapSeq = w.flushDoneSeq
 			hasBaseRev = false
 			continue
+		}
+		if !w.inodeFlushedSinceLocked(target, preFlushGen) && attr.Ino == resolved {
+			w.setOpenAttrLocked(resolved, attr)
 		}
 		if attr.Revision > 0 {
 			return resolved, attr.Revision, attr.Size, true, nil
@@ -1581,10 +1699,12 @@ func (w *FS) overlayLookupAttrWithPin(
 	if _, pending := w.pendingDentries[dk]; pending || w.inodeFlushedSinceLocked(attr.Ino, preFlushGen) {
 		return inofs.Attr{}, true, nil
 	}
+	w.setOpenAttrLocked(attr.Ino, attr)
 	return w.overlayAttrLocked(attr, innerReceipt, outerReceipt), false, nil
 }
 
 func (w *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	bypass := inofs.BypassCacheFrom(ctx)
 	for attempt := 0; attempt < maxFlushAttrRetries; attempt++ {
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
@@ -1604,17 +1724,33 @@ func (w *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 			w.mu.Unlock()
 			return attr, nil
 		}
+		if !bypass {
+			if baseAttr, ok := w.canReadOpenAttrLocked(resolved); ok {
+				out := w.overlayAttrLocked(baseAttr, nil, nil)
+				w.mu.Unlock()
+				return out, nil
+			}
+		}
 		preFlushGen := w.flushCommitGen
 		w.mu.Unlock()
 
 		attr, err := w.Inner.GetAttr(ctx, resolved)
 		if err != nil {
+			if errors.Is(err, inofs.ErrNotFound) {
+				w.mu.Lock()
+				w.deleteOpenAttrLocked(resolved)
+				w.mu.Unlock()
+			}
 			return inofs.Attr{}, err
 		}
 
 		w.mu.Lock()
 		curResolved := w.resolveInoLocked(ino)
 		if w.unlinkedInos[curResolved] || w.unlinkedInos[attr.Ino] {
+			w.deleteOpenAttrLocked(curResolved)
+			if attr.Ino != curResolved {
+				w.deleteOpenAttrLocked(attr.Ino)
+			}
 			w.mu.Unlock()
 			return inofs.Attr{}, inofs.ErrNotFound
 		}
@@ -1627,6 +1763,9 @@ func (w *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 				return inofs.Attr{}, ctxErr
 			}
 			continue
+		}
+		if attr.Ino == curResolved {
+			w.setOpenAttrLocked(curResolved, attr)
 		}
 		out := w.overlayAttrLocked(attr, nil, nil)
 		w.mu.Unlock()
@@ -1847,15 +1986,21 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			curSize = buf.effectiveDirtySize()
 		} else if buf.hasBaseSize {
 			curSize = buf.effectiveSize(buf.baseSize)
+		} else if a, ok := w.canReadOpenAttrLocked(resolved); ok && a.Size >= 0 {
+			buf.baseSize = a.Size
+			buf.hasBaseSize = true
+			curSize = buf.effectiveSize(a.Size)
 		} else {
 			target := resolved
 			seqBefore := w.flushDoneSeq
+			preFlushGen := w.flushCommitGen
 			w.mu.Unlock()
 			remoteAttr, gerr := w.Inner.GetAttr(ctx, target)
 			w.mu.Lock()
 			if gerr != nil {
 				if w.inodes[target] == buf && !buf.hasPendingFlush() && !buf.hasInFlightFlush() && !buf.hasLogicalSize {
 					delete(w.inodes, target)
+					w.gcOpenAttrLocked(target)
 					w.syncInoPinLocked(target)
 				}
 				w.mu.Unlock()
@@ -1867,6 +2012,9 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 				return inofs.Attr{}, inofs.ErrNotFound
 			}
 			buf = w.getOrCreateBufLocked(resolved)
+			if !w.inodeFlushedSinceLocked(target, preFlushGen) && remoteAttr.Ino == resolved {
+				w.setOpenAttrLocked(resolved, remoteAttr)
+			}
 			if !buf.hasBaseSize && w.flushDoneSeq == seqBefore && remoteAttr.Size >= 0 {
 				buf.baseSize = remoteAttr.Size
 				buf.hasBaseSize = true
@@ -1921,15 +2069,18 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		}
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
+		w.beginDirectMutLocked(resolved)
 		w.mu.Unlock()
 		attr, err := w.Inner.SetAttr(ctx, resolved, req)
 		if err != nil {
 			w.mu.Lock()
+			w.endDirectMutLocked(resolved, nil)
 			w.recordInodeFlushCommitLocked(resolved)
 			w.mu.Unlock()
 			return inofs.Attr{}, err
 		}
 		w.mu.Lock()
+		w.endDirectMutLocked(resolved, &attr)
 		w.recordInodeFlushCommitLocked(resolved)
 		if attr.Ino != 0 && attr.Ino != resolved {
 			w.recordInodeFlushCommitLocked(attr.Ino)
@@ -1938,11 +2089,13 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		w.mu.Unlock()
 		return out, nil
 	}
+	w.beginDirectMutLocked(resolved)
 	w.mu.Unlock()
 
 	attr, err := w.Inner.SetAttr(ctx, resolved, req)
 	if err != nil {
 		w.mu.Lock()
+		w.endDirectMutLocked(resolved, nil)
 		w.recordInodeFlushCommitLocked(resolved)
 		w.mu.Unlock()
 		return inofs.Attr{}, err
@@ -1953,6 +2106,7 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			updateBufBaseRevisionLocked(buf, attr)
 		}
 	}
+	w.endDirectMutLocked(resolved, &attr)
 	w.recordInodeFlushCommitLocked(resolved)
 	if attr.Ino != 0 && attr.Ino != resolved {
 		w.recordInodeFlushCommitLocked(attr.Ino)
@@ -2155,24 +2309,36 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 			if innerReceipt != nil {
 				defer innerReceipt.ReleaseAll(w.pinner)
 			}
+			mayTruncExisting := int(flags)&os.O_TRUNC != 0 && int(flags)&os.O_EXCL == 0
+			if mayTruncExisting {
+				w.mu.Lock()
+				w.beginDirectMutLocked(0)
+				w.mu.Unlock()
+			}
 			attr, innerFile, err := w.Inner.Create(innerCtx, resParent, name, mode, flags)
 			if err != nil {
-				if int(flags)&os.O_TRUNC != 0 && int(flags)&os.O_EXCL == 0 {
+				if mayTruncExisting {
 					w.mu.Lock()
+					w.endDirectMutLocked(0, nil)
 					w.recordInodeFlushCommitLocked(0)
 					w.mu.Unlock()
 				}
 				return inofs.Attr{}, nil, err
 			}
+			realIno := attr.Ino
+			w.mu.Lock()
 			if int(flags)&os.O_TRUNC != 0 {
-				w.mu.Lock()
-				w.recordInodeFlushCommitLocked(attr.Ino)
-				attr = w.overlayAttrLocked(attr, innerReceipt, outerReceipt)
-				w.mu.Unlock()
-			} else {
-				attr = w.overlayAttrWithPin(attr, innerReceipt, outerReceipt)
+				w.recordInodeFlushCommitLocked(realIno)
 			}
-			w.incOpen(attr.Ino)
+			w.openCounts[realIno]++
+			w.syncInoPinLocked(realIno)
+			if mayTruncExisting {
+				w.endDirectMutLocked(0, &attr)
+			} else {
+				w.setOpenAttrLocked(realIno, attr)
+			}
+			attr = w.overlayAttrLocked(attr, innerReceipt, outerReceipt)
+			w.mu.Unlock()
 			return attr, &wbFile{fs: w, ino: attr.Ino, inner: innerFile, writable: inofs.IsWriteFlags(flags | uint32(os.O_RDWR))}, nil
 		}
 	}
@@ -2316,10 +2482,18 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		w.mu.Unlock()
 		return &wbFile{fs: w, ino: ino, writable: inofs.IsWriteFlags(flags)}, nil
 	}
+	isTrunc := int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags)
 	w.inFlightOpens[resolved]++
+	if isTrunc {
+		w.beginDirectMutLocked(resolved)
+	}
 	w.mu.Unlock()
+	directMutActive := isTrunc
 	defer func() {
 		w.mu.Lock()
+		if directMutActive {
+			w.endDirectMutLocked(resolved, nil)
+		}
 		if c := w.inFlightOpens[resolved]; c <= 1 {
 			delete(w.inFlightOpens, resolved)
 		} else {
@@ -2330,15 +2504,18 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 
 	innerFile, err := w.Inner.Open(ctx, resolved, flags)
 	if err != nil {
-		if int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags) {
+		if isTrunc {
 			w.mu.Lock()
+			directMutActive = false
+			w.endDirectMutLocked(resolved, nil)
 			w.recordInodeFlushCommitLocked(resolved)
 			w.mu.Unlock()
 		}
 		return nil, err
 	}
-	if int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags) {
+	if isTrunc {
 		var hadBuf bool
+		var preFlushGen uint64
 		w.mu.Lock()
 		if buf, ok := w.inodes[resolved]; ok {
 			hadBuf = true
@@ -2364,7 +2541,10 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			buf.streamReady = false
 			w.syncBufAccountingLocked(buf)
 		}
+		directMutActive = false
+		w.endDirectMutLocked(resolved, nil)
 		w.recordInodeFlushCommitLocked(resolved)
+		preFlushGen = w.flushCommitGen
 		w.mu.Unlock()
 		if hadBuf && w.needsBaseRevision() {
 			truncAttr, gerr := w.Inner.GetAttr(ctx, resolved)
@@ -2379,6 +2559,9 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 				} else if gerr != nil {
 					buf.baseRevErr = gerr
 				}
+			}
+			if gerr == nil && !w.inodeFlushedSinceLocked(resolved, preFlushGen) && truncAttr.Ino == resolved {
+				w.setOpenAttrLocked(resolved, truncAttr)
 			}
 			w.mu.Unlock()
 		}
@@ -2403,6 +2586,7 @@ func (w *FS) decOpen(ino uint64) {
 	} else {
 		w.openCounts[key] = c - 1
 	}
+	w.gcOpenAttrLocked(key)
 	w.syncInoPinLocked(key)
 	w.mu.Unlock()
 }
@@ -2434,7 +2618,14 @@ func (w *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 				return err
 			}
 			if !async {
-				return w.Inner.Unlink(ctx, resParent, name)
+				w.mu.Lock()
+				w.beginDirectMutLocked(0)
+				w.mu.Unlock()
+				uerr := w.Inner.Unlink(ctx, resParent, name)
+				w.mu.Lock()
+				w.endDirectMutLocked(0, nil)
+				w.mu.Unlock()
+				return uerr
 			}
 			retry, err := w.enqueueAsyncUnlink(ctx, resParent, name)
 			if retry {
@@ -2568,6 +2759,7 @@ func (w *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 	}
 	w.inFlightLinks[resIno]++
 	w.linkGen++
+	w.deleteOpenAttrLocked(resIno)
 	w.mu.Unlock()
 	defer func() {
 		w.mu.Lock()
@@ -2577,6 +2769,7 @@ func (w *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 			w.inFlightLinks[resIno] = c - 1
 		}
 		w.linkGen++
+		w.deleteOpenAttrLocked(resIno)
 		w.mu.Unlock()
 	}()
 
@@ -2688,7 +2881,14 @@ func (w *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 			}
 		}
 	}
-	return w.Inner.Rename(ctx, resOld, oldName, resNew, newName, flags)
+	w.mu.Lock()
+	w.beginDirectMutLocked(0)
+	w.mu.Unlock()
+	rerr := w.Inner.Rename(ctx, resOld, oldName, resNew, newName, flags)
+	w.mu.Lock()
+	w.endDirectMutLocked(0, nil)
+	w.mu.Unlock()
+	return rerr
 }
 
 func (w *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
@@ -3198,9 +3398,11 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		}
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
+		w.beginDirectMutLocked(resolved)
 		w.mu.Unlock()
 		err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 		w.mu.Lock()
+		w.endDirectMutLocked(resolved, nil)
 		w.recordInodeFlushCommitLocked(resolved)
 		w.mu.Unlock()
 		return err
@@ -3243,9 +3445,11 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		}
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
+		w.beginDirectMutLocked(resolved)
 		w.mu.Unlock()
 		err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 		w.mu.Lock()
+		w.endDirectMutLocked(resolved, nil)
 		w.recordInodeFlushCommitLocked(resolved)
 		w.mu.Unlock()
 		return err
@@ -3280,9 +3484,11 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 	}
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
+	w.beginDirectMutLocked(resolved)
 	w.mu.Unlock()
 	err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 	w.mu.Lock()
+	w.endDirectMutLocked(resolved, nil)
 	w.recordInodeFlushCommitLocked(resolved)
 	w.mu.Unlock()
 	return err
@@ -3372,6 +3578,17 @@ func (w *FS) persistStageForInodeCtx(ctx context.Context, ino uint64, syncNow bo
 			return nil
 		}
 		_, isTemp := w.tempNodes[resolved]
+		buf := w.inodes[resolved]
+		if !isTemp && (buf == nil || !buf.hasPendingFlush()) {
+			w.mu.Unlock()
+			return nil
+		}
+		if buf != nil && buf.stagedOnDisk && buf.stageFile != "" &&
+			buf.stagedDirtyGen == buf.dirtyGen && buf.stagedIsTemp == isTemp &&
+			(!syncNow || buf.stagedSynced) {
+			w.mu.Unlock()
+			return nil
+		}
 		if isTemp && !waitedInFlightCreate {
 			if doneCh := w.inFlightCreates[resolved]; doneCh != nil {
 				w.mu.Unlock()
@@ -3380,11 +3597,6 @@ func (w *FS) persistStageForInodeCtx(ctx context.Context, ino uint64, syncNow bo
 				}
 				continue
 			}
-		}
-		buf := w.inodes[resolved]
-		if !isTemp && (buf == nil || !buf.hasPendingFlush()) {
-			w.mu.Unlock()
-			return nil
 		}
 		if buf == nil {
 			buf = w.getOrCreateBufLocked(resolved)
@@ -3432,12 +3644,6 @@ func (w *FS) persistStageWithStageMuLocked(
 			return true, nil, nil
 		}
 		tn, isTemp := w.tempNodes[resolved]
-		if isTemp && waitInFlightCreate {
-			if doneCh := w.inFlightCreates[resolved]; doneCh != nil {
-				w.mu.Unlock()
-				return false, doneCh, nil
-			}
-		}
 		curBuf := w.inodes[resolved]
 		if curBuf != buf {
 			if !isTemp && (curBuf == nil || !curBuf.hasPendingFlush()) {
@@ -3455,6 +3661,12 @@ func (w *FS) persistStageWithStageMuLocked(
 			if !syncNow || buf.stagedSynced {
 				w.mu.Unlock()
 				return true, nil, nil
+			}
+			if isTemp && waitInFlightCreate {
+				if doneCh := w.inFlightCreates[resolved]; doneCh != nil {
+					w.mu.Unlock()
+					return false, doneCh, nil
+				}
 			}
 			existingFile := buf.stageFile
 			w.mu.Unlock()
@@ -3479,6 +3691,12 @@ func (w *FS) persistStageWithStageMuLocked(
 			}
 			w.mu.Unlock()
 			continue
+		}
+		if isTemp && waitInFlightCreate {
+			if doneCh := w.inFlightCreates[resolved]; doneCh != nil {
+				w.mu.Unlock()
+				return false, doneCh, nil
+			}
 		}
 		forceRewrite = false
 

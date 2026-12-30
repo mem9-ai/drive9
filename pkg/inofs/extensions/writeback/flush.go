@@ -704,6 +704,11 @@ func (w *FS) commitTempBatch(
 		}
 		w.flushDoneSeq++
 		w.recordInodeFlushCommitLocked(realIno)
+		if attr.Kind == inofs.KindRegular {
+			w.setOpenAttrLocked(realIno, attr)
+		} else {
+			w.deleteOpenAttrLocked(realIno)
+		}
 		if batchReceipt != nil && batchReceipt.Take(realIno) {
 			needPin := w.needPinLocked(realIno)
 			if needPin && !w.pinnedInos[realIno] {
@@ -1083,6 +1088,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			w.spill.recordFlushError(err, !isTransientCommitErr(err))
 		}
 		w.mu.Lock()
+		w.deleteOpenAttrLocked(realIno)
 		hadNewMutations := buf.dirtyGen != snapDirtyGen
 		if remoteDataCommitted {
 			// Data and truncate/size already committed remotely; only trailing
@@ -1161,9 +1167,23 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			delete(w.inodes, realIno)
 			w.syncInoPinLocked(realIno)
 		}
+		if hasCommittedAttr && committedAttr.Kind == inofs.KindRegular {
+			w.setOpenAttrLocked(realIno, committedAttr)
+		} else if anyRemoteCommit {
+			w.deleteOpenAttrLocked(realIno)
+		} else {
+			w.gcOpenAttrLocked(realIno)
+		}
 	} else {
 		if hasCommittedAttr {
 			updateBufCommittedAttrLocked(buf, committedAttr)
+			if committedAttr.Kind == inofs.KindRegular {
+				w.setOpenAttrLocked(realIno, committedAttr)
+			} else {
+				w.deleteOpenAttrLocked(realIno)
+			}
+		} else if anyRemoteCommit {
+			w.deleteOpenAttrLocked(realIno)
 		}
 		buf.stageOpID = newStageOpID()
 		if buf.stagedOnDisk {
@@ -1356,6 +1376,9 @@ func (w *FS) Stop(ctx context.Context) error {
 	clear(w.unlinkedInos)
 	clear(w.stagedTempRealInos)
 	clear(w.externalPins)
+	clear(w.openAttr)
+	clear(w.inFlightDirectMut)
+	w.inFlightGlobalMut = 0
 	for ino := range w.pinnedInos {
 		delete(w.pinnedInos, ino)
 		if w.pinner != nil {
