@@ -43,3 +43,26 @@ func TestGitDependencyBindingCredential(t *testing.T) {
 		})
 	}
 }
+
+func TestGitDependencyControlBinding(t *testing.T) {
+	f := newV2FSBindingFixture(t, func(cfg *MountConfig) { cfg.APIKey = "d9gitmnt_fixture"; cfg.OmitProcessStateCredentials = true })
+	f.mock.setTokenProof(http.StatusForbidden, "")
+	if _, err := f.requestBind("/.deps", "unselected"); err == nil {
+		t.Fatal("accepted unselected FS")
+	}
+	if f.mock.publishedCaps.Load() != 0 {
+		t.Fatal("probed an unauthorized target")
+	}
+	for range 2 {
+		bound, err := f.requestBind("/.deps", "git-tools")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bound == nil || bound.Path != "/.deps" || bound.FSID != "git-tools" {
+			t.Fatalf("unexpected binding %+v", bound)
+		}
+	}
+	if f.mock.publishedCaps.Load() < 2 {
+		t.Fatal("expected a fresh published target probe on repeat bind")
+	}
+}
