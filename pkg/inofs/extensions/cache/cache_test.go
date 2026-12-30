@@ -3986,6 +3986,14 @@ type stagedWriteSegmentsFS struct {
 
 	onAfterWriteSegments  func(ctx context.Context, ino uint64, segs []inofs.WriteSegment, attr inofs.Attr)
 	onBeforeWriteSegments func(ctx context.Context, ino uint64, segs []inofs.WriteSegment)
+	onBeforeReadAt        func(ctx context.Context, ino uint64, off int64, dstLen int)
+}
+
+func (f *stagedWriteSegmentsFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+	if f.onBeforeReadAt != nil {
+		f.onBeforeReadAt(ctx, ino, off, len(dst))
+	}
+	return f.mem.ReadAt(ctx, ino, off, dst)
 }
 
 func (f *stagedWriteSegmentsFS) WriteSegments(ctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
@@ -4394,4 +4402,375 @@ func TestCacheReadAtDuringActiveWriteAndSetAttrModeNeverMixesStaleL1Blocks(t *te
 			}
 		})
 	}
+}
+
+// nonBatchHookFS exposes inofs.Filesystem without inofs.BatchWriter so tests
+// exercise cache.FS.WriteAt's non-BatchWriter ext-write fencing path.
+type nonBatchHookFS struct {
+	inofs.BaseFS
+	mem            *inofs.MemFS
+	onBeforeReadAt func(ctx context.Context, ino uint64, off int64, dstLen int)
+}
+
+func (f *nonBatchHookFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+	if f.onBeforeReadAt != nil {
+		f.onBeforeReadAt(ctx, ino, off, len(dst))
+	}
+	return f.mem.ReadAt(ctx, ino, off, dst)
+}
+
+func TestCacheReadAtWriteStartingAfterFirstBlockAcquiredNeverMixesVersions(t *testing.T) {
+	const blockSize = 4096
+
+	for _, concurrency := range []int{4, 1} {
+		mode := "parallel"
+		if concurrency == 1 {
+			mode = "sequential"
+		}
+
+		t.Run(mode+"_write_completes_before_tail_miss", func(t *testing.T) {
+			ctx := context.Background()
+			mem := inofs.NewMemFS()
+			tailMissEntered := make(chan struct{})
+			releaseTailMiss := make(chan struct{})
+			var missOnce, releaseOnce sync.Once
+			unblockMiss := func() { releaseOnce.Do(func() { close(releaseTailMiss) }) }
+			t.Cleanup(unblockMiss)
+
+			backend := &stagedWriteSegmentsFS{
+				BaseFS: inofs.BaseFS{Inner: mem},
+				mem:    mem,
+				onBeforeReadAt: func(_ context.Context, _ uint64, off int64, _ int) {
+					if off == blockSize {
+						missOnce.Do(func() {
+							close(tailMissEntered)
+							<-releaseTailMiss
+						})
+					}
+				},
+			}
+
+			c := New(backend, Config{
+				Exclusive:               true,
+				AttrTTL:                 time.Hour,
+				EntryTTL:                time.Hour,
+				DirTTL:                  time.Hour,
+				BlockSize:               blockSize,
+				ParallelReadConcurrency: concurrency,
+				ReadaheadBlocks:         -1,
+			})
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			// Seed 2-block file of 'A' directly on backend, then warm ONLY block 0 in L1.
+			attr, fh, err := mem.Create(ctx, inofs.RootIno, "post-admit.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			_ = fh.Release(ctx)
+			seedA := bytes.Repeat([]byte{'A'}, 2*blockSize)
+			szA := int64(len(seedA))
+			if _, err := mem.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seedA}}, &szA); err != nil {
+				t.Fatalf("seed WriteSegments: %v", err)
+			}
+			if _, err := c.GetAttr(ctx, attr.Ino); err != nil {
+				t.Fatalf("warm GetAttr: %v", err)
+			}
+			blk0 := make([]byte, blockSize)
+			if n, err := c.ReadAt(ctx, attr.Ino, 0, blk0); err != nil || n != blockSize {
+				t.Fatalf("warm block 0 ReadAt = (%d, %v)", n, err)
+			}
+			if !c.data.hasBlock(attr.Ino, 0) || c.data.hasBlock(attr.Ino, 1) {
+				t.Fatalf("expected only block 0 cached in L1: blk0=%v blk1=%v",
+					c.data.hasBlock(attr.Ino, 0), c.data.hasBlock(attr.Ino, 1))
+			}
+
+			type readRes struct {
+				data []byte
+				err  error
+			}
+			readCh := make(chan readRes, 1)
+			go func() {
+				buf := make([]byte, 2*blockSize)
+				n, rerr := c.ReadAt(ctx, attr.Ino, 0, buf)
+				readCh <- readRes{data: buf[:n], err: rerr}
+			}()
+
+			// Wait until ReadAt has passed admission, acquired block 0 from L1,
+			// and block 1's miss is about to read from the backend.
+			<-tailMissEntered
+
+			// Now start and complete a single write replacing both blocks with 'B'.
+			payloadB := bytes.Repeat([]byte{'B'}, 2*blockSize)
+			szB := int64(len(payloadB))
+			if _, err := c.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payloadB}}, &szB); err != nil {
+				unblockMiss()
+				t.Fatalf("WriteSegments 'B': %v", err)
+			}
+			unblockMiss()
+
+			res := <-readCh
+			if res.err != nil {
+				t.Fatalf("ReadAt failed: %v", res.err)
+			}
+			if !bytes.Equal(res.data, payloadB) {
+				t.Fatalf("ReadAt returned mixed/stale bytes: len=%d blk0=%q blk1=%q, want 8KiB of 'B'",
+					len(res.data), res.data[:1], res.data[blockSize:blockSize+1])
+			}
+		})
+
+		t.Run(mode+"_write_still_inflight_when_tail_miss_returns", func(t *testing.T) {
+			ctx := context.Background()
+			mem := inofs.NewMemFS()
+			tailMissEntered := make(chan struct{})
+			releaseTailMiss := make(chan struct{})
+			writeCommitted := make(chan struct{})
+			releaseWrite := make(chan struct{})
+			var missOnce, releaseMissOnce, commitOnce, releaseWriteOnce sync.Once
+			unblockMiss := func() { releaseMissOnce.Do(func() { close(releaseTailMiss) }) }
+			unblockWrite := func() { releaseWriteOnce.Do(func() { close(releaseWrite) }) }
+			t.Cleanup(func() {
+				unblockMiss()
+				unblockWrite()
+			})
+
+			backend := &stagedWriteSegmentsFS{
+				BaseFS: inofs.BaseFS{Inner: mem},
+				mem:    mem,
+				onBeforeReadAt: func(_ context.Context, _ uint64, off int64, _ int) {
+					if off == blockSize {
+						missOnce.Do(func() {
+							close(tailMissEntered)
+							<-releaseTailMiss
+						})
+					}
+				},
+				onAfterWriteSegments: func(_ context.Context, _ uint64, segs []inofs.WriteSegment, _ inofs.Attr) {
+					if len(segs) == 1 && len(segs[0].Data) == 2*blockSize && segs[0].Data[0] == 'B' {
+						commitOnce.Do(func() {
+							close(writeCommitted)
+							<-releaseWrite
+						})
+					}
+				},
+			}
+
+			c := New(backend, Config{
+				Exclusive:               true,
+				AttrTTL:                 time.Hour,
+				EntryTTL:                time.Hour,
+				DirTTL:                  time.Hour,
+				BlockSize:               blockSize,
+				ParallelReadConcurrency: concurrency,
+				ReadaheadBlocks:         -1,
+			})
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			attr, fh, err := mem.Create(ctx, inofs.RootIno, "post-admit-inflight.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			_ = fh.Release(ctx)
+			seedA := bytes.Repeat([]byte{'A'}, 2*blockSize)
+			szA := int64(len(seedA))
+			if _, err := mem.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seedA}}, &szA); err != nil {
+				t.Fatalf("seed WriteSegments: %v", err)
+			}
+			if _, err := c.GetAttr(ctx, attr.Ino); err != nil {
+				t.Fatalf("warm GetAttr: %v", err)
+			}
+			blk0 := make([]byte, blockSize)
+			if n, err := c.ReadAt(ctx, attr.Ino, 0, blk0); err != nil || n != blockSize {
+				t.Fatalf("warm block 0 ReadAt = (%d, %v)", n, err)
+			}
+
+			type readRes struct {
+				data []byte
+				err  error
+			}
+			readCh := make(chan readRes, 1)
+			go func() {
+				buf := make([]byte, 2*blockSize)
+				n, rerr := c.ReadAt(ctx, attr.Ino, 0, buf)
+				readCh <- readRes{data: buf[:n], err: rerr}
+			}()
+			<-tailMissEntered
+
+			payloadB := bytes.Repeat([]byte{'B'}, 2*blockSize)
+			szB := int64(len(payloadB))
+			writeErr := make(chan error, 1)
+			go func() {
+				_, werr := c.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payloadB}}, &szB)
+				writeErr <- werr
+			}()
+			<-writeCommitted
+			unblockMiss()
+
+			res := <-readCh
+			unblockWrite()
+			if err := <-writeErr; err != nil {
+				t.Fatalf("WriteSegments 'B': %v", err)
+			}
+			if res.err != nil {
+				t.Fatalf("ReadAt failed: %v", res.err)
+			}
+			if !bytes.Equal(res.data, payloadB) {
+				t.Fatalf("ReadAt returned mixed/stale bytes while write in flight: len=%d blk0=%q blk1=%q, want 8KiB of 'B'",
+					len(res.data), res.data[:1], res.data[blockSize:blockSize+1])
+			}
+		})
+
+		t.Run(mode+"_non_batch_writeat_starts_after_first_block_acquired", func(t *testing.T) {
+			ctx := context.Background()
+			mem := inofs.NewMemFS()
+			tailMissEntered := make(chan struct{})
+			releaseTailMiss := make(chan struct{})
+			var missOnce, releaseOnce sync.Once
+			unblockMiss := func() { releaseOnce.Do(func() { close(releaseTailMiss) }) }
+			t.Cleanup(unblockMiss)
+
+			backend := &nonBatchHookFS{
+				BaseFS: inofs.BaseFS{Inner: mem},
+				mem:    mem,
+				onBeforeReadAt: func(_ context.Context, _ uint64, off int64, _ int) {
+					if off == blockSize {
+						missOnce.Do(func() {
+							close(tailMissEntered)
+							<-releaseTailMiss
+						})
+					}
+				},
+			}
+
+			c := New(backend, Config{
+				Exclusive:               true,
+				AttrTTL:                 time.Hour,
+				EntryTTL:                time.Hour,
+				DirTTL:                  time.Hour,
+				BlockSize:               blockSize,
+				ParallelReadConcurrency: concurrency,
+				ReadaheadBlocks:         -1,
+			})
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			attr, fh, err := mem.Create(ctx, inofs.RootIno, "nonbatch.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			_ = fh.Release(ctx)
+			seedA := bytes.Repeat([]byte{'A'}, 2*blockSize)
+			if _, err := mem.WriteAt(ctx, attr.Ino, 0, seedA); err != nil {
+				t.Fatalf("seed WriteAt: %v", err)
+			}
+			blk0 := make([]byte, blockSize)
+			if n, err := c.ReadAt(ctx, attr.Ino, 0, blk0); err != nil || n != blockSize {
+				t.Fatalf("warm block 0 ReadAt = (%d, %v)", n, err)
+			}
+
+			type readRes struct {
+				data []byte
+				err  error
+			}
+			readCh := make(chan readRes, 1)
+			go func() {
+				buf := make([]byte, 2*blockSize)
+				n, rerr := c.ReadAt(ctx, attr.Ino, 0, buf)
+				readCh <- readRes{data: buf[:n], err: rerr}
+			}()
+			<-tailMissEntered
+
+			payloadB := bytes.Repeat([]byte{'B'}, 2*blockSize)
+			if n, err := c.WriteAt(ctx, attr.Ino, 0, payloadB); err != nil || n != len(payloadB) {
+				unblockMiss()
+				t.Fatalf("WriteAt 'B' = (%d, %v)", n, err)
+			}
+			unblockMiss()
+
+			res := <-readCh
+			if res.err != nil {
+				t.Fatalf("ReadAt failed: %v", res.err)
+			}
+			if !bytes.Equal(res.data, payloadB) {
+				t.Fatalf("ReadAt returned mixed/stale bytes after non-BatchWriter WriteAt: len=%d blk0=%q blk1=%q, want 8KiB of 'B'",
+					len(res.data), res.data[:1], res.data[blockSize:blockSize+1])
+			}
+		})
+	}
+
+	t.Run("clipped_multiblock_read_detects_mid_read_growth", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		blk0Entered := make(chan struct{})
+		releaseBlk0 := make(chan struct{})
+		var missOnce, releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(releaseBlk0) }) }
+		t.Cleanup(unblock)
+
+		backend := &stagedWriteSegmentsFS{
+			BaseFS: inofs.BaseFS{Inner: mem},
+			mem:    mem,
+			onBeforeReadAt: func(_ context.Context, _ uint64, off int64, dstLen int) {
+				if off == 0 && dstLen == blockSize {
+					missOnce.Do(func() {
+						close(blk0Entered)
+						<-releaseBlk0
+					})
+				}
+			},
+		}
+
+		c := New(backend, Config{
+			Exclusive:               true,
+			AttrTTL:                 time.Hour,
+			EntryTTL:                time.Hour,
+			DirTTL:                  time.Hour,
+			BlockSize:               blockSize,
+			ParallelReadConcurrency: 4,
+			ReadaheadBlocks:         -1,
+		})
+		t.Cleanup(func() { _ = c.Stop(ctx) })
+
+		attr, fh, err := mem.Create(ctx, inofs.RootIno, "clipped.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		seedA := bytes.Repeat([]byte{'A'}, blockSize)
+		szA := int64(len(seedA))
+		if _, err := mem.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seedA}}, &szA); err != nil {
+			t.Fatalf("seed WriteSegments: %v", err)
+		}
+		// Cache Size=4096 in attrMap while keeping L1 empty so ReadAt(0, 8KiB)
+		// clips lastBlock to 0 and misses on block 0.
+		if _, err := c.GetAttr(ctx, attr.Ino); err != nil {
+			t.Fatalf("warm GetAttr: %v", err)
+		}
+
+		type readRes struct {
+			data []byte
+			err  error
+		}
+		readCh := make(chan readRes, 1)
+		go func() {
+			buf := make([]byte, 2*blockSize)
+			n, rerr := c.ReadAt(ctx, attr.Ino, 0, buf)
+			readCh <- readRes{data: buf[:n], err: rerr}
+		}()
+		<-blk0Entered
+
+		payloadB := bytes.Repeat([]byte{'B'}, 2*blockSize)
+		szB := int64(len(payloadB))
+		if _, err := c.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payloadB}}, &szB); err != nil {
+			unblock()
+			t.Fatalf("WriteSegments 'B': %v", err)
+		}
+		unblock()
+
+		res := <-readCh
+		if res.err != nil {
+			t.Fatalf("ReadAt failed: %v", res.err)
+		}
+		if !bytes.Equal(res.data, payloadB) {
+			t.Fatalf("ReadAt returned clipped/stale bytes after growth: len=%d, want %d of 'B'", len(res.data), len(payloadB))
+		}
+	})
 }

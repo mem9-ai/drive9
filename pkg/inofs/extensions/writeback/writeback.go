@@ -2153,7 +2153,14 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 			if err != nil {
 				return inofs.Attr{}, nil, err
 			}
-			attr = w.overlayAttrWithPin(attr, innerReceipt, outerReceipt)
+			if int(flags)&os.O_TRUNC != 0 {
+				w.mu.Lock()
+				w.recordInodeFlushCommitLocked(attr.Ino)
+				attr = w.overlayAttrLocked(attr, innerReceipt, outerReceipt)
+				w.mu.Unlock()
+			} else {
+				attr = w.overlayAttrWithPin(attr, innerReceipt, outerReceipt)
+			}
 			w.incOpen(attr.Ino)
 			return attr, &wbFile{fs: w, ino: attr.Ino, inner: innerFile, writable: inofs.IsWriteFlags(flags | uint32(os.O_RDWR))}, nil
 		}
@@ -2863,7 +2870,14 @@ func (w *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 	}
 
 	if w.cfg.Policy == PolicyWriteSync {
-		return w.Inner.WriteAt(ctx, ino, off, data)
+		resolved := w.resolveIno(ino)
+		n, err := w.Inner.WriteAt(ctx, resolved, off, data)
+		if n > 0 {
+			w.mu.Lock()
+			w.recordInodeFlushCommitLocked(resolved)
+			w.mu.Unlock()
+		}
+		return n, err
 	}
 
 	reqBytes := int64(len(data))

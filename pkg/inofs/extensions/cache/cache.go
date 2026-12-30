@@ -185,12 +185,55 @@ type inodeWriteToken struct {
 	overlapped bool
 }
 
+type inodeReadFence struct {
+	extGen       uint64
+	writeSeq     uint64
+	extResetGen  uint64
+	readInoGen   uint64
+	readResetGen uint64
+	maxRev       int64
+}
+
 func (c *FS) bumpInodeExtGen(ino uint64) {
 	if ino == 0 {
 		return
 	}
 	c.inoMutMu.Lock()
-	if len(c.inoExtGen) >= maxTrackedExtInvGens {
+	if _, exists := c.inoExtGen[ino]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
+		c.extResetGen.Add(1)
+		clear(c.inoExtGen)
+	}
+	c.inoExtGen[ino]++
+	c.inoMutMu.Unlock()
+}
+
+func (c *FS) beginInodeExtWrite(ino uint64) {
+	if ino == 0 {
+		return
+	}
+	c.inoMutMu.Lock()
+	if _, exists := c.inoExtGen[ino]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
+		c.extResetGen.Add(1)
+		clear(c.inoExtGen)
+	}
+	c.inoExtGen[ino]++
+	c.inoActiveWrite[ino]++
+	c.activeWrites.Add(1)
+	c.inoMutMu.Unlock()
+}
+
+func (c *FS) endInodeExtWrite(ino uint64) {
+	if ino == 0 {
+		return
+	}
+	c.inoMutMu.Lock()
+	if c.inoActiveWrite[ino] > 1 {
+		c.inoActiveWrite[ino]--
+	} else {
+		delete(c.inoActiveWrite, ino)
+	}
+	c.activeWrites.Add(-1)
+	if _, exists := c.inoExtGen[ino]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
 		c.extResetGen.Add(1)
 		clear(c.inoExtGen)
 	}
@@ -221,6 +264,40 @@ func (c *FS) beginInodeWrite(ino uint64) inodeWriteToken {
 		seq:        seq,
 		overlapped: c.inoActiveWrite[ino] > 1,
 	}
+}
+
+func (c *FS) snapshotInodeReadFence(ino uint64) (inodeReadFence, bool) {
+	c.inoMutMu.Lock()
+	if c.inoActiveWrite[ino] > 0 {
+		c.inoMutMu.Unlock()
+		return inodeReadFence{}, true
+	}
+	fence := inodeReadFence{
+		extGen:      c.inoExtGen[ino],
+		writeSeq:    c.inoWriteSeq[ino],
+		extResetGen: c.extResetGen.Load(),
+	}
+	c.inoMutMu.Unlock()
+
+	fence.readInoGen, fence.readResetGen = c.data.readEpoch(ino)
+	fence.maxRev = c.meta.maxRev(ino)
+	return fence, false
+}
+
+func (c *FS) isInodeReadFenceValid(ino uint64, fence inodeReadFence) bool {
+	c.inoMutMu.Lock()
+	valid := c.inoActiveWrite[ino] == 0 &&
+		c.inoExtGen[ino] == fence.extGen &&
+		c.inoWriteSeq[ino] == fence.writeSeq &&
+		c.extResetGen.Load() == fence.extResetGen
+	c.inoMutMu.Unlock()
+	if !valid {
+		return false
+	}
+	if !c.data.isReadEpochCurrent(ino, fence.readInoGen, fence.readResetGen) {
+		return false
+	}
+	return c.meta.maxRev(ino) == fence.maxRev
 }
 
 func (c *FS) isWriteActive(ino uint64) bool {
@@ -603,8 +680,8 @@ func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	attr, err := c.Inner.SetAttr(ctx, ino, req)
 	if err != nil {
 		c.meta.invalidateAttr(ino)
-		c.endInodeWriteError(ino)
 		c.data.invalidateInode(ino)
+		c.endInodeWriteError(ino)
 		c.cacheGen.Add(1)
 		return inofs.Attr{}, err
 	}
@@ -1244,24 +1321,18 @@ func (c *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 	trunc := int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags)
 	if trunc {
 		c.cacheGen.Add(1)
-		c.bumpInodeExtGen(ino)
+		c.beginInodeExtWrite(ino)
 		c.meta.invalidateAttr(ino)
 	}
 	innerFile, err := c.Inner.Open(ctx, ino, flags)
-	if err != nil {
-		if trunc {
-			c.bumpInodeExtGen(ino)
-			c.meta.invalidateAttr(ino)
-			c.data.invalidateInode(ino)
-			c.cacheGen.Add(1)
-		}
-		return nil, err
-	}
 	if trunc {
-		c.bumpInodeExtGen(ino)
 		c.meta.invalidateAttr(ino)
 		c.data.invalidateInode(ino)
+		c.endInodeExtWrite(ino)
 		c.cacheGen.Add(1)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return &cachedFile{
 		fs:         c,
@@ -1535,7 +1606,8 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		return c.Inner.ReadAt(ctx, ino, off, dst)
 	}
 
-	if c.isWriteActive(ino) {
+	fence, writeActive := c.snapshotInodeReadFence(ino)
+	if writeActive {
 		// While a write/truncate is actively in flight on this inode, bypass
 		// cached L1/L2 blocks and size shortcuts so concurrent readers never
 		// mix pre-write L1 blocks with post-write backend tail blocks or cache
@@ -1544,7 +1616,7 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	}
 
 	now := time.Now()
-	knownRev := c.meta.maxRev(ino)
+	knownRev := fence.maxRev
 	var knownSize int64
 	var hasKnownAttr bool
 	if attr, ok := c.meta.getAttr(ino, now); ok {
@@ -1561,15 +1633,17 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	}
 
 	firstBlock := off / bs
-	lastBlock := (off + int64(len(dst)) - 1) / bs
+	origLastBlock := (off + int64(len(dst)) - 1) / bs
+	lastBlock := origLastBlock
 	if hasKnownAttr && knownSize > 0 {
 		maxBlk := (knownSize - 1) / bs
 		if maxBlk >= firstBlock && lastBlock > maxBlk {
 			lastBlock = maxBlk
 		}
 	}
+	checkFence := origLastBlock > firstBlock
 	if firstBlock == lastBlock || c.cfg.ParallelReadConcurrency <= 1 {
-		return c.readBlocksSequential(ctx, ino, off, dst, firstBlock, lastBlock, bs)
+		return c.readBlocksSequential(ctx, ino, off, dst, firstBlock, lastBlock, bs, fence, checkFence)
 	}
 
 	numBlocks := int(lastBlock - firstBlock + 1)
@@ -1584,14 +1658,15 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		results = make([]blockResult, numBlocks)
 		misses = make([]int, 0, numBlocks)
 	}
-	defer func() {
+	releaseResults := func() {
 		for i := range results {
 			if results[i].buf != nil {
 				results[i].buf.Release()
 				results[i].buf = nil
 			}
 		}
-	}()
+	}
+	defer releaseResults()
 
 	// Fast L1 probe before launching parallel fetches.
 	for i := range numBlocks {
@@ -1604,6 +1679,10 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 					results[j].buf.Release()
 				}
 				results[j] = blockResult{}
+			}
+			fence, writeActive = c.snapshotInodeReadFence(ino)
+			if writeActive {
+				return c.Inner.ReadAt(ctx, ino, off, dst)
 			}
 			misses = misses[:0]
 			for j := range numBlocks {
@@ -1664,6 +1743,17 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		wg.Wait()
 	}
 
+	// Re-check the inode fence before assembling multi-block bytes into dst.
+	// A write or invalidation that began after read admission could otherwise
+	// pair a retained pre-write L1 block with a post-write backend miss.
+	if !c.isInodeReadFenceValid(ino, fence) {
+		releaseResults()
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		return c.Inner.ReadAt(ctx, ino, off, dst)
+	}
+
 	written := 0
 	actualLast := firstBlock
 	var actualLastLen int64
@@ -1708,14 +1798,68 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	return written, nil
 }
 
-func (c *FS) readBlocksSequential(ctx context.Context, ino uint64, off int64, dst []byte, firstBlock, lastBlock, bs int64) (int, error) {
+func (c *FS) readBlocksSequential(
+	ctx context.Context,
+	ino uint64,
+	off int64,
+	dst []byte,
+	firstBlock, lastBlock, bs int64,
+	fence inodeReadFence,
+	checkFence bool,
+) (int, error) {
 	written := 0
 	actualLast := firstBlock
 	var actualLastLen int64
 
 	for blkIdx := firstBlock; blkIdx <= lastBlock; blkIdx++ {
-		blk, err := c.fetchBlock(ctx, ino, blkIdx, true)
+		now := time.Now()
+		writeActive := c.isWriteActive(ino)
+		knownRev := c.meta.maxRev(ino)
+		if attr, ok := c.meta.getAttr(ino, now); ok && attr.Revision > knownRev {
+			knownRev = attr.Revision
+		}
+		var blk *blockBuf
+		var err error
+		buf, hit, stale := c.data.getRef(ino, blkIdx, knownRev, now)
+		if stale {
+			c.data.invalidateInode(ino)
+			if checkFence {
+				if blkIdx > firstBlock {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return 0, ctxErr
+					}
+					return c.Inner.ReadAt(ctx, ino, off, dst)
+				}
+				fence, writeActive = c.snapshotInodeReadFence(ino)
+				if writeActive {
+					return c.Inner.ReadAt(ctx, ino, off, dst)
+				}
+			}
+		} else if hit {
+			if !writeActive {
+				c.recordCacheHit("read", true)
+				blk = buf
+			} else {
+				buf.Release()
+				if checkFence {
+					return c.Inner.ReadAt(ctx, ino, off, dst)
+				}
+			}
+		}
+		if blk == nil {
+			if checkFence && writeActive {
+				return c.Inner.ReadAt(ctx, ino, off, dst)
+			}
+			c.recordCacheHit("read", false)
+			blk, err = c.fetchBlockUncached(ctx, ino, blkIdx)
+		}
 		if err != nil {
+			if checkFence && !c.isInodeReadFenceValid(ino, fence) {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return 0, ctxErr
+				}
+				return c.Inner.ReadAt(ctx, ino, off, dst)
+			}
 			if written > 0 {
 				return written, nil
 			}
@@ -1738,6 +1882,13 @@ func (c *FS) readBlocksSequential(ctx context.Context, ino uint64, off int64, ds
 		if written >= len(dst) || actualLastLen < bs {
 			break
 		}
+	}
+
+	if checkFence && !c.isInodeReadFenceValid(ino, fence) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		return c.Inner.ReadAt(ctx, ino, off, dst)
 	}
 
 	if written > 0 {
@@ -1764,16 +1915,16 @@ func (c *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 		}
 	}
 	c.cacheGen.Add(1)
-	c.bumpInodeExtGen(ino)
+	c.beginInodeExtWrite(ino)
 	c.meta.invalidateAttr(ino)
 	n, err := c.Inner.WriteAt(ctx, ino, off, data)
-	c.bumpInodeExtGen(ino)
 	c.meta.invalidateAttr(ino)
 	if strictCAS || err != nil || n == 0 {
 		c.data.invalidateInode(ino)
 	} else {
 		c.data.invalidateRange(ino, off, off+int64(n))
 	}
+	c.endInodeExtWrite(ino)
 	c.cacheGen.Add(1)
 	return n, err
 }
@@ -1849,12 +2000,12 @@ func (c *FS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.Wri
 		// to an earlier committed revision while remote state has already moved
 		// ahead. Never write-through segments or historical attrs into L1/L2.
 		c.cacheGen.Add(1)
-		c.bumpInodeExtGen(ino)
+		c.beginInodeExtWrite(ino)
 		c.meta.invalidateAttr(ino)
 		attr, err := inofs.ForwardWriteSegments(ctx, c.Inner, ino, segments, expectedSize)
-		c.bumpInodeExtGen(ino)
 		c.meta.invalidateAttr(ino)
 		c.data.invalidateInode(ino)
+		c.endInodeExtWrite(ino)
 		c.cacheGen.Add(1)
 		return attr, err
 	}
@@ -1865,8 +2016,8 @@ func (c *FS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.Wri
 	attr, err := inofs.ForwardWriteSegments(ctx, c.Inner, ino, segments, expectedSize)
 	if err != nil {
 		c.meta.invalidateAttr(ino)
-		c.endInodeWriteError(ino)
 		c.data.invalidateInode(ino)
+		c.endInodeWriteError(ino)
 		c.cacheGen.Add(1)
 		return inofs.Attr{}, err
 	}
@@ -1899,12 +2050,12 @@ func (c *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, e
 
 func (c *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
 	c.cacheGen.Add(1)
-	c.bumpInodeExtGen(ino)
+	c.beginInodeExtWrite(ino)
 	c.meta.invalidateAttr(ino)
 	err := inofs.ForwardFallocate(ctx, c.Inner, ino, off, length, mode)
-	c.bumpInodeExtGen(ino)
 	c.meta.invalidateAttr(ino)
 	c.data.invalidateInode(ino)
+	c.endInodeExtWrite(ino)
 	c.cacheGen.Add(1)
 	return err
 }
@@ -2060,14 +2211,14 @@ func (c *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dst
 		return 0, nil
 	}
 	c.cacheGen.Add(1)
-	c.bumpInodeExtGen(dstIno)
+	c.beginInodeExtWrite(dstIno)
 	c.meta.invalidateAttr(dstIno)
 	copied, err := inofs.ForwardCopyFileRange(ctx, c.Inner, srcIno, srcOff, dstIno, dstOff, length)
 	if copied > 0 || err != nil {
-		c.bumpInodeExtGen(dstIno)
 		c.meta.invalidateAttr(dstIno)
 		c.data.invalidateInode(dstIno)
 	}
+	c.endInodeExtWrite(dstIno)
 	c.cacheGen.Add(1)
 	return copied, err
 }
@@ -2095,16 +2246,16 @@ func (f *cachedFile) WriteAt(ctx context.Context, off int64, data []byte) (int, 
 	casOpts, hasCAS := inofs.WriteCASFrom(ctx)
 	strictCAS := hasCAS && casOpts.Strict
 	f.fs.cacheGen.Add(1)
-	f.fs.bumpInodeExtGen(f.ino)
+	f.fs.beginInodeExtWrite(f.ino)
 	f.fs.meta.invalidateAttr(f.ino)
 	n, err := f.inner.WriteAt(ctx, off, data)
-	f.fs.bumpInodeExtGen(f.ino)
 	f.fs.meta.invalidateAttr(f.ino)
 	if strictCAS || err != nil || n == 0 || f.appendMode {
 		f.fs.data.invalidateInode(f.ino)
 	} else {
 		f.fs.data.invalidateRange(f.ino, off, off+int64(n))
 	}
+	f.fs.endInodeExtWrite(f.ino)
 	f.fs.cacheGen.Add(1)
 	return n, err
 }

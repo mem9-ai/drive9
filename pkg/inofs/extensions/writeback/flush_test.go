@@ -1,6 +1,7 @@
 package writeback
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/cache"
 )
 
 // toctouHookFS wraps MemFS with per-method hooks and an InodePinner tracker
@@ -31,6 +33,8 @@ type toctouHookFS struct {
 	onReadDir       func(ctx context.Context, ino uint64, callNum int, base func() ([]inofs.DirEntry, error)) ([]inofs.DirEntry, error)
 	onReadDirPage   func(ctx context.Context, ino uint64, cursor string, limit int, callNum int, base func() (inofs.DirPage, error)) (inofs.DirPage, error)
 	onCopyFileRange func(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64, base func() (int64, error)) (int64, error)
+	onWriteAt       func(ctx context.Context, ino uint64, off int64, data []byte, base func() (int, error)) (int, error)
+	onBeforeReadAt  func(ctx context.Context, ino uint64, off int64, dstLen int)
 	pinOnReadLookup atomic.Bool
 }
 
@@ -179,6 +183,29 @@ func (h *toctouHookFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff 
 	}
 	if fn != nil {
 		return fn(ctx, srcIno, srcOff, dstIno, dstOff, length, base)
+	}
+	return base()
+}
+
+func (h *toctouHookFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+	h.mu.Lock()
+	fn := h.onBeforeReadAt
+	h.mu.Unlock()
+	if fn != nil {
+		fn(ctx, ino, off, len(dst))
+	}
+	return h.mem.ReadAt(ctx, ino, off, dst)
+}
+
+func (h *toctouHookFS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (int, error) {
+	h.mu.Lock()
+	fn := h.onWriteAt
+	h.mu.Unlock()
+	base := func() (int, error) {
+		return h.mem.WriteAt(ctx, ino, off, data)
+	}
+	if fn != nil {
+		return fn(ctx, ino, off, data, base)
 	}
 	return base()
 }
@@ -1115,5 +1142,494 @@ func TestLookupRetryExhaustionReturnsErrAgainAndReleasesPins(t *testing.T) {
 	outerReceipt.ReleaseAll(wb)
 	if pins := hook.pinCount(realIno); pins != 0 {
 		t.Fatalf("inner lookup pin leak after Lookup exhaustion: pinCount(%d) = %d, want 0", realIno, pins)
+	}
+}
+
+func TestPolicyWriteSyncWriteAtAdvancesFlushGenForMetadataReads(t *testing.T) {
+	seed27 := []byte("012345678901234567890123456")
+	append27 := []byte("abcdefghijklmnopqrstuvwxyz!")
+
+	newStack := func(t *testing.T, withCache bool) (*toctouHookFS, *FS) {
+		t.Helper()
+		hook := newToctouHookFS()
+		var inner inofs.Filesystem = hook
+		if withCache {
+			c := cache.New(hook, cache.Config{
+				Exclusive:       true,
+				AttrTTL:         time.Hour,
+				EntryTTL:        time.Hour,
+				DirTTL:          time.Hour,
+				BlockSize:       4096,
+				ReadaheadBlocks: -1,
+			})
+			t.Cleanup(func() { _ = c.Stop(context.Background()) })
+			inner = c
+		}
+		wb, err := New(inner, Config{Policy: PolicyWriteSync})
+		if err != nil {
+			t.Fatalf("new PolicyWriteSync writeback FS: %v", err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+		return hook, wb
+	}
+
+	for _, withCache := range []bool{false, true} {
+		layer := "direct"
+		if withCache {
+			layer = "with_cache"
+		}
+
+		t.Run(layer+"_getattr_retries_after_sync_writeat", func(t *testing.T) {
+			ctx := context.Background()
+			hook, wb := newStack(t, withCache)
+
+			// Seed 27B directly on backend so the initial GetAttr reaches backend
+			// even when cache.FS sits between writeback and hook.
+			attr0, f0, err := hook.mem.Create(ctx, inofs.RootIno, "sync_getattr.log", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed create: %v", err)
+			}
+			if _, err := f0.WriteAt(ctx, 0, seed27); err != nil {
+				t.Fatalf("seed write: %v", err)
+			}
+			_ = f0.Release(ctx)
+
+			staleCaptured := make(chan struct{})
+			writeDone := make(chan struct{})
+			var doneOnce sync.Once
+			unblock := func() { doneOnce.Do(func() { close(writeDone) }) }
+			t.Cleanup(unblock)
+
+			hook.mu.Lock()
+			hook.getAttrCalls[attr0.Ino] = 0
+			hook.onGetAttr = func(ctx context.Context, ino uint64, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+				if ino != attr0.Ino || callNum != 1 {
+					return base()
+				}
+				staleAttr, gerr := base()
+				if gerr != nil {
+					return inofs.Attr{}, gerr
+				}
+				if staleAttr.Size != 27 {
+					t.Errorf("pre-write Inner.GetAttr size = %d, want 27", staleAttr.Size)
+				}
+				close(staleCaptured)
+				<-writeDone
+				return staleAttr, nil
+			}
+			hook.mu.Unlock()
+
+			type resT struct {
+				attr inofs.Attr
+				err  error
+			}
+			resCh := make(chan resT, 1)
+			go func() {
+				a, gerr := wb.GetAttr(ctx, attr0.Ino)
+				resCh <- resT{attr: a, err: gerr}
+			}()
+
+			<-staleCaptured
+			if n, err := wb.WriteAt(ctx, attr0.Ino, 27, append27); err != nil || n != len(append27) {
+				unblock()
+				t.Fatalf("PolicyWriteSync WriteAt = (%d, %v)", n, err)
+			}
+			unblock()
+
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("GetAttr failed: %v", res.err)
+			}
+			if res.attr.Size != 54 {
+				t.Fatalf("GetAttr returned stale Size=%d after PolicyWriteSync WriteAt, want 54", res.attr.Size)
+			}
+			// Subsequent GetAttr must also see 54 (cache must not have installed stale 27).
+			after, err := wb.GetAttr(ctx, attr0.Ino)
+			if err != nil || after.Size != 54 {
+				t.Fatalf("post-write GetAttr = (%+v, %v), want Size=54", after, err)
+			}
+		})
+
+		t.Run(layer+"_lookup_readdir_readdirpage_refresh_after_sync_writeat", func(t *testing.T) {
+			for _, op := range []string{"lookup", "readdir", "readdirpage"} {
+				t.Run(op, func(t *testing.T) {
+					ctx := context.Background()
+					hook, wb := newStack(t, withCache)
+
+					name := "sync_" + op + ".log"
+					attr0, f0, err := hook.mem.Create(ctx, inofs.RootIno, name, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+					if err != nil {
+						t.Fatalf("seed create: %v", err)
+					}
+					if _, err := f0.WriteAt(ctx, 0, seed27); err != nil {
+						t.Fatalf("seed write: %v", err)
+					}
+					_ = f0.Release(ctx)
+
+					fh, err := wb.Open(ctx, attr0.Ino, uint32(os.O_RDWR))
+					if err != nil {
+						t.Fatalf("Open: %v", err)
+					}
+					t.Cleanup(func() { _ = fh.Release(ctx) })
+
+					staleCaptured := make(chan struct{})
+					writeDone := make(chan struct{})
+					var capOnce, doneOnce sync.Once
+					unblock := func() { doneOnce.Do(func() { close(writeDone) }) }
+					t.Cleanup(unblock)
+
+					hook.mu.Lock()
+					switch op {
+					case "lookup":
+						hook.onLookup = func(ctx context.Context, parent uint64, n string, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+							if n != name || callNum != 1 {
+								return base()
+							}
+							staleAttr, lerr := base()
+							if lerr != nil {
+								return inofs.Attr{}, lerr
+							}
+							capOnce.Do(func() { close(staleCaptured) })
+							<-writeDone
+							return staleAttr, nil
+						}
+					case "readdir":
+						hook.onReadDir = func(ctx context.Context, ino uint64, callNum int, base func() ([]inofs.DirEntry, error)) ([]inofs.DirEntry, error) {
+							if ino != inofs.RootIno || callNum != 1 {
+								return base()
+							}
+							entries, derr := base()
+							if derr != nil {
+								return nil, derr
+							}
+							capOnce.Do(func() { close(staleCaptured) })
+							<-writeDone
+							return entries, nil
+						}
+					case "readdirpage":
+						hook.onReadDirPage = func(ctx context.Context, ino uint64, cursor string, limit int, callNum int, base func() (inofs.DirPage, error)) (inofs.DirPage, error) {
+							if ino != inofs.RootIno || callNum != 1 {
+								return base()
+							}
+							page, derr := base()
+							if derr != nil {
+								return inofs.DirPage{}, derr
+							}
+							capOnce.Do(func() { close(staleCaptured) })
+							<-writeDone
+							return page, nil
+						}
+					}
+					hook.mu.Unlock()
+
+					sizeCh := make(chan int64, 1)
+					errCh := make(chan error, 1)
+					go func() {
+						switch op {
+						case "lookup":
+							a, lerr := wb.Lookup(ctx, inofs.RootIno, name)
+							if lerr != nil {
+								errCh <- lerr
+								return
+							}
+							sizeCh <- a.Size
+						case "readdir":
+							entries, derr := wb.ReadDir(ctx, inofs.RootIno)
+							if derr != nil {
+								errCh <- derr
+								return
+							}
+							for _, e := range entries {
+								if e.Name == name {
+									if e.Attr == nil {
+										errCh <- errors.New("nil Attr after ReadDir refresh")
+										return
+									}
+									sizeCh <- e.Attr.Size
+									return
+								}
+							}
+							errCh <- errors.New("entry missing from ReadDir")
+						case "readdirpage":
+							page, derr := wb.ReadDirPage(ctx, inofs.RootIno, "", 16)
+							if derr != nil {
+								errCh <- derr
+								return
+							}
+							for _, e := range page.Entries {
+								if e.Name == name {
+									if e.Attr == nil {
+										errCh <- errors.New("nil Attr after ReadDirPage refresh")
+										return
+									}
+									sizeCh <- e.Attr.Size
+									return
+								}
+							}
+							errCh <- errors.New("entry missing from ReadDirPage")
+						}
+					}()
+
+					<-staleCaptured
+					if n, err := fh.WriteAt(ctx, 27, append27); err != nil || n != len(append27) {
+						unblock()
+						t.Fatalf("wbFile.WriteAt = (%d, %v)", n, err)
+					}
+					unblock()
+
+					select {
+					case rerr := <-errCh:
+						t.Fatalf("%s failed: %v", op, rerr)
+					case gotSize := <-sizeCh:
+						if gotSize != 54 {
+							t.Fatalf("%s returned stale Size=%d after PolicyWriteSync WriteAt, want 54", op, gotSize)
+						}
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("partial_writeat_error_records_flush_commit", func(t *testing.T) {
+		ctx := context.Background()
+		hook, wb := newStack(t, false)
+
+		attr0, f0, err := hook.mem.Create(ctx, inofs.RootIno, "sync_partial.log", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := f0.WriteAt(ctx, 0, seed27); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = f0.Release(ctx)
+
+		partialErr := errors.New("simulated partial write error")
+		const partialBytes = 10
+		staleCaptured := make(chan struct{})
+		writeDone := make(chan struct{})
+		var doneOnce sync.Once
+		unblock := func() { doneOnce.Do(func() { close(writeDone) }) }
+		t.Cleanup(unblock)
+
+		hook.mu.Lock()
+		hook.getAttrCalls[attr0.Ino] = 0
+		hook.onWriteAt = func(ctx context.Context, ino uint64, off int64, data []byte, _ func() (int, error)) (int, error) {
+			n, werr := hook.mem.WriteAt(ctx, ino, off, data[:partialBytes])
+			if werr != nil {
+				return n, werr
+			}
+			return n, partialErr
+		}
+		hook.onGetAttr = func(ctx context.Context, ino uint64, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+			if ino != attr0.Ino || callNum != 1 {
+				return base()
+			}
+			staleAttr, gerr := base()
+			if gerr != nil {
+				return inofs.Attr{}, gerr
+			}
+			close(staleCaptured)
+			<-writeDone
+			return staleAttr, nil
+		}
+		hook.mu.Unlock()
+
+		type resT struct {
+			attr inofs.Attr
+			err  error
+		}
+		resCh := make(chan resT, 1)
+		go func() {
+			a, gerr := wb.GetAttr(ctx, attr0.Ino)
+			resCh <- resT{attr: a, err: gerr}
+		}()
+
+		<-staleCaptured
+		n, werr := wb.WriteAt(ctx, attr0.Ino, 27, append27)
+		if n != partialBytes || !errors.Is(werr, partialErr) {
+			unblock()
+			t.Fatalf("partial WriteAt = (%d, %v), want (%d, %v)", n, werr, partialBytes, partialErr)
+		}
+		unblock()
+
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("GetAttr failed: %v", res.err)
+		}
+		if res.attr.Size != 27+partialBytes {
+			t.Fatalf("GetAttr returned stale Size=%d after partial WriteAt error, want %d", res.attr.Size, 27+partialBytes)
+		}
+	})
+
+	t.Run("create_otrunc_records_flush_commit", func(t *testing.T) {
+		ctx := context.Background()
+		hook, wb := newStack(t, true)
+
+		const name = "sync_create_trunc.log"
+		attr0, f0, err := hook.mem.Create(ctx, inofs.RootIno, name, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := f0.WriteAt(ctx, 0, append(append([]byte{}, seed27...), append27...)); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = f0.Release(ctx)
+
+		staleCaptured := make(chan struct{})
+		truncDone := make(chan struct{})
+		var doneOnce sync.Once
+		unblock := func() { doneOnce.Do(func() { close(truncDone) }) }
+		t.Cleanup(unblock)
+
+		hook.mu.Lock()
+		hook.getAttrCalls[attr0.Ino] = 0
+		hook.onGetAttr = func(ctx context.Context, ino uint64, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+			if ino != attr0.Ino || callNum != 1 {
+				return base()
+			}
+			staleAttr, gerr := base()
+			if gerr != nil {
+				return inofs.Attr{}, gerr
+			}
+			close(staleCaptured)
+			<-truncDone
+			return staleAttr, nil
+		}
+		hook.mu.Unlock()
+
+		type resT struct {
+			attr inofs.Attr
+			err  error
+		}
+		resCh := make(chan resT, 1)
+		go func() {
+			a, gerr := wb.GetAttr(ctx, attr0.Ino)
+			resCh <- resT{attr: a, err: gerr}
+		}()
+
+		<-staleCaptured
+		_, fh, err := wb.Create(ctx, inofs.RootIno, name, 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+		if err != nil {
+			unblock()
+			t.Fatalf("Create O_TRUNC: %v", err)
+		}
+		_ = fh.Release(ctx)
+		unblock()
+
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("GetAttr failed: %v", res.err)
+		}
+		if res.attr.Size != 0 {
+			t.Fatalf("GetAttr returned stale Size=%d after PolicyWriteSync Create(O_TRUNC), want 0", res.attr.Size)
+		}
+	})
+}
+
+func TestWritebackCleanReadDelegatingToCacheNeverMixesVersions(t *testing.T) {
+	const blockSize = 4096
+
+	for _, concurrency := range []int{4, 1} {
+		mode := "parallel"
+		if concurrency == 1 {
+			mode = "sequential"
+		}
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			c := cache.New(hook, cache.Config{
+				Exclusive:               true,
+				AttrTTL:                 time.Hour,
+				EntryTTL:                time.Hour,
+				DirTTL:                  time.Hour,
+				BlockSize:               blockSize,
+				ParallelReadConcurrency: concurrency,
+				ReadaheadBlocks:         -1,
+			})
+			t.Cleanup(func() { _ = c.Stop(context.Background()) })
+
+			wb, err := New(c, Config{
+				Policy:              PolicyWriteBack,
+				SyncMode:            SyncStrict,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("new writeback FS: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+			// Seed 2-block file of 'A' directly on backend so writeback has no dirty
+			// buffer and cache starts cold; warm ONLY block 0 in cache L1.
+			attr0, f0, err := hook.mem.Create(ctx, inofs.RootIno, "wb_clean_read.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed create: %v", err)
+			}
+			seedA := bytes.Repeat([]byte{'A'}, 2*blockSize)
+			if _, err := f0.WriteAt(ctx, 0, seedA); err != nil {
+				t.Fatalf("seed write: %v", err)
+			}
+			_ = f0.Release(ctx)
+
+			if _, err := wb.GetAttr(ctx, attr0.Ino); err != nil {
+				t.Fatalf("warm GetAttr: %v", err)
+			}
+			blk0 := make([]byte, blockSize)
+			if n, err := wb.ReadAt(ctx, attr0.Ino, 0, blk0); err != nil || n != blockSize {
+				t.Fatalf("warm block 0 ReadAt = (%d, %v)", n, err)
+			}
+
+			tailMissEntered := make(chan struct{})
+			releaseTailMiss := make(chan struct{})
+			var missOnce, releaseOnce sync.Once
+			unblockMiss := func() { releaseOnce.Do(func() { close(releaseTailMiss) }) }
+			t.Cleanup(unblockMiss)
+
+			hook.mu.Lock()
+			hook.onBeforeReadAt = func(_ context.Context, ino uint64, off int64, _ int) {
+				if ino == attr0.Ino && off == blockSize {
+					missOnce.Do(func() {
+						close(tailMissEntered)
+						<-releaseTailMiss
+					})
+				}
+			}
+			hook.mu.Unlock()
+
+			type readRes struct {
+				data []byte
+				err  error
+			}
+			readCh := make(chan readRes, 1)
+			go func() {
+				buf := make([]byte, 2*blockSize)
+				n, rerr := wb.ReadAt(ctx, attr0.Ino, 0, buf)
+				readCh <- readRes{data: buf[:n], err: rerr}
+			}()
+			<-tailMissEntered
+
+			// Writeback write + flush starts AFTER clean wb.ReadAt delegated to cache
+			// and retained block 0 ('A') from L1 while block 1 missed.
+			payloadB := bytes.Repeat([]byte{'B'}, 2*blockSize)
+			if _, err := wb.WriteAt(ctx, attr0.Ino, 0, payloadB); err != nil {
+				unblockMiss()
+				t.Fatalf("wb.WriteAt 'B': %v", err)
+			}
+			if err := wb.Fsync(ctx, attr0.Ino, false); err != nil {
+				unblockMiss()
+				t.Fatalf("wb.Fsync: %v", err)
+			}
+			unblockMiss()
+
+			res := <-readCh
+			if res.err != nil {
+				t.Fatalf("wb.ReadAt failed: %v", res.err)
+			}
+			if !bytes.Equal(res.data, payloadB) {
+				t.Fatalf("wb.ReadAt returned mixed/stale bytes: len=%d blk0=%q blk1=%q, want 8KiB of 'B'",
+					len(res.data), res.data[:1], res.data[blockSize:blockSize+1])
+			}
+		})
 	}
 }
