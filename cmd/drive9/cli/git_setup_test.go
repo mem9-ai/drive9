@@ -210,8 +210,11 @@ printf 'username=drive9\npassword=fake\n\n'
 		if err := installGitHelper(d, exe); err != nil {
 			t.Fatal(err)
 		}
-		if checkGitHelperChain(d.Prefix, "shop", exe) == nil {
-			t.Fatalf("missed earlier specific %s", key)
+		if err := checkGitHelperChain(d.Prefix, "shop", exe); err != nil {
+			t.Fatalf("earlier %s is overridden by the installed include: %v", key, err)
+		}
+		if got := run(in, "credential", "fill"); !strings.Contains(got, "password=fake") {
+			t.Fatalf("native Git failed to override earlier %s", key)
 		}
 		if err := checkGitHelperChain(d.Prefix, "other", exe); err != nil {
 			t.Fatal(err)

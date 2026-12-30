@@ -186,16 +186,9 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 	if repo != "" {
 		remote += repo + ".git"
 	}
-	// Check URL specificity separately. Older Git credential implementations
-	// also apply later unscoped settings in file order, so keep that check below.
-	username, err := exec.Command("git", "config", "--includes", "--get-urlmatch", "credential.username", remote).Output()
-	if err != nil || string(username) != "drive9\n" {
-		return invalid
-	}
-	pathEnabled, err := exec.Command("git", "config", "--includes", "--bool", "--get-urlmatch", "credential.useHttpPath", remote).Output()
-	if err != nil || string(pathEnabled) != "true\n" {
-		return invalid
-	}
+	// Native credential fill applies all matching entries in file order.
+	// A single --get-urlmatch over the entire config would incorrectly
+	// prefer an earlier, more specific repository setting.
 	var scopes strings.Builder
 	key := "credential." + prefix + ".helper"
 	reset, found := false, false
