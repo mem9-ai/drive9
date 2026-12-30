@@ -679,8 +679,8 @@ func (w *FS) commitTempBatch(
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
 				if !staleReply {
-					updateBufCommittedAttrLocked(buf, attr, w.directMutGen)
-				} else if buf.baseRevMutGen <= batchMutSnap.gen {
+					updateBufCommittedAttrLocked(buf, attr)
+				} else {
 					clearBufBaseAttrLocked(buf)
 				}
 				if prep.tookInline || buf.stageOpID == "" {
@@ -1121,11 +1121,9 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 		buf.intervalGen++
 		if staleReply {
-			if buf.baseRevMutGen <= flushMutSnap.gen {
-				clearBufBaseAttrLocked(buf)
-			}
+			clearBufBaseAttrLocked(buf)
 		} else if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr, w.directMutGen)
+			updateBufCommittedAttrLocked(buf, committedAttr)
 		}
 		if committedAttr.Revision > 0 {
 			buf.stageOpID = newStageOpID()
@@ -1193,11 +1191,9 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	} else {
 		if staleReply {
 			w.deleteOpenAttrLocked(realIno)
-			if buf.baseRevMutGen <= flushMutSnap.gen {
-				clearBufBaseAttrLocked(buf)
-			}
+			clearBufBaseAttrLocked(buf)
 		} else if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr, w.directMutGen)
+			updateBufCommittedAttrLocked(buf, committedAttr)
 			if committedAttr.Kind == inofs.KindRegular {
 				w.setOpenAttrLocked(realIno, committedAttr)
 			} else {

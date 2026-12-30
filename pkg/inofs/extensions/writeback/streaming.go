@@ -368,7 +368,7 @@ func (w *FS) streamFlushBatch(
 			w.deleteOpenAttrLocked(realIno)
 			if w.inodes[realIno] == buf {
 				buf.restoreInFlightTruncateLocked(false)
-				if w.directMutIntervenedLocked(realIno, truncMutSnap) && buf.baseRevMutGen <= truncMutSnap.gen {
+				if w.directMutIntervenedLocked(realIno, truncMutSnap) {
 					clearBufBaseAttrLocked(buf)
 				}
 			}
@@ -400,11 +400,9 @@ func (w *FS) streamFlushBatch(
 		)
 		if staleTruncReply {
 			w.deleteOpenAttrLocked(realIno)
-			if buf.baseRevMutGen <= truncMutSnap.gen {
-				clearBufBaseAttrLocked(buf)
-			}
+			clearBufBaseAttrLocked(buf)
 		} else {
-			updateBufCommittedAttrLocked(buf, tAttr, w.directMutGen)
+			updateBufCommittedAttrLocked(buf, tAttr)
 			if tAttr.Kind == inofs.KindRegular {
 				w.setOpenAttrLocked(realIno, tAttr)
 			} else {
@@ -586,11 +584,9 @@ func (w *FS) streamFlushBatch(
 		buf.intervals.restoreUnder(&buf.inFlight)
 		buf.intervalGen++
 		if staleReply {
-			if buf.baseRevMutGen <= streamMutSnap.gen {
-				clearBufBaseAttrLocked(buf)
-			}
+			clearBufBaseAttrLocked(buf)
 		} else if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr, w.directMutGen)
+			updateBufCommittedAttrLocked(buf, committedAttr)
 		}
 		w.recordInodeFlushCommitLocked(realIno)
 		if committedAttr.Revision > 0 || staleReply {
@@ -653,11 +649,9 @@ func (w *FS) streamFlushBatch(
 	} else {
 		if staleReply {
 			w.deleteOpenAttrLocked(realIno)
-			if buf.baseRevMutGen <= streamMutSnap.gen {
-				clearBufBaseAttrLocked(buf)
-			}
+			clearBufBaseAttrLocked(buf)
 		} else if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr, w.directMutGen)
+			updateBufCommittedAttrLocked(buf, committedAttr)
 			if committedAttr.Kind == inofs.KindRegular {
 				w.setOpenAttrLocked(realIno, committedAttr)
 			} else {

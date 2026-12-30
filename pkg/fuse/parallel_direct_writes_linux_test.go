@@ -179,16 +179,18 @@ func TestV2ParallelDirectWritesKernel(t *testing.T) {
 		}
 		t.Skipf("Linux FUSE unavailable: %v", err)
 	}
-	if ok, rel := linuxKernelAtLeast(6, 2); !ok {
-		t.Skipf("Linux kernel %s < 6.2 (FOPEN_PARALLEL_DIRECT_WRITES unsupported)", rel)
+	if ok, rel := linuxKernelAtLeast(6, 6); !ok {
+		t.Skipf("Linux kernel %s < 6.6 (CAP_DIRECT_IO_ALLOW_MMAP unsupported)", rel)
 	}
 
 	ctx := context.Background()
 	mem := inofs.NewMemFS()
 	wb, err := writeback.New(mem, writeback.Config{
 		Policy:              writeback.PolicyWriteBack,
+		SyncMode:            writeback.SyncStrict,
 		Exclusive:           true,
 		FlushInterval:       time.Hour,
+		FlushDebounce:       time.Hour,
 		StreamingChunkBytes: -1,
 	})
 	if err != nil {
@@ -196,10 +198,11 @@ func TestV2ParallelDirectWritesKernel(t *testing.T) {
 	}
 	kc := true
 	ad := adapter.New(wb, adapter.Config{
-		Exclusive: true,
-		KeepCache: &kc,
-		AttrTTL:   30 * time.Second,
-		EntryTTL:  30 * time.Second,
+		Exclusive:          true,
+		KeepCache:          &kc,
+		EnableDirectIOMmap: true,
+		AttrTTL:            30 * time.Second,
+		EntryTTL:           30 * time.Second,
 	})
 	if err := ad.Start(ctx); err != nil {
 		t.Fatalf("start adapter: %v", err)
@@ -357,5 +360,100 @@ func TestV2ParallelDirectWritesKernel(t *testing.T) {
 	}
 	if !bytes.Equal(readBuf[:4096], blkA) || !bytes.Equal(readBuf[4096:], blkB) {
 		t.Fatalf("readback mismatch after parallel O_DIRECT writes")
+	}
+
+	// 5. Verify mmap(MAP_SHARED) works on the FOPEN_DIRECT_IO handle (CAP_DIRECT_IO_ALLOW_MMAP).
+	mapped, err := unix.Mmap(rwFD, 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	if err != nil {
+		t.Fatalf("mmap(MAP_SHARED) on O_DIRECT handle failed: %v", err)
+	}
+	if !bytes.Equal(mapped, blkA) {
+		_ = unix.Munmap(mapped)
+		t.Fatalf("mmap(MAP_SHARED) contents mismatch")
+	}
+	if err := unix.Munmap(mapped); err != nil {
+		t.Fatalf("munmap: %v", err)
+	}
+
+	// 6. Verify O_DIRECT|O_DSYNC and O_DIRECT|O_SYNC writes enforce the
+	//    durability barrier (flushing to mem backend before pwrite returns)
+	//    even under PolicyWriteBack with FlushInterval=time.Hour.
+	for _, tc := range []struct {
+		name  string
+		flags int
+		fill  byte
+	}{
+		{name: "o_direct_dsync", flags: unix.O_RDWR | unix.O_DIRECT | unix.O_DSYNC, fill: 'D'},
+		{name: "o_direct_sync", flags: unix.O_RDWR | unix.O_DIRECT | unix.O_SYNC, fill: 'S'},
+	} {
+		syncPath := filepath.Join(mp, tc.name+".bin")
+		syncFD, serr := unix.Open(syncPath, unix.O_CREAT|unix.O_EXCL|tc.flags, 0o644)
+		if serr != nil {
+			t.Fatalf("%s open: %v", tc.name, serr)
+		}
+		payload := alignedDirectBuf(4096, tc.fill)
+		wn, werr := unix.Pwrite(syncFD, payload, 0)
+		if werr != nil || wn != len(payload) {
+			_ = unix.Close(syncFD)
+			t.Fatalf("%s pwrite: n=%d err=%v", tc.name, wn, werr)
+		}
+		// Immediately inspect underlying mem backend BEFORE closing or draining!
+		memAttr, lerr := mem.Lookup(ctx, inofs.RootIno, tc.name+".bin")
+		if lerr != nil {
+			_ = unix.Close(syncFD)
+			t.Fatalf("%s backend Lookup before close/drain: %v", tc.name, lerr)
+		}
+		gotMem := make([]byte, len(payload))
+		rn, rerr := mem.ReadAt(ctx, memAttr.Ino, 0, gotMem)
+		_ = unix.Close(syncFD)
+		if rerr != nil || rn != len(payload) || !bytes.Equal(gotMem, payload) {
+			t.Fatalf("%s write was NOT durable before pwrite returned: n=%d err=%v", tc.name, rn, rerr)
+		}
+	}
+
+	// 7. Verify mounting without EnableDirectIoMmap (modeling a kernel without
+	//    CAP_DIRECT_IO_ALLOW_MMAP) keeps O_DIRECT opens on FOPEN_KEEP_CACHE.
+	adNoCap := adapter.New(wb, adapter.Config{
+		Exclusive:          true,
+		KeepCache:          &kc,
+		EnableDirectIOMmap: false,
+		AttrTTL:            30 * time.Second,
+		EntryTTL:           30 * time.Second,
+	})
+	if err := adNoCap.Start(ctx); err != nil {
+		t.Fatalf("start adNoCap: %v", err)
+	}
+	t.Cleanup(func() { _ = adNoCap.Stop(ctx) })
+	obsNoCap := &parallelWriteObserverFS{Adapter: adNoCap}
+	mpNoCap := t.TempDir()
+	srvNoCap, err := gofuse.NewServer(obsNoCap, mpNoCap, &gofuse.MountOptions{
+		FsName:             "drive9-pdw-nocap",
+		Name:               "drive9",
+		MaxWrite:           1024 * 1024,
+		EnableDirectIoMmap: false,
+		DirectMountStrict:  os.Geteuid() == 0,
+	})
+	if err != nil {
+		t.Fatalf("mount no-cap server: %v", err)
+	}
+	go srvNoCap.Serve()
+	t.Cleanup(func() {
+		if err := srvNoCap.Unmount(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := srvNoCap.WaitMount(); err != nil {
+		t.Fatalf("WaitMount no-cap: %v", err)
+	}
+	ncFD, err := unix.Open(filepath.Join(mpNoCap, "parallel-direct.bin"), unix.O_RDWR|unix.O_DIRECT, 0)
+	if err != nil {
+		t.Fatalf("no-cap O_DIRECT open: %v", err)
+	}
+	_ = unix.Close(ncFD)
+	obsNoCap.mu.Lock()
+	gotNoCapFlags := obsNoCap.lastOpenFlags
+	obsNoCap.mu.Unlock()
+	if gotNoCapFlags != gofuse.FOPEN_KEEP_CACHE {
+		t.Fatalf("no-cap O_DIRECT OpenFlags = %#x, want FOPEN_KEEP_CACHE (%#x)", gotNoCapFlags, gofuse.FOPEN_KEEP_CACHE)
 	}
 }

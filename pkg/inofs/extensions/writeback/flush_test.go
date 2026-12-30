@@ -3050,6 +3050,181 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 		}
 	})
 
+	t.Run("flush_paused_before_commit_invalidates_otrunc_captured_base_rev_for_recovery", func(t *testing.T) {
+		for _, streaming := range []bool{false, true} {
+			name := "flush_locked_buf"
+			if streaming {
+				name = "stream_flush_batch"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				hook := newToctouHookFS()
+				cacheDir := t.TempDir()
+				const chunk = 4096
+				streamChunk := int64(-1)
+				if streaming {
+					streamChunk = chunk
+				}
+				wb, err := New(hook, Config{
+					Policy:                 PolicyWriteBack,
+					SyncMode:               SyncInteractive,
+					Exclusive:              true,
+					FlushInterval:          time.Hour,
+					FlushDebounce:          time.Hour,
+					StreamingChunkBytes:    streamChunk,
+					StreamingMaxBatchBytes: chunk,
+					CacheDir:               cacheDir,
+					WriteCacheFreeRatio:    -1,
+				})
+				if err != nil {
+					t.Fatalf("new wb: %v", err)
+				}
+				t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+				attr0, f, err := wb.Create(ctx, inofs.RootIno, "precommit-race.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+				if err != nil {
+					t.Fatalf("create: %v", err)
+				}
+				t.Cleanup(func() { _ = f.Release(ctx) })
+				if _, err := f.WriteAt(ctx, 0, []byte("seed")); err != nil {
+					t.Fatalf("seed write: %v", err)
+				}
+				if err := wb.Drain(ctx); err != nil {
+					t.Fatalf("seed drain: %v", err)
+				}
+				realIno := resolveBackendIno(wb, attr0.Ino)
+
+				// 1. Buffer data and pause WriteSegments BEFORE it applies on backend.
+				if streaming {
+					if _, err := f.WriteAt(ctx, 0, bytes.Repeat([]byte{'S'}, chunk+64)); err != nil {
+						t.Fatalf("stream write: %v", err)
+					}
+				} else {
+					if _, err := f.WriteAt(ctx, 0, []byte("abcd")); err != nil {
+						t.Fatalf("write abcd: %v", err)
+					}
+				}
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var enterOnce, relOnce sync.Once
+				unblock := func() { relOnce.Do(func() { close(release) }) }
+				t.Cleanup(unblock)
+				hook.mu.Lock()
+				hook.onWriteSegments = func(_ context.Context, ino uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+					if ino == realIno {
+						enterOnce.Do(func() {
+							close(entered)
+							<-release
+						})
+					}
+					return base()
+				}
+				hook.mu.Unlock()
+
+				wb.mu.Lock()
+				buf := wb.inodes[realIno]
+				wb.mu.Unlock()
+				flushDone := make(chan error, 1)
+				go func() {
+					if streaming {
+						if lerr := buf.flushMu.lock(ctx, 5*time.Second); lerr != nil {
+							flushDone <- lerr
+							return
+						}
+						defer buf.flushMu.unlock()
+						wb.streamFlushBatch(ctx, realIno, buf, chunk)
+						flushDone <- nil
+					} else {
+						flushDone <- wb.flushInode(ctx, attr0.Ino)
+					}
+				}()
+				<-entered
+				hook.mu.Lock()
+				hook.onWriteSegments = nil
+				hook.mu.Unlock()
+
+				// 2. Complete Open(O_TRUNC) while WriteSegments has NOT yet applied on backend.
+				//    Open(O_TRUNC) moves backend to rev R_trunc and captures baseRevision=R_trunc.
+				tf, err := wb.Open(ctx, attr0.Ino, uint32(os.O_RDWR|os.O_TRUNC))
+				if err != nil {
+					unblock()
+					t.Fatalf("Open(O_TRUNC): %v", err)
+				}
+				_ = tf.Release(ctx)
+				truncAttr, err := hook.mem.GetAttr(ctx, realIno)
+				if err != nil {
+					unblock()
+					t.Fatalf("backend GetAttr after O_TRUNC: %v", err)
+				}
+				if _, err := f.WriteAt(ctx, 0, []byte("xy")); err != nil {
+					unblock()
+					t.Fatalf("post-trunc write: %v", err)
+				}
+
+				// 3. Resume the paused WriteSegments; backend advances to rev > R_trunc.
+				unblock()
+				if err := <-flushDone; err != nil {
+					t.Fatalf("paused flush: %v", err)
+				}
+				backendNow, err := hook.mem.GetAttr(ctx, realIno)
+				if err != nil {
+					t.Fatalf("backend GetAttr after resumed flush: %v", err)
+				}
+				if backendNow.Revision <= truncAttr.Revision {
+					t.Fatalf("expected resumed WriteSegments to advance backend rev past %d, got %d",
+						truncAttr.Revision, backendNow.Revision)
+				}
+
+				// 4. Interactive Fsync must refetch current backend rev (NOT retain R_trunc)
+				//    so the WAL carries BaseRevision == backendNow.Revision and Recover succeeds.
+				if err := f.Fsync(ctx, false); err != nil {
+					t.Fatalf("interactive Fsync: %v", err)
+				}
+				wb.mu.Lock()
+				var stageFile string
+				if cur := wb.inodes[realIno]; cur != nil {
+					stageFile = cur.stageFile
+				}
+				wb.mu.Unlock()
+				if stageFile == "" {
+					t.Fatalf("expected WAL stage file after interactive Fsync")
+				}
+				rd, err := wb.stage.verifyAndOpen(stageFile)
+				if err != nil {
+					t.Fatalf("verifyAndOpen: %v", err)
+				}
+				rd.close()
+				if !rd.meta.hasBaseRevision() || rd.meta.BaseRevision != backendNow.Revision {
+					t.Fatalf("WAL BaseRevision = %d (has=%v), want %d (superseded truncRev=%d)",
+						rd.meta.BaseRevision, rd.meta.hasBaseRevision(), backendNow.Revision, truncAttr.Revision)
+				}
+
+				wb2, err := New(hook.mem, Config{
+					Policy:              PolicyWriteBack,
+					SyncMode:            SyncInteractive,
+					Exclusive:           true,
+					FlushInterval:       time.Hour,
+					FlushDebounce:       time.Hour,
+					StreamingChunkBytes: -1,
+					CacheDir:            cacheDir,
+					WriteCacheFreeRatio: -1,
+				})
+				if err != nil {
+					t.Fatalf("new wb2: %v", err)
+				}
+				t.Cleanup(func() { _ = wb2.Stop(ctx) })
+				if err := wb2.Recover(ctx); err != nil {
+					t.Fatalf("Recover after superseded O_TRUNC base revision failed: %v", err)
+				}
+				gotData := make([]byte, 2)
+				n, rerr := hook.mem.ReadAt(ctx, realIno, 0, gotData)
+				if rerr != nil || n != 2 || string(gotData) != "xy" {
+					t.Fatalf("recovered payload = (%q, %d, %v), want xy", gotData[:n], n, rerr)
+				}
+			})
+		}
+	})
+
 	t.Run("delayed_streaming_publishers_cannot_overwrite_after_open_otrunc", func(t *testing.T) {
 		t.Run("streaming_write_publisher", func(t *testing.T) {
 			ctx := context.Background()

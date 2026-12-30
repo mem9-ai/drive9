@@ -57,8 +57,10 @@ func (c cancelCtx) Err() error {
 /* RawFileSystem Facade */
 
 type openFileEntry struct {
-	file inofs.File
-	ino  uint64
+	file      inofs.File
+	ino       uint64
+	directIO  bool
+	openFlags uint32
 }
 
 const (
@@ -112,10 +114,11 @@ type Adapter struct {
 	fs  inofs.Filesystem
 	cfg Config
 
-	mu       sync.Mutex
-	server   *gofuse.Server
-	notifier kernelNotifier
-	started  bool
+	mu                sync.Mutex
+	server            *gofuse.Server
+	notifier          kernelNotifier
+	directIOAllowMmap atomic.Bool
+	started           bool
 	stopped  bool
 	startErr error
 	unsub    func()
@@ -309,10 +312,18 @@ func (a *Adapter) inoWriteUnchanged(ino, snapSeq, snapReset uint64) bool {
 
 /* Lifecycle, Server Binding, and Observability Hooks */
 
-// SetServer attaches the go-fuse Server used to push kernel cache invalidations.
+// SetServer attaches the go-fuse Server used to push kernel cache invalidations
+// and detects negotiated FUSE_INIT capabilities (such as CAP_DIRECT_IO_ALLOW_MMAP).
 func (a *Adapter) SetServer(srv *gofuse.Server) {
+	directIOMmap := false
+	if srv != nil && a.cfg.EnableDirectIOMmap {
+		if ks := srv.KernelSettings(); ks != nil {
+			directIOMmap = ks.Flags64()&gofuse.CAP_DIRECT_IO_ALLOW_MMAP != 0
+		}
+	}
 	a.mu.Lock()
 	a.server = srv
+	a.directIOAllowMmap.Store(directIOMmap)
 	a.mu.Unlock()
 }
 
@@ -566,15 +577,20 @@ func (a *Adapter) fillAttrOut(attr inofs.Attr, out *gofuse.AttrOut) {
 	a.fillAttr(attr, &out.Attr)
 }
 
-func openOutFlagsFor(goos string, keepCache, directOpen, writable bool) uint32 {
-	if goos == "linux" && directOpen {
-		// Linux >= 6.12 clears FOPEN_PARALLEL_DIRECT_WRITES unless
-		// FOPEN_DIRECT_IO is also set in the open reply (fs/fuse/iomode.c).
-		// Keep FOPEN_DIRECT_IO on all O_DIRECT handles (including read-only)
-		// so they do not enter FUSE_I_CACHE_IO_MODE and serialize concurrent
-		// direct writers, and omit FOPEN_KEEP_CACHE so stale page-cache pages
-		// are invalidated on direct open.
-		flags := uint32(gofuse.FOPEN_DIRECT_IO)
+func openOutFlagsFor(goos string, keepCache, directOpen, writable, directIOMmap bool) uint32 {
+	if goos == "linux" && directOpen && directIOMmap {
+		// Only set FOPEN_DIRECT_IO (+ FOPEN_PARALLEL_DIRECT_WRITES) when
+		// CAP_DIRECT_IO_ALLOW_MMAP (Linux 6.6+) has been negotiated:
+		//   1. Preserves mmap(MAP_SHARED) on FOPEN_DIRECT_IO handles (kernels
+		//      without CAP_DIRECT_IO_ALLOW_MMAP reject MAP_SHARED with ENODEV).
+		//   2. Guarantees fuse_direct_io flushes dirty page-cache pages
+		//      (filemap_write_and_wait_range, upstream commit 1ce120dcefc)
+		//      before direct reads/writes when --kernel-writeback-cache is on.
+		//   3. Pairs FOPEN_DIRECT_IO with FOPEN_PARALLEL_DIRECT_WRITES so
+		//      Linux >= 6.12 retains parallel direct writes (fs/fuse/iomode.c),
+		//      and keeps FOPEN_DIRECT_IO on read-only O_DIRECT opens so they do
+		//      not enter FUSE_I_CACHE_IO_MODE.
+		var flags uint32 = gofuse.FOPEN_DIRECT_IO
 		if writable {
 			flags |= gofuse.FOPEN_PARALLEL_DIRECT_WRITES
 		}
@@ -589,7 +605,7 @@ func openOutFlagsFor(goos string, keepCache, directOpen, writable bool) uint32 {
 func (a *Adapter) openOutFlags(inFlags uint32) uint32 {
 	directOpen := directOpenFlag != 0 && inFlags&directOpenFlag != 0
 	writable := !a.cfg.ReadOnly && inofs.IsWriteFlags(inFlags)
-	return openOutFlagsFor(runtime.GOOS, *a.cfg.KeepCache, directOpen, writable)
+	return openOutFlagsFor(runtime.GOOS, *a.cfg.KeepCache, directOpen, writable, a.directIOAllowMmap.Load())
 }
 
 func (a *Adapter) openDirOutFlags() uint32 {
@@ -965,15 +981,21 @@ func (a *Adapter) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name st
 		return st
 	}
 	a.bumpInoWrite(attr.Ino)
+	openFlags := a.openOutFlags(input.Flags)
 	fh := a.allocFH()
 	a.filesMu.Lock()
-	a.openFiles[fh] = openFileEntry{file: f, ino: attr.Ino}
+	a.openFiles[fh] = openFileEntry{
+		file:      f,
+		ino:       attr.Ino,
+		directIO:  openFlags&gofuse.FOPEN_DIRECT_IO != 0,
+		openFlags: input.Flags,
+	}
 	a.filesMu.Unlock()
 
 	a.fillEntryOut(attr, &out.EntryOut)
 	a.notifyEntryLookupWithReceipt(input.NodeId, attr.Ino, name, receipt)
 	out.Fh = fh
-	out.OpenFlags = a.openOutFlags(input.Flags)
+	out.OpenFlags = openFlags
 	a.record("create", start, gofuse.OK, 0)
 	return gofuse.OK
 }
@@ -993,13 +1015,19 @@ func (a *Adapter) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse
 		a.record("open", start, st, 0)
 		return st
 	}
+	openFlags := a.openOutFlags(input.Flags)
 	fh := a.allocFH()
 	a.filesMu.Lock()
-	a.openFiles[fh] = openFileEntry{file: f, ino: input.NodeId}
+	a.openFiles[fh] = openFileEntry{
+		file:      f,
+		ino:       input.NodeId,
+		directIO:  openFlags&gofuse.FOPEN_DIRECT_IO != 0,
+		openFlags: input.Flags,
+	}
 	a.filesMu.Unlock()
 
 	out.Fh = fh
-	out.OpenFlags = a.openOutFlags(input.Flags)
+	out.OpenFlags = openFlags
 	a.record("open", start, gofuse.OK, 0)
 	return gofuse.OK
 }
@@ -1088,6 +1116,21 @@ func (a *Adapter) Write(cancel <-chan struct{}, input *gofuse.WriteIn, data []by
 		st := toStatus(err)
 		a.record("write", start, st, 0)
 		return 0, st
+	}
+	// On Linux FOPEN_DIRECT_IO handles, fuse_direct_write_iter does not call
+	// generic_write_sync; enforce the durability barrier here whenever O_SYNC
+	// or O_DSYNC (including RWF_SYNC/RWF_DSYNC propagated in WriteIn.Flags) is
+	// active on the handle/write.
+	if ok && entry.directIO && n > 0 {
+		syncFlags := input.Flags | entry.openFlags
+		if hasSyncWriteFlag(syncFlags) {
+			dataSync := !hasFullSyncFlag(syncFlags)
+			if serr := entry.file.Fsync(ctx, dataSync); serr != nil {
+				st := toStatus(serr)
+				a.record("write", start, st, 0)
+				return 0, st
+			}
+		}
 	}
 	a.record("write", start, gofuse.OK, uint64(n))
 	return uint32(n), gofuse.OK

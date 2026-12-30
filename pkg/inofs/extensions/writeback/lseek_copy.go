@@ -245,7 +245,7 @@ func (w *FS) CopyFileRange(
 		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
 		w.mu.Lock()
 		w.endDirectMutLocked(resDst, mutTok, nil)
-		if buf := w.inodes[resDst]; buf != nil && buf.baseRevMutGen <= mutTok.directGen {
+		if buf := w.inodes[resDst]; buf != nil {
 			clearBufBaseAttrLocked(buf)
 		}
 		if n > 0 || err != nil {
@@ -272,7 +272,7 @@ func (w *FS) CopyFileRange(
 		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
 		w.mu.Lock()
 		w.endDirectMutLocked(resDst, mutTok, nil)
-		if buf := w.inodes[resDst]; buf != nil && buf.baseRevMutGen <= mutTok.directGen {
+		if buf := w.inodes[resDst]; buf != nil {
 			clearBufBaseAttrLocked(buf)
 		}
 		if n > 0 || err != nil {
