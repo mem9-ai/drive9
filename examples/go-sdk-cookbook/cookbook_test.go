@@ -1009,6 +1009,9 @@ func ExampleClient_extentBlockDataPlane() {
 				_ = body.Close()
 			}
 		}
+		if pinned, perr := c.ReadExtentPinned(ctx, "/workspace/large.bin", plan.ResourceID, plan.Revision, plan.Size); perr == nil {
+			_ = pinned.Close()
+		}
 	}
 
 	// Patch: declare one dirty block, upload it, and commit in one call.
@@ -1242,6 +1245,7 @@ var coveredClientMethods = map[string]bool{
 	"RawDelete":                              true,
 	"RawGet":                                 true,
 	"RawPost":                                true,
+	"ReadExtentPinned":                       true,
 	"ReadGitWorkspaceIndex":                  true,
 	"Read":                                   true,
 	"ReadAt":                                 true,
