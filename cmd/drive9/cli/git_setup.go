@@ -357,7 +357,7 @@ func (g gitAccess) fill(prefix string, r io.Reader, w io.Writer, check func(stri
 	base := "git/" + space + "/"
 	repo := strings.TrimSuffix(strings.TrimPrefix(path, base), ".git")
 	if strings.HasSuffix(repo, ".wiki") {
-		return errors.New("Workspace Git does not support wiki repositories")
+		return errors.New("wiki repositories are unsupported in Workspace Git")
 	}
 	if path != base+repo+".git" || !gitRepoName.MatchString(repo) || strings.Contains(repo, "..") || strings.HasSuffix(repo, ".") || strings.HasSuffix(repo, ".git") {
 		return invalid
