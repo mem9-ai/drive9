@@ -137,7 +137,7 @@ func (sw *StreamWriter) uploadPartForPlan(ctx context.Context, plan *uploadPlanV
 		return completePart{}, fmt.Errorf("presign part %d: %w", partNum, err)
 	}
 	etag, err := sw.client.uploadOnePartV2(ctx, *pp, buf)
-	if err == errPresignExpired {
+	if IsPresignExpired(err) {
 		pp2, err2 := sw.client.presignOnePart(ctx, plan.UploadID, partNum)
 		if err2 != nil {
 			return completePart{}, fmt.Errorf("re-presign part %d: %w", partNum, err2)

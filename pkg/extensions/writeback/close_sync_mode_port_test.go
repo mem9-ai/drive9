@@ -55,7 +55,7 @@ import (
 )
 
 // methodRecorder tags the wire-level operations a flush produced, in order:
-// CREATE (POST ?create), CHMOD (POST ?chmod), PUT, INITIATE/PART/COMPLETE
+// CREATE (POST ?create), CHMOD (POST ?chmod or /v2/meta/setattr), PUT, INITIATE/PART/COMPLETE
 // (multipart), everything else by method.
 type methodRecorder struct {
 	mu     sync.Mutex
@@ -66,7 +66,7 @@ func (m *methodRecorder) tag(r *http.Request) string {
 	switch {
 	case r.URL.Query().Has("create"):
 		return "CREATE"
-	case r.URL.Query().Has("chmod"):
+	case r.URL.Query().Has("chmod") || r.URL.Path == "/v2/meta/setattr":
 		return "CHMOD"
 	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/fs/"):
 		return "PUT"

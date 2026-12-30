@@ -1074,6 +1074,35 @@ func TestPresignedPartErrorsLimitBody(t *testing.T) {
 }
 
 func TestWriteStreamV2RePresignsExpiredPart(t *testing.T) {
+	if err := writeStreamWithExpiredPart(t, ""); err != nil {
+		t.Fatalf("WriteStream: %v", err)
+	}
+}
+
+func TestWriteStreamV2ForbiddenAfterRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		code      string
+		transient bool
+	}{
+		{"RequestExpired", true},
+		{"AccessDenied", false},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			body := "<Error><Code>" + tc.code + "</Code></Error>"
+			err := writeStreamWithExpiredPart(t, body)
+			var put *presignedPutStatusError
+			if !IsPresignExpired(err) || !errors.As(err, &put) || put.Status != http.StatusForbidden || put.Body != body {
+				t.Fatalf("expected refreshed PUT 403 with %s and presign expiry, got %v", tc.code, err)
+			}
+			if got := IsTransientWriteError(err); got != tc.transient {
+				t.Errorf("IsTransientWriteError(%v) = %v, want %v", err, got, tc.transient)
+			}
+		})
+	}
+}
+
+func writeStreamWithExpiredPart(t *testing.T, freshErrorBody string) error {
+	t.Helper()
 	var expiredUploads atomic.Int32
 	var freshUploads atomic.Int32
 	var rePresignCalls atomic.Int32
@@ -1127,12 +1156,18 @@ func TestWriteStreamV2RePresignsExpiredPart(t *testing.T) {
 		case r.Method == http.MethodPut && r.URL.Path == "/v2parts/expired/1":
 			expiredUploads.Add(1)
 			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "<Error><Code>RequestExpired</Code></Error>")
 
 		case r.Method == http.MethodPut && r.URL.Path == "/v2parts/fresh/1":
 			freshUploads.Add(1)
 			body, _ := io.ReadAll(r.Body)
 			if got := string(body); got != "data" {
 				http.Error(w, "bad fresh upload body", http.StatusBadRequest)
+				return
+			}
+			if freshErrorBody != "" {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, freshErrorBody)
 				return
 			}
 			w.Header().Set("ETag", `"etag-fresh"`)
@@ -1150,9 +1185,7 @@ func TestWriteStreamV2RePresignsExpiredPart(t *testing.T) {
 
 	c := New(srv.URL, "")
 	c.smallFileThreshold = 1
-	if err := c.WriteStream(context.Background(), "/retry.bin", bytes.NewReader([]byte("data")), 4, nil); err != nil {
-		t.Fatalf("WriteStream: %v", err)
-	}
+	err := c.WriteStream(t.Context(), "/retry.bin", bytes.NewReader([]byte("data")), 4, nil)
 	if expiredUploads.Load() != 1 {
 		t.Fatalf("expired upload attempts = %d, want 1", expiredUploads.Load())
 	}
@@ -1162,9 +1195,10 @@ func TestWriteStreamV2RePresignsExpiredPart(t *testing.T) {
 	if freshUploads.Load() != 1 {
 		t.Fatalf("fresh upload attempts = %d, want 1", freshUploads.Load())
 	}
-	if !completeCalled.Load() {
-		t.Fatal("complete was not called after re-presign retry")
+	if got, want := completeCalled.Load(), freshErrorBody == ""; got != want {
+		t.Errorf("complete called = %v, want %v", got, want)
 	}
+	return err
 }
 
 func TestPresignPipelineRecorderExcludesSendBlocking(t *testing.T) {

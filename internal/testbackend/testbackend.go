@@ -29,7 +29,7 @@ type Node struct {
 	// ResourceID is the object identity the server reports as
 	// X-Dat9-Resource-ID: it names the OBJECT, so it survives revisions,
 	// writes and renames, while a replacement created at the same path is
-	// a different object with a different id. Assigned on first stat.
+	// a different object with a different id. Assigned on first use.
 	ResourceID string
 
 	// ContentLayout overrides the stat-advertised layout ("single", "extent",
@@ -184,7 +184,10 @@ func (b *Backend) Remove(path string) {
 func (b *Backend) ObjectID(path string) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	n := b.files[path]
+	return b.objectIDLocked(b.files[path])
+}
+
+func (b *Backend) objectIDLocked(n *Node) string {
 	if n == nil {
 		return ""
 	}
@@ -342,6 +345,11 @@ func (b *Backend) writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func (b *Backend) writeCompletion(w http.ResponseWriter, rev int64, id string) {
+	w.Header().Set("X-Dat9-Resource-ID", id)
+	b.writeJSON(w, map[string]any{"status": "ok", "revision": rev, "resource_id": id})
+}
+
 type listEntry struct {
 	Name     string `json:"name"`
 	Size     int64  `json:"size"`
@@ -357,6 +365,29 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Lock()
 	b.requests[key]++
 	b.mu.Unlock()
+	if r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr" {
+		var req struct {
+			NodeID string  `json:"node_id"`
+			Mode   *uint32 `json:"mode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.NodeID == "" || req.Mode == nil {
+			b.writeErr(w, http.StatusBadRequest, "expected node_id and mode")
+			return
+		}
+		b.mu.Lock()
+		for _, n := range b.files {
+			if n.ResourceID == req.NodeID {
+				n.Mode = *req.Mode
+				attr := map[string]any{"node_id": n.ResourceID, "mode": n.Mode, "revision": n.Rev}
+				b.mu.Unlock()
+				b.writeJSON(w, map[string]any{"attr": attr})
+				return
+			}
+		}
+		b.mu.Unlock()
+		b.writeErrCode(w, http.StatusNotFound, "node not found", "NOT_FOUND")
+		return
+	}
 	// v2 multipart uploads
 	if strings.HasPrefix(r.URL.Path, "/v2/uploads/") {
 		rest := strings.TrimPrefix(r.URL.Path, "/v2/uploads/")
@@ -494,8 +525,9 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				n.Data = image
 				n.Rev = rev
 				n.Mtime = rev
+				resourceID := b.objectIDLocked(n)
 				b.mu.Unlock()
-				b.writeJSON(w, map[string]any{"status": "ok", "revision": rev})
+				b.writeCompletion(w, rev, resourceID)
 				return
 			case tail == "abort" && r.Method == http.MethodPost:
 				b.mu.Lock()
@@ -747,8 +779,9 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n.Data = image
 		n.Rev = rev
 		n.Mtime = rev
+		resourceID := b.objectIDLocked(n)
 		b.mu.Unlock()
-		b.writeJSON(w, map[string]any{"status": "ok", "revision": rev})
+		b.writeCompletion(w, rev, resourceID)
 		return
 	}
 	if r.URL.Path == "/v1/status" && r.Method == http.MethodGet {
@@ -869,14 +902,7 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					nlink++
 				}
 			}
-			if n.ResourceID == "" {
-				// The real server reports the object's stable identity on
-				// every stat; the lazy assignment keeps the fake's seeds
-				// (which predate object identity) from colliding.
-				b.nextObject++
-				n.ResourceID = "res-" + strconv.FormatInt(b.nextObject, 10)
-			}
-			resourceID = n.ResourceID
+			resourceID = b.objectIDLocked(n)
 		}
 		b.mu.Unlock()
 		if n == nil {
@@ -1041,8 +1067,9 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n.Data = body
 		n.Rev = rev
 		n.Mtime = rev
+		resourceID := b.objectIDLocked(n)
 		b.mu.Unlock()
-		b.writeJSON(w, map[string]any{"revision": rev})
+		b.writeCompletion(w, rev, resourceID)
 
 	case r.Method == http.MethodDelete:
 		expRev, _ := strconv.ParseInt(r.Header.Get("X-Dat9-Expected-Revision"), 10, 64)
@@ -1083,8 +1110,9 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rev := b.nextRev
 		b.nextRev++
 		b.files[p] = &Node{Mode: 0o644, Rev: rev, Mtime: rev}
+		resourceID := b.objectIDLocked(b.files[p])
 		b.mu.Unlock()
-		b.writeJSON(w, map[string]any{"revision": rev})
+		b.writeCompletion(w, rev, resourceID)
 
 	case q.Has("mkdir"):
 		mode := uint32(0o755)

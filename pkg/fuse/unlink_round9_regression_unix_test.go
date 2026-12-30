@@ -37,8 +37,8 @@ type round9UnlinkHook struct {
 	beforeCommit  func()
 }
 
-func (h *round9UnlinkHook) PrepareOpenUnlink(path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
-	acquire, commit, finalize, abort := h.Writeback.PrepareOpenUnlink(path, survivor)
+func (h *round9UnlinkHook) PrepareOpenUnlink(ctx context.Context, path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
+	acquire, commit, finalize, abort := h.Writeback.PrepareOpenUnlink(ctx, path, survivor)
 	wrapAcquire := func(aborted func() bool) error {
 		if h.beforeAcquire != nil {
 			h.beforeAcquire()
@@ -173,14 +173,20 @@ func TestOpenUnlinkStagedRemoteFileDropsPendingAllowsSwitchAndSameNameRecreate(t
 	releasePut := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if (r.Method == http.MethodPut || r.Method == http.MethodPost) &&
-			(strings.HasSuffix(r.URL.Path, "/held") || strings.HasSuffix(r.URL.Path, "/closed_staged")) &&
-			holdHeldPut.Load() {
-			select {
-			case <-r.Context().Done():
-				http.Error(w, "canceled", http.StatusRequestTimeout)
+		if (r.Method == http.MethodPut || r.Method == http.MethodPost) && holdHeldPut.Load() {
+			if strings.HasSuffix(r.URL.Path, "/closed_staged") {
+				// Keep the closed file staged in retry backoff. The open-file
+				// case below exercises cancellation of an active PUT.
+				http.Error(w, "retry", http.StatusServiceUnavailable)
 				return
-			case <-releasePut:
+			}
+			if strings.HasSuffix(r.URL.Path, "/held") {
+				select {
+				case <-r.Context().Done():
+					http.Error(w, "canceled", http.StatusRequestTimeout)
+					return
+				case <-releasePut:
+				}
 			}
 		}
 		b.ServeHTTP(w, r)

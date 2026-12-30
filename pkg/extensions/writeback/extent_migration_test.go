@@ -414,10 +414,7 @@ func TestMigrationDoesNotReplayOpenIntent(t *testing.T) {
 	if rev == 0 || size != int64(len(payload)) {
 		t.Fatalf("after promotion the remote holds %d bytes at rev %d, want %d", size, rev, len(payload))
 	}
-	h := res.Handle.(*bufferingHandle)
-	if h.extentHandle() == nil {
-		t.Fatal("precondition: the descriptor did not migrate")
-	}
+	waitMigrated(t, res.Handle.(*bufferingHandle))
 	// A migrated O_TRUNC descriptor must still be able to publish the next
 	// write; replays of the truncate would leave the file empty.
 	if err := res.Handle.Write(ctx, 0, []byte("tail")); err != nil {

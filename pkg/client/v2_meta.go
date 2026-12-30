@@ -1861,11 +1861,7 @@ func isV2MetaRetryableTransportError(ctx context.Context, err error) bool {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "stream error:") ||
-		strings.Contains(msg, "GOAWAY") ||
-		strings.Contains(msg, "ENHANCE_YOUR_CALM") ||
-		strings.Contains(msg, "INTERNAL_ERROR")
+	return isTransientHTTP2Error(err)
 }
 
 func v2MetaRetryBackoff(attempt int, retryAfter time.Duration) time.Duration {
