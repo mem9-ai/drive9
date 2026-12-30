@@ -295,7 +295,16 @@ printf 'username=drive9\npassword=fake\n\n'
 		run("", "config", "--local", "--unset", scoped)
 		run("", "config", "--local", "--unset", key)
 	}
+	// A username-specific reset applies only after Git knows the username.
 	run("", "config", "--local", "credential.helper", "store")
+	resetKey := "credential.https://drive9@example.invalid.helper"
+	run("", "config", "--local", resetKey, "")
+	run("", "config", "--local", "--add", "credential."+d.Prefix+".helper", gitHelperCommand(exe, d.Prefix))
+	if checkGitHelperChain(d.Prefix, "shop", exe) == nil {
+		t.Fatal("username-specific reset hid a helper in the initial lookup")
+	}
+	run("", "config", "--local", "--unset", resetKey)
+	run("", "config", "--local", "--unset-all", "credential."+d.Prefix+".helper")
 	run("", "config", "--local", "--add", "credential.helper", "")
 	run("", "config", "--local", "--add", "credential."+d.Prefix+".helper", gitHelperCommand(exe, d.Prefix))
 	if err := checkGitHelperChain(d.Prefix, "shop", exe); err != nil {

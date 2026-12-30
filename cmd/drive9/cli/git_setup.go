@@ -186,6 +186,18 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 	if repo != "" {
 		remote += repo + ".git"
 	}
+	// A reset scoped to drive9@ applies to store but not to the initial
+	// username-less lookup. Both chains must isolate the installed helper.
+	entries := bytes.Split(data, []byte{0})
+	storeURL := strings.Replace(remote, "https://", "https://drive9@", 1)
+	if !gitChainIsolated(entries, prefix, remote, exe, false) ||
+		!gitChainIsolated(entries, prefix, storeURL, exe, true) {
+		return invalid
+	}
+	return nil
+}
+
+func gitChainIsolated(entries [][]byte, prefix, target, exe string, store bool) bool {
 	// Native Git applies matching entries in file order. A reset clears
 	// helpers only. Username and useHttpPath retain their last matching value.
 	ownKey := "credential." + prefix + ".helper"
@@ -193,7 +205,7 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 	started, found, conflict := false, false, false
 	username, pathFlag := "", ""
 	matches := make(map[string]bool)
-	for _, entry := range bytes.Split(data, []byte{0}) {
+	for _, entry := range entries {
 		k, v, explicit := strings.Cut(string(entry), "\n")
 		if k == "" {
 			continue
@@ -206,24 +218,22 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 		}
 		dot := strings.LastIndexByte(k, '.')
 		if dot < 0 {
-			return invalid
+			return false
 		}
 		section, field := k[:dot], k[dot+1:]
+		if store && field != "helper" {
+			continue
+		}
 		if section != "credential" && k != ownKey && section != "credential."+prefix {
 			scope := strings.TrimPrefix(section, "credential.")
-			// Helpers also receive store requests containing the issued username.
-			target := remote
-			if field == "helper" {
-				target = strings.Replace(remote, "https://", "https://drive9@", 1)
-			}
-			cacheKey := target + "\x00" + scope
-			match, ok := matches[cacheKey]
+			match, ok := matches[scope]
 			if !ok {
+				var err error
 				match, err = gitCredentialScopeMatches(scope, target)
 				if err != nil {
-					return invalid
+					return false
 				}
-				matches[cacheKey] = match
+				matches[scope] = match
 			}
 			if !match {
 				continue
@@ -233,7 +243,7 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 		case "username":
 			// Git rejects a bare username before applying later overrides.
 			if !explicit {
-				return invalid
+				return false
 			}
 			username = v
 		case "usehttppath":
@@ -244,7 +254,7 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 		case "helper":
 			switch {
 			case !explicit:
-				return invalid
+				return false
 			case v == "":
 				found, conflict = false, false
 			case k == ownKey && v == ownHelper:
@@ -254,10 +264,7 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 			}
 		}
 	}
-	if !found || conflict || !gitUsernameAllowed(username) || !gitPathEnabled(pathFlag) {
-		return invalid
-	}
-	return nil
+	return found && !conflict && (store || gitUsernameAllowed(username) && gitPathEnabled(pathFlag))
 }
 
 func gitUsernameAllowed(username string) bool { return username == "" || username == "drive9" }
