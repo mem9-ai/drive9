@@ -1491,8 +1491,9 @@ func (dc *diskBlockCache) removeEntryLocked(entry *diskBlockEntry) {
 
 func (c *FS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, recordPerf bool) (*blockBuf, error) {
 	now := time.Now()
-	var knownRev int64
-	if attr, ok := c.meta.getAttr(ino, now); ok {
+	writeActive := c.isWriteActive(ino)
+	knownRev := c.meta.maxRev(ino)
+	if attr, ok := c.meta.getAttr(ino, now); ok && attr.Revision > knownRev {
 		knownRev = attr.Revision
 	}
 
@@ -1500,10 +1501,13 @@ func (c *FS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, recordP
 	if stale {
 		c.data.invalidateInode(ino)
 	} else if hit {
-		if recordPerf {
-			c.recordCacheHit("read", true)
+		if !writeActive {
+			if recordPerf {
+				c.recordCacheHit("read", true)
+			}
+			return buf, nil
 		}
-		return buf, nil
+		buf.Release()
 	}
 
 	if recordPerf {
@@ -1645,33 +1649,44 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey, file
 
 	startGen := c.cacheGen.Load()
 	now := time.Now()
-	var knownRev int64
+	writeActive := c.isWriteActive(ino)
+	staleCheckRev := c.meta.maxRev(ino)
+	var liveAttrRev int64
 	var knownSize int64
 	if c.data.published != nil {
 		if file == nil || !c.currentPublished(*file, key) {
 			return nil, inofs.ErrConflictRevision
 		}
-		knownRev, knownSize = file.Revision, file.Size
+		staleCheckRev, liveAttrRev, knownSize = file.Revision, file.Revision, file.Size
 	} else if attr, ok := c.meta.getAttr(ino, now); ok {
-		knownRev = attr.Revision
-		if !attr.Virtual {
+		liveAttrRev = attr.Revision
+		if attr.Revision > staleCheckRev {
+			staleCheckRev = attr.Revision
+		}
+		if !writeActive && !attr.Virtual {
 			knownSize = attr.Size
 		}
 	}
 
 	// Re-check L1 after claiming singleflight leadership in case a sibling
 	// populated the block just before we acquired inflightMu.
-	if buf, hit, stale := c.data.getRef(ino, blockIdx, knownRev, now); hit {
-		return buf, nil
+	if buf, hit, stale := c.data.getRef(ino, blockIdx, staleCheckRev, now); hit {
+		if !writeActive {
+			return buf, nil
+		}
+		buf.Release()
 	} else if stale {
 		c.data.invalidateInode(ino)
 	}
 
-	// Check L2 disk cache if revision is known.
-	if knownRev > 0 && c.data.disk != nil {
+	// Check L2 disk cache only when a live (non-expired) cached attribute
+	// authorizes the revision and no write is active on ino. Historical
+	// inoMaxRev survives TTL expiry and must only reject stale L1 blocks,
+	// never authorize L2 reads or label newly fetched bytes.
+	if !writeActive && liveAttrRev > 0 && c.data.disk != nil {
 		if diskKey, ok := c.data.disk.resolveKey(ino); ok {
-			if diskBuf, hit := c.data.disk.getBuf(c.data.pool, ino, diskKey, knownRev, blockIdx); hit {
-				c.data.putBufL1IfEpoch(ino, blockIdx, knownRev, knownSize, diskBuf, time.Now(), &c.cacheGen, startGen, key.inoGen, key.resetGen)
+			if diskBuf, hit := c.data.disk.getBuf(c.data.pool, ino, diskKey, liveAttrRev, blockIdx); hit {
+				c.data.putBufL1IfEpoch(ino, blockIdx, liveAttrRev, knownSize, diskBuf, time.Now(), &c.cacheGen, startGen, key.inoGen, key.resetGen)
 				return diskBuf, nil
 			}
 		}
@@ -1719,19 +1734,34 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey, file
 		resBuf.data = resBuf.data[:n:n]
 	}
 
-	rev := knownRev
-	size := knownSize
-	if file == nil {
-		if attr, ok := c.meta.getAttr(ino, time.Now()); ok {
-			if attr.Revision > 0 {
-				rev = attr.Revision
+	if !writeActive && !c.isWriteActive(ino) {
+		rev := liveAttrRev
+		size := knownSize
+		revMoved := false
+		if file == nil {
+			if attr, ok := c.meta.getAttr(ino, time.Now()); ok {
+				if attr.Revision > 0 {
+					if (rev > 0 && attr.Revision > rev) || (staleCheckRev > 0 && attr.Revision > staleCheckRev) {
+						revMoved = true
+					} else {
+						rev = attr.Revision
+					}
+				}
+				if !attr.Virtual && attr.Size > 0 {
+					size = attr.Size
+				}
 			}
-			if !attr.Virtual && attr.Size > 0 {
-				size = attr.Size
+			if !revMoved {
+				if maxRev := c.meta.maxRev(ino); maxRev > 0 &&
+					((rev > 0 && maxRev > rev) || (staleCheckRev > 0 && maxRev > staleCheckRev)) {
+					revMoved = true
+				}
 			}
 		}
+		if !revMoved {
+			c.data.putBufIfEpoch(ino, blockIdx, rev, size, resBuf, time.Now(), &c.cacheGen, startGen, key.inoGen, key.resetGen)
+		}
 	}
-	c.data.putBufIfEpoch(ino, blockIdx, rev, size, resBuf, time.Now(), &c.cacheGen, startGen, key.inoGen, key.resetGen)
 	return resBuf, nil
 }
 
@@ -1878,6 +1908,10 @@ func (c *FS) runReadaheadWorker(ctx context.Context, ino uint64, bs int64) {
 		}
 		c.data.raMu.Unlock()
 		if !ok {
+			return
+		}
+		if c.isWriteActive(ino) {
+			c.data.clearReadaheadBlocks(ino)
 			return
 		}
 		if c.cfg.Budget != nil && !c.cfg.Budget.CanFit(bs) {

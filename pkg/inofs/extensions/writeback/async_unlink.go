@@ -198,6 +198,7 @@ func (w *FS) discardBufLocked(realIno uint64, buf *inodeBuf) string {
 		delete(w.inodes, realIno)
 		w.syncInoPinLocked(realIno)
 	}
+	w.recordInodeFlushCommitLocked(realIno)
 	return stageFile
 }
 
@@ -291,6 +292,7 @@ func (w *FS) syncUnlink(
 		return nil
 	}
 	w.mu.Lock()
+	w.recordInodeFlushCommitLocked(realIno)
 	canDrop := w.openCounts[realIno] == 0 &&
 		w.inFlightOpens[realIno] == 0 &&
 		w.inFlightLinks[realIno] == 0 &&
@@ -355,7 +357,15 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 	if attr.Nlink > 1 {
 		// Hardlink: fall back to synchronous Inner.Unlink so Nlink accounting stays exact
 		// and buffered data on other live hardlinks is never discarded.
-		return false, w.Inner.Unlink(ctx, resParent, name)
+		if err := w.Inner.Unlink(ctx, resParent, name); err != nil {
+			return false, err
+		}
+		if attr.Ino != 0 {
+			w.mu.Lock()
+			w.recordInodeFlushCommitLocked(attr.Ino)
+			w.mu.Unlock()
+		}
+		return false, nil
 	}
 
 	var (
@@ -408,7 +418,15 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 	if (attr.Ino != 0 && (w.openCounts[attr.Ino] > 0 || w.inFlightOpens[attr.Ino] > 0 || w.inFlightLinks[attr.Ino] > 0)) ||
 		w.linkGen != linkGenBefore {
 		w.mu.Unlock()
-		return false, w.Inner.Unlink(ctx, resParent, name)
+		if err := w.Inner.Unlink(ctx, resParent, name); err != nil {
+			return false, err
+		}
+		if attr.Ino != 0 {
+			w.mu.Lock()
+			w.recordInodeFlushCommitLocked(attr.Ino)
+			w.mu.Unlock()
+		}
+		return false, nil
 	}
 	if !resolverOK || (maxPending > 0 && w.pendingCountLocked()+w.inFlightUnlinkEnqueues >= maxPending) {
 		w.mu.Unlock()
@@ -462,7 +480,15 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 			w.linkGen != linkGenBefore {
 			w.mu.Unlock()
 			removeStage()
-			return false, w.Inner.Unlink(ctx, resParent, name)
+			if err := w.Inner.Unlink(ctx, resParent, name); err != nil {
+				return false, err
+			}
+			if attr.Ino != 0 {
+				w.mu.Lock()
+				w.recordInodeFlushCommitLocked(attr.Ino)
+				w.mu.Unlock()
+			}
+			return false, nil
 		}
 		if maxPending > 0 && w.pendingCountLocked() >= maxPending {
 			w.mu.Unlock()
@@ -485,6 +511,7 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 	w.pendingParentUnlink[resParent]++
 	if attr.Ino != 0 {
 		w.unlinkedInos[attr.Ino] = true
+		w.recordInodeFlushCommitLocked(attr.Ino)
 	}
 	w.syncInoPinLocked(resParent)
 
@@ -625,6 +652,7 @@ func (w *FS) executePendingUnlink(ctx context.Context, u *pendingUnlink, waitTim
 		}
 		if u.realIno != 0 {
 			delete(w.unlinkedInos, u.realIno)
+			w.recordInodeFlushCommitLocked(u.realIno)
 		}
 		w.syncInoPinLocked(u.parentIno)
 	}

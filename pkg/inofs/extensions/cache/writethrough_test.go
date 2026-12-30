@@ -1890,9 +1890,15 @@ func TestSeedMountRootKeepsPartialPageIncomplete(t *testing.T) {
 		c := New(backend, Config{DirTTL: time.Minute, EntryTTL: time.Minute, AttrTTL: time.Minute})
 		t.Cleanup(func() { _ = c.Stop(context.Background()) })
 		root := inofs.Attr{Ino: inofs.RootIno, Kind: inofs.KindDir}
-		child := inofs.Attr{Ino: 42, Kind: inofs.KindRegular}
+		child := inofs.Attr{Ino: 42, Kind: inofs.KindDir}
 		page := inofs.DirPage{Entries: []inofs.DirEntry{{Ino: child.Ino, Kind: child.Kind, Name: "f", Attr: &child}}, NextCursor: cursor}
 		c.SeedMountRoot(root, page, time.Now())
+		c.dirRenameMu.Lock()
+		parent, tracked := c.dirParent[child.Ino]
+		c.dirRenameMu.Unlock()
+		if !tracked || parent != root.Ino {
+			t.Fatalf("cursor=%q: seeded directory parent=%d, tracked=%v", cursor, parent, tracked)
+		}
 		if attr, err := c.GetAttr(t.Context(), child.Ino); err != nil || attr.Ino != 42 {
 			t.Fatalf("attribute missing (%+v, %v)", attr, err)
 		}
