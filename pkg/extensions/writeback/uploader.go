@@ -2,6 +2,7 @@ package writeback
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -792,7 +793,7 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 	path := u.remotePath(meta.Path)
 	createMode := needsModeCreate(meta.Kind, expectedRevision, meta.HasMode, meta.Mode)
 	if created.Revision > 0 || createMode && (u.closeSync || u.client.CachedBatchWriteModeSupported()) {
-		err := createForUpload(ctx, u.client, path, client.ContentLayoutSingle, meta.Mode, created, func(result client.CreateFileResult) error {
+		err := createForUpload(ctx, u.client, path, client.ContentLayoutSingle, meta.Mode, len(data) == 0, created, func(result client.CreateFileResult) error {
 			return u.cache.RecordCreateIfGeneration(meta.Path, meta.PutGen(), result)
 		})
 		if err != nil {
@@ -804,7 +805,16 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 		expectedRevision = created.Revision
 		ctx = client.WithExpectedResource(ctx, created.ResourceID)
 	}
-	return uploadBufferedRemoteFileWithRevision(ctx, u.client, path, data, expectedRevision)
+	committedRev, err := uploadBufferedRemoteFileWithRevision(ctx, u.client, path, data, expectedRevision)
+	if created.Revision > 0 && errors.Is(err, client.ErrConflict) {
+		// A lost reply can only be settled by reading back this exact
+		// image. Never rebase a reserved upload onto the conflict.
+		rev, verr := verifySelfLanding(ctx, u.client, path, int64(len(data)), sha256.Sum256(data), created.Revision, created.ResourceID)
+		if verr == nil && rev > 0 {
+			return rev, nil
+		}
+	}
+	return committedRev, err
 }
 
 func (u *WriteBackUploader) finishSingleUpload(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision, committedRev int64, created client.CreateFileResult) (int64, error) {

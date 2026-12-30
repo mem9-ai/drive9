@@ -4932,19 +4932,14 @@ func (w *Writeback) sharedMain() bool {
 }
 
 func (w *Writeback) setRemoteMode(ctx context.Context, path, resourceID string, mode uint32, byInode bool) error {
-	perm := remoteChmodMode(mode)
 	if !byInode {
-		return retryPostUploadMode(ctx, func() error {
-			return w.opts.Client.ChmodCtx(ctx, w.remotePath(path), perm)
-		})
-	}
-	// v1 chmod has no identity precondition. Even a fresh HEAD would
-	// race a replacement. Never retry an inode failure by pathname.
-	if resourceID == "" {
+		resourceID = ""
+	} else if resourceID == "" {
 		return syscall.ESTALE
 	}
-	_, err := w.opts.Client.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{NodeID: resourceID, Mode: &perm})
-	if client.IsV2MetaNotFound(err) {
+	target := client.CreateFileResult{ResourceID: resourceID}
+	err := chmodRemote(ctx, w.opts.Client, w.remotePath(path), target, remoteChmodMode(mode), false)
+	if errors.Is(err, client.ErrResourceMismatch) {
 		return syscall.ESTALE
 	}
 	return err
@@ -11258,7 +11253,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 			selfSize, selfSum := h.selfLandSize, h.selfLandSum
 			h.mu.Unlock()
 			if selfSize > 0 {
-				if rev, aerr := h.w.verifySelfLanding(ctx, commitPath, selfSize, selfSum, baseRev, ""); aerr == nil && rev > 0 {
+				if rev, aerr := verifySelfLanding(ctx, h.w.opts.Client, h.w.remotePath(commitPath), selfSize, selfSum, baseRev, ""); aerr == nil && rev > 0 {
 					h.w.landedAt(commitPath, rev, selfSize, 0, nil)
 					h.mu.Lock()
 					h.baseRev = rev
@@ -11342,9 +11337,8 @@ const selfLandVerifyWindow = 1 << 20
 
 // verifySelfLanding returns a newer revision only if the same remote file
 // holds the whole image. A legacy create may have no inode to compare.
-func (w *Writeback) verifySelfLanding(ctx context.Context, path string, size int64, want [sha256.Size]byte, baseRev int64, resourceID string) (int64, error) {
-	rp := w.remotePath(path)
-	st, err := w.opts.Client.StatCtx(ctx, rp)
+func verifySelfLanding(ctx context.Context, c *client.Client, rp string, size int64, want [sha256.Size]byte, baseRev int64, resourceID string) (int64, error) {
+	st, err := c.StatCtx(ctx, rp)
 	if err != nil {
 		return 0, err
 	}
@@ -11363,7 +11357,7 @@ func (w *Writeback) verifySelfLanding(ctx context.Context, path string, size int
 		if off+int64(wantN) > size {
 			wantN = int(size - off)
 		}
-		chunk, rerr := w.opts.Client.ReadAtCtx(ctx, rp, off, int64(wantN))
+		chunk, rerr := c.ReadAtCtx(ctx, rp, off, int64(wantN))
 		if rerr != nil || len(chunk) != wantN {
 			return 0, rerr
 		}
@@ -11376,7 +11370,7 @@ func (w *Writeback) verifySelfLanding(ctx context.Context, path string, size int
 	}
 	// Range reads are path-based. Reject a replacement or a concurrent
 	// write during the read-back, even if the bytes happen to match.
-	after, err := w.opts.Client.StatCtx(ctx, rp)
+	after, err := c.StatCtx(ctx, rp)
 	if err != nil {
 		return 0, err
 	}
@@ -11433,7 +11427,7 @@ func (h *bufferingHandle) commitReaderOptHook(
 	unlockCommit := w.commitLocks.lock(path)
 	defer unlockCommit()
 	verifyCreate := func() (int64, error) {
-		return w.verifySelfLanding(ctx, path, size, streamSum, create.created.Revision, create.created.ResourceID)
+		return verifySelfLanding(ctx, w.opts.Client, rp, size, streamSum, create.created.Revision, create.created.ResourceID)
 	}
 	if create != nil {
 		// A previous PUT may have landed without a reply. Check before
@@ -11445,7 +11439,7 @@ func (h *bufferingHandle) commitReaderOptHook(
 		}
 		// Never discover a new base for a mode-bearing create: a raced
 		// occupant belongs to someone else, even at the same revision.
-		err := createForUpload(ctx, w.opts.Client, rp, client.ContentLayoutSingle, create.mode, &create.created, func(result client.CreateFileResult) error {
+		err := createForUpload(ctx, w.opts.Client, rp, client.ContentLayoutSingle, create.mode, size == 0, &create.created, func(result client.CreateFileResult) error {
 			h.mu.Lock()
 			h.create = &inlineCreate{mode: create.mode, seq: create.seq, created: result}
 			h.mu.Unlock()

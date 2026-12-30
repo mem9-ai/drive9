@@ -1352,17 +1352,17 @@ func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
 	return idx.persistMetaLocked(&updated)
 }
 
-// RecordCreateIfGeneration checkpoints an empty inode or its confirmed mode
-// without advancing the pending generation owned by the commit queue.
-func (idx *PendingIndex) RecordCreateIfGeneration(remotePath string, generation uint64, created client.CreateFileResult) error {
+// RecordCreateIfGeneration attaches a reservation to the staged payload,
+// preserving any newer mode and metadata generation from UpdateMode.
+func (idx *PendingIndex) RecordCreateIfGeneration(remotePath string, putGen uint64, created client.CreateFileResult) error {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	meta := idx.items[remotePath]
-	if meta == nil || meta.Generation != generation || meta.Kind != PendingNew {
-		return fmt.Errorf("pending create: %s generation %d replaced", remotePath, generation)
+	if meta == nil || meta.PutGen() != putGen || meta.Kind != PendingNew {
+		return fmt.Errorf("pending create: %s generation %d replaced", remotePath, putGen)
 	}
 	updated := meta.withCreatedFile(created)
 	if updated == nil {
@@ -1653,6 +1653,7 @@ func (idx *PendingIndex) putInternal(meta WriteBackMeta) (uint64, error) {
 	meta.CreatedAt = meta.Mtime
 	gen := idx.nextGen.Add(1)
 	meta.Generation = gen
+	meta.PutGeneration = gen
 
 	// Durable publication first, then the in-memory publish.
 	metaBytes, err := json.Marshal(meta)

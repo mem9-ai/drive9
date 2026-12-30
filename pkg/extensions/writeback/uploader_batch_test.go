@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -21,10 +22,16 @@ import (
 )
 
 func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
+	const total = 24
+	expected := make(map[string]string, total)
+	for i := range total {
+		expected[fmt.Sprintf("/uz/f%03d.txt", i)] = fmt.Sprintf("payload-%d", i)
+	}
 	var (
 		batchCalls atomic.Int32
 		chmodCalls atomic.Int32
 		mu         sync.Mutex
+		reserved   = make(map[string]uint32)
 		committed  = make(map[string]client.BatchWriteItem)
 	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -58,19 +65,34 @@ func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
 			// A singleton left outside the batch reserves its mode before PUT.
 			path := strings.TrimPrefix(r.URL.Path, "/v1/fs")
 			mode, err := strconv.ParseUint(r.URL.Query().Get("mode"), 10, 32)
-			if err != nil {
-				t.Errorf("create %s: %v", path, err)
+			if err != nil || mode > 0o777 {
+				t.Errorf("create %s: invalid mode %q", path, r.URL.Query().Get("mode"))
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			perm := uint32(mode)
 			mu.Lock()
-			committed[path] = client.BatchWriteItem{Path: path, Mode: uint32(mode), HasMode: true}
+			reserved[path] = perm
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: path, Mode: new(uint32(mode))})
+			_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: path, Mode: &perm})
 		case r.Method == http.MethodPost && r.URL.Query().Has("chmod"):
 			chmodCalls.Add(1)
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPut:
+			path := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			want, known := expected[path]
+			data, err := io.ReadAll(r.Body)
+			mu.Lock()
+			mode, ok := reserved[path]
+			if !ok || !known || err != nil || string(data) != want {
+				mu.Unlock()
+				t.Errorf("PUT %s: reserved=%t data=%q err=%v, want %q", path, ok, data, err, want)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			delete(reserved, path)
+			committed[path] = client.BatchWriteItem{Path: path, Mode: mode, HasMode: true, Data: data}
+			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]int{"revision": 2})
 		default:
 			w.WriteHeader(http.StatusOK)
@@ -91,19 +113,16 @@ func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
 		t.Fatal("expected CachedBatchWriteModeSupported() == true")
 	}
 
-	const total = 24
-	for i := 0; i < total; i++ {
-		p := fmt.Sprintf("/uz/f%03d.txt", i)
-		payload := []byte(fmt.Sprintf("payload-%d", i))
-		if _, _, err := cache.PutWithBaseRevAndModeAndLineageTimingsNoSync(p, payload, int64(len(payload)), staging.PendingNew, 0, 0o755, true, "", "", false); err != nil {
+	for p, payload := range expected {
+		if _, _, err := cache.PutWithBaseRevAndModeAndLineageTimingsNoSync(p, []byte(payload), int64(len(payload)), staging.PendingNew, 0, 0o755, true, "", "", false); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	uploader := NewWriteBackUploader(cl, cache, 1)
 	uploader.ConfigureBatchWrite(25*time.Millisecond, 64, client.MaxBatchWriteBytes)
-	for i := 0; i < total; i++ {
-		uploader.Submit(fmt.Sprintf("/uz/f%03d.txt", i))
+	for p := range expected {
+		uploader.Submit(p)
 	}
 	uploader.DrainAll()
 
@@ -114,10 +133,14 @@ func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
 		t.Fatalf("chmodCalls = %d, want 0 (mode committed atomically in batch-write)", chmodCalls.Load())
 	}
 	mu.Lock()
-	if len(committed) != total {
-		t.Fatalf("committed %d files, want %d", len(committed), total)
+	if len(committed) != total || len(reserved) != 0 {
+		t.Fatalf("committed %d files, want %d, outstanding reservations = %v", len(committed), total, reserved)
 	}
-	for p, it := range committed {
+	for p, want := range expected {
+		it := committed[p]
+		if string(it.Data) != want {
+			t.Errorf("%s committed with data %q, want %q", p, it.Data, want)
+		}
 		if !it.HasMode || it.Mode&0o777 != 0o755 {
 			t.Fatalf("%s committed with HasMode=%v Mode=%o, want true/0755", p, it.HasMode, it.Mode)
 		}

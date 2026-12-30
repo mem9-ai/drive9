@@ -378,7 +378,7 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		b.writeErr(w, http.StatusNotFound, "inode not found")
+		b.writeErrCode(w, http.StatusNotFound, "inode not found", "NOT_FOUND")
 		return
 	}
 	// v2 multipart uploads

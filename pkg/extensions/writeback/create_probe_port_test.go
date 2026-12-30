@@ -3487,6 +3487,58 @@ func TestDrainFlushRetargetDuringPausedCacheUploadSettlesUploadedPath(t *testing
 	})
 }
 
+func TestWriteAndFchmodWithoutV2SetAttr(t *testing.T) {
+	for _, exclusive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exclusive=%t", exclusive), func(t *testing.T) {
+			ctx := t.Context()
+			b := testbackend.NewBackend()
+			rec := &methodRecorder{}
+			var setattr atomic.Int32
+			handler := rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v2/meta/setattr":
+					setattr.Add(1)
+					http.NotFound(w, r)
+					return
+				case r.URL.Query().Has("create"):
+					// This server returns an inode but does not apply create modes.
+					b.Seed("/file", nil)
+					_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: b.ObjectID("/file")})
+					return
+				case r.Method == http.MethodPut:
+					n, _ := b.Node("/file")
+					if n.Mode != 0o600 || r.Header.Get("X-Dat9-Expected-Revision") != "1" || r.Header.Get("X-Dat9-Expected-Resource") != n.ResourceID {
+						t.Errorf("PUT without private reservation: file=%+v headers=%v", n, r.Header)
+					}
+				}
+				b.ServeHTTP(w, r)
+			}))
+			ch, wb := newUploadStack(t, handler, Options{Policy: PolicyCloseSync, Exclusive: exclusive})
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+			h := createModeFile(t, ch, "/file", 0o600)
+			if err := h.Write(ctx, 0, []byte("data")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/file", Handle: h, HasMode: true, Mode: 0o640, Size: -1}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Flush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			wantSetattr := int32(2)
+			if exclusive {
+				wantSetattr = 1 // Explicit fchmod uses the pathname on exclusive mounts.
+			}
+			if n, _ := b.Node("/file"); n.Mode != 0o640 || string(n.Data) != "data" || setattr.Load() != wantSetattr || rec.count("CHMOD") != 2 || rec.count("PUT") != 1 {
+				t.Fatalf("file = %+v, setattr attempts = %d, requests = %v", n, setattr.Load(), rec.snapshot())
+			}
+		})
+	}
+}
+
 func TestCleanFchmodAfterRemoteReplacement(t *testing.T) {
 	for _, tc := range []struct{ migrated, keepLink bool }{
 		{false, false}, {false, true}, {true, false}, {true, true},
@@ -3762,6 +3814,332 @@ func newCreateRetryClient(t *testing.T, b *testbackend.Backend, fallback bool, f
 	return c
 }
 
+func stageQueuedCreate(t *testing.T, q *CommitQueue, data []byte, spill bool) *CommitEntry {
+	t.Helper()
+	if err := q.shadows.WriteFull("/file", data, 0); err != nil {
+		t.Fatal(err)
+	}
+	put := q.index.PutWithBaseRevAndMode
+	if spill {
+		put = q.index.PutShadowSpillWithMode
+	}
+	size := int64(len(data))
+	gen, err := put("/file", size, staging.PendingNew, 0, 0o600, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &CommitEntry{
+		Path: "/file", Size: size, Kind: staging.PendingNew, Mode: 0o600, HasMode: true,
+		PendingIndexGen: gen, ShadowGen: q.shadows.ActiveGeneration("/file"), ShadowSpill: spill,
+	}
+}
+
+func TestCommitQueueResumeEmptyReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+	}{
+		{"intact", nil},
+		{"write-only", nil},
+		{"deleted", client.ErrResourceMismatch},
+		{"replaced", client.ErrResourceMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testbackend.NewBackend()
+			rec := &methodRecorder{}
+			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead && tc.name == "write-only" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				b.ServeHTTP(w, r)
+			})))
+			t.Cleanup(ts.Close)
+			q := newLineageQueue(t, ts.URL)
+			q.closeSync = true
+			entry := stageQueuedCreate(t, q, nil, false)
+			// Recover after checkpointing the create but before local cleanup.
+			if _, err := q.uploadEntry(t.Context(), entry); err != nil || rec.count("HEAD") != 0 {
+				t.Fatalf("fresh create = %v, requests = %v", err, rec.snapshot())
+			}
+			switch tc.name {
+			case "deleted":
+				b.Remove("/file")
+			case "replaced":
+				b.Seed("/file", nil)
+			}
+			entry = q.recoveredEntry("/file")
+			if entry == nil {
+				t.Fatal("missing checkpointed reservation")
+			}
+			err := q.CommitNow(t.Context(), entry)
+			if !errors.Is(err, tc.wantErr) || rec.count("HEAD") != 1 || rec.count("CREATE") != 1 || rec.count("PUT") != 0 {
+				t.Fatalf("resume = %v, want %v, requests = %v", err, tc.wantErr, rec.snapshot())
+			}
+			if pending := tc.wantErr != nil; q.index.HasPending("/file") != pending || q.shadows.Has("/file") != pending {
+				t.Errorf("after resume, want pending metadata and shadow present=%t", pending)
+			}
+		})
+	}
+}
+
+func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
+	const layerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+	for _, tc := range []struct {
+		name, failOp string
+		noID         bool
+		status       int
+	}{
+		{"layer", "CHMOD", false, http.StatusServiceUnavailable},
+		{"legacy", "CHMOD", true, http.StatusServiceUnavailable},
+		{"v1-chmod-retry", "CHMOD", false, http.StatusNotFound},
+		{"legacy-after-chmod", "PUT", true, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testbackend.NewBackend()
+			rec := &methodRecorder{}
+			foreign := "foreign"
+			if tc.name == "v1-chmod-retry" {
+				foreign = "" // Same revision and size, only the ID differs.
+			}
+			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1/views/"+layerID)
+				switch {
+				case r.URL.Query().Has("create"):
+					b.Seed("/file", nil)
+					result := client.CreateFileResult{Revision: 1}
+					if !tc.noID {
+						result.ResourceID = b.ObjectID("/file")
+					}
+					_ = json.NewEncoder(w).Encode(result)
+					return
+				case r.URL.Path == "/v2/meta/setattr":
+					http.NotFound(w, r)
+					return
+				case rec.tag(r) == tc.failOp && rec.count(tc.failOp) == 1:
+					b.Seed("/file", []byte(foreign))
+					w.WriteHeader(tc.status)
+					return
+				}
+				b.ServeHTTP(w, r)
+			})))
+			t.Cleanup(ts.Close)
+			q := newLineageQueue(t, ts.URL)
+			q.closeSync = true
+			if tc.name == "layer" {
+				view, err := q.client.WithView(client.ViewBinding{LayerID: layerID, Fence: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				q.client = view
+			}
+			entry := stageQueuedCreate(t, q, []byte("private"), false)
+			err := q.CommitNow(t.Context(), entry)
+			if tc.status == http.StatusServiceUnavailable {
+				var se *client.StatusError
+				if !errors.As(err, &se) || se.StatusCode != tc.status {
+					t.Fatalf("first commit = %v, want transient failure", err)
+				}
+				err = q.CommitNow(t.Context(), entry)
+			}
+			n, _ := b.Node("/file")
+			if !errors.Is(err, client.ErrResourceMismatch) || !q.index.HasPending("/file") ||
+				n.Mode != 0o644 || string(n.Data) != foreign || rec.count("CHMOD") != 1 || rec.count("HEAD") != 1 {
+				t.Fatalf("retry = %v, replacement = %+v, requests = %v", err, n, rec.snapshot())
+			}
+		})
+	}
+}
+
+func TestCommitQueueCreateAfterModeUpdate(t *testing.T) {
+	b := testbackend.NewBackend()
+	ts := httptest.NewServer(b)
+	t.Cleanup(ts.Close)
+	q := newLineageQueue(t, ts.URL)
+	q.closeSync = true
+	entry := stageQueuedCreate(t, q, []byte("data"), false)
+	q.BeforeUpload = func(_ context.Context, path string) error {
+		return q.index.UpdateMode(path, 0o640)
+	}
+	q.OnUploaded = func(e *CommitEntry, _ int64) {
+		m, ok := q.index.GetMeta(e.Path)
+		if !ok || m.PutGen() != e.PendingIndexGen || m.Generation == e.PendingIndexGen ||
+			m.Mode != 0o640 || !m.CreatedFile().ModeApplied(0o600) || m.CreatedResourceID != b.ObjectID(e.Path) {
+			t.Errorf("reservation after chmod = %+v", m)
+		}
+	}
+	if err := q.Enqueue(entry); err != nil {
+		t.Fatal(err)
+	}
+	q.DrainAll()
+	if n, _ := b.Node("/file"); !entry.settled || n.Mode != 0o640 || string(n.Data) != "data" {
+		t.Fatalf("queued create after chmod = %+v, settled=%t", n, entry.settled)
+	}
+	if _, err := q.index.Put("/file", 4, staging.PendingNew); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.index.RecordCreateIfGeneration("/file", entry.PendingIndexGen, entry.created); err == nil {
+		t.Error("accepted the old reservation for a replacement payload")
+	}
+}
+
+func TestCommitQueueReservedUploadLostAck(t *testing.T) {
+	for _, path := range []string{"worker", "CommitNow"} {
+		t.Run(path, func(t *testing.T) { testReservedUploadLostAck(t, path) })
+	}
+}
+
+func TestWriteBackUploaderReservedUploadLostAck(t *testing.T) {
+	for _, path := range []string{"UploadSync", "uploadOne"} {
+		t.Run(path, func(t *testing.T) { testReservedUploadLostAck(t, path) })
+	}
+}
+
+func testReservedUploadLostAck(t *testing.T, path string) {
+	t.Helper()
+	for _, tc := range []struct {
+		name      string
+		spill     bool
+		wantHeads int
+		wantErr   error
+	}{
+		{"landed", false, 2, nil},
+		{"legacy", false, 3, nil}, // Preflight plus both sides of the read-back.
+		{"landed-spill", true, 2, nil},
+		{"same-size-edit", true, 1, client.ErrConflict},
+		{"replacement", false, 1, client.ErrConflict},
+		{"resource-mismatch", false, 0, client.ErrResourceMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := []byte("private")
+			if tc.spill {
+				data = bytes.Repeat([]byte("x"), selfLandVerifyWindow+1)
+			}
+			wantData := data
+			if tc.name == "same-size-edit" {
+				wantData = bytes.Clone(data)
+				wantData[len(wantData)-1]++
+			}
+			b := testbackend.NewBackend()
+			b.Seed("/file", nil)
+			b.SetNodeMode("/file", 0o600)
+			id := b.ObjectID("/file")
+			reservedID := id
+			if tc.name == "legacy" {
+				reservedID = ""
+			}
+			rec := &methodRecorder{}
+			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Query().Has("create"):
+					_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: reservedID, Mode: new(uint32(0o600))})
+					return
+				case r.Method == http.MethodPut:
+					if r.Header.Get("X-Dat9-Expected-Revision") != "1" || r.Header.Get("X-Dat9-Expected-Resource") != reservedID {
+						t.Errorf("lost reservation on PUT: %v", r.Header)
+					}
+					if rec.count("PUT") == 1 {
+						// Commit the body, then lose the response at the gateway.
+						put := httptest.NewRecorder()
+						b.ServeHTTP(put, r)
+						if put.Code != http.StatusOK {
+							t.Errorf("initial PUT failed: %d", put.Code)
+						}
+						if tc.name == "replacement" {
+							b.Remove("/file")
+						}
+						if tc.name == "replacement" || tc.name == "same-size-edit" {
+							b.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, r.URL.Path, bytes.NewReader(wantData)))
+						}
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					if tc.name == "resource-mismatch" {
+						w.WriteHeader(http.StatusPreconditionFailed)
+						return
+					}
+				}
+				b.ServeHTTP(w, r)
+			})))
+			t.Cleanup(ts.Close)
+			var landed int64
+			var err error
+			wantPending := tc.wantErr != nil
+			switch path {
+			case "worker", "CommitNow":
+				q := newLineageQueue(t, ts.URL)
+				q.closeSync = true
+				q.client.SetSmallFileThresholdForTests(int64(len(data)) + 1)
+				entry := stageQueuedCreate(t, q, data, tc.spill)
+				q.OnSuccess = func(_ *CommitEntry, rev int64) { landed = rev }
+				if path == "CommitNow" {
+					if err := q.CommitNow(t.Context(), entry); err == nil {
+						t.Fatal("lost reply returned success")
+					}
+					err = q.CommitNow(t.Context(), entry)
+				} else {
+					if err := q.Enqueue(entry); err != nil {
+						t.Fatal(err)
+					}
+					q.DrainAll()
+					err = q.PathTerminalFailure("/file")
+				}
+				m, pending := q.index.GetMeta("/file")
+				if pending != wantPending || q.shadows.Has("/file") != wantPending || pending && path == "worker" && m.Kind != staging.PendingConflict {
+					t.Fatalf("pending = %+v, shadow = %t, want pending=%t", m, q.shadows.Has("/file"), wantPending)
+				}
+			case "UploadSync", "uploadOne":
+				cache, cacheErr := staging.NewWriteBackCache(t.TempDir())
+				if cacheErr != nil {
+					t.Fatal(cacheErr)
+				}
+				c := newTestClient(ts.URL)
+				c.SetSmallFileThresholdForTests(int64(len(data)) + 1)
+				u := NewWriteBackUploader(c, cache, 1)
+				t.Cleanup(u.DrainAll)
+				u.closeSync = true
+				u.OnSuccess = func(_ staging.WriteBackMeta, rev int64, gens StagingGens) {
+					if gens.ResourceID != reservedID || landed != 0 {
+						t.Errorf("unexpected success: resource=%q previous revision=%d", gens.ResourceID, landed)
+					}
+					landed = rev
+				}
+				if err := cache.PutWithBaseRevAndMode("/file", data, int64(len(data)), staging.PendingNew, 0, 0o600, true); err != nil {
+					t.Fatal(err)
+				}
+				if path == "UploadSync" {
+					if err := u.UploadSync(t.Context(), "/file"); err == nil {
+						t.Fatal("lost reply returned success")
+					}
+					err = u.UploadSync(t.Context(), "/file")
+				} else {
+					u.uploadOne("/file")
+				}
+				if cache.HasMeta("/file") != wantPending {
+					t.Fatalf("want cache pending=%t, requests=%v", wantPending, rec.snapshot())
+				}
+			}
+			n, _ := b.Node("/file")
+			if path != "uploadOne" && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("outcome = %v, want %v", err, tc.wantErr)
+			}
+			if rec.count("CREATE") != 1 || rec.count("PUT") != 2 || rec.count("HEAD") != tc.wantHeads {
+				t.Fatalf("want one create, two PUTs and %d HEADs, requests = %v", tc.wantHeads, rec.snapshot())
+			}
+			if n.Rev <= 1 || !bytes.Equal(n.Data, wantData) || (n.ResourceID != id) != (tc.name == "replacement") {
+				t.Fatalf("unexpected remote file after retry: revision=%d id=%q size=%d", n.Rev, n.ResourceID, len(n.Data))
+			}
+			wantRev := n.Rev
+			if wantPending {
+				wantRev = 0
+			}
+			if landed != wantRev {
+				t.Fatalf("landed=%d, want %d, requests=%v", landed, wantRev, rec.snapshot())
+			}
+		})
+	}
+}
+
 func TestCommitQueueResumeCreate(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
@@ -3792,17 +4170,7 @@ func TestCommitQueueResumeCreate(t *testing.T) {
 				return st, q
 			}
 			st, q := openQueue()
-			if err := st.Shadow.WriteFull("/file", []byte("data"), 0); err != nil {
-				t.Fatal(err)
-			}
-			gen, err := st.Pending.PutWithBaseRevAndMode("/file", 4, staging.PendingNew, 0, 0o600, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			entry := &CommitEntry{
-				Path: "/file", Size: 4, Kind: staging.PendingNew, Mode: 0o600, HasMode: true,
-				PendingIndexGen: gen, ShadowGen: st.Shadow.ActiveGeneration("/file"),
-			}
+			entry := stageQueuedCreate(t, q, []byte("data"), false)
 			if tc.fallback {
 				if err := q.CommitNow(ctx, entry); err == nil {
 					t.Fatal("expected transient chmod failure")
@@ -3828,6 +4196,14 @@ func TestCommitQueueResumeCreate(t *testing.T) {
 			if !ok || n.Mode != 0o600 || len(n.Data) != 0 {
 				t.Fatalf("reserved inode = %+v", n)
 			}
+			wantMode := uint32(0o600)
+			if tc.name == "restart" {
+				wantMode = 0o640
+				if err := st.Pending.UpdateMode("/file", wantMode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gen := st.Pending.Generation("/file")
 			q.DrainAll()
 			st.Close()
 
@@ -3841,13 +4217,13 @@ func TestCommitQueueResumeCreate(t *testing.T) {
 			if tc.replace {
 				b.Seed("/file", []byte("foreign"))
 			}
-			err = q.CommitNow(ctx, entry)
+			err := q.CommitNow(ctx, entry)
 			got, _ := b.Node("/file")
 			if tc.replace {
 				if !errors.Is(err, client.ErrResourceMismatch) || string(got.Data) != "foreign" || got.Mode != 0o644 || !st.Pending.HasPending("/file") {
 					t.Errorf("replacement = %+v, err = %v, want unchanged file and resource mismatch", got, err)
 				}
-			} else if err != nil || string(got.Data) != "data" || got.ResourceID != n.ResourceID || st.Pending.HasPending("/file") {
+			} else if err != nil || string(got.Data) != "data" || got.Mode != wantMode || got.ResourceID != n.ResourceID || st.Pending.HasPending("/file") {
 				t.Errorf("resumed file = %+v, err = %v", got, err)
 			}
 		})

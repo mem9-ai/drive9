@@ -64,7 +64,9 @@ func newMigrationServer(t *testing.T) *migrationServer {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if req.NodeID == "" || req.NodeID != s.resourceID {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"NOT_FOUND"}`))
 			return
 		}
 		s.lastChmod = *req.Mode

@@ -2,9 +2,12 @@ package writeback
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"sort"
@@ -85,6 +88,9 @@ type CommitEntry struct {
 	// created is the empty inode reserved by a single mode-bearing upload.
 	// Retain its CAS across retries without changing the staged payload base.
 	created client.CreateFileResult
+	// After recovery a chmod may separate the payload's put generation
+	// from PendingIndexGen, which still guards exact metadata cleanup.
+	pendingPutGen uint64
 	// ExtentCommitted reports that this entry landed through the extent
 	// content-layout path (promotion or incremental PATCH), not classic PUT.
 	ExtentCommitted bool
@@ -1804,6 +1810,7 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 		PayloadBaseRev:    meta.BaseRev,
 		PayloadBaseRevSet: true,
 		PendingIndexGen:   meta.Generation,
+		pendingPutGen:     meta.PutGen(),
 		created:           meta.CreatedFile(),
 	}
 	if entry.created.Revision > 0 {
@@ -2469,9 +2476,22 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 			unlockPath()
 			return
 		}
-		if errors.Is(err, client.ErrResourceMismatch) || entry.DisableAutoResolveLWW && errors.Is(err, client.ErrConflict) {
+		mismatch := errors.Is(err, client.ErrResourceMismatch)
+		if mismatch || entry.DisableAutoResolveLWW && errors.Is(err, client.ErrConflict) {
+			// A lost PUT reply leaves the retry fenced at the empty inode's
+			// revision. Only an exact read-back can settle it without a write.
+			if !mismatch && entry.created.Revision > 0 && entry.Size > 0 {
+				verifyCtx, cancel := context.WithTimeout(entryCtx, timeout)
+				rev := cq.verifyReservedUpload(verifyCtx, entry)
+				cancel()
+				if rev > 0 {
+					cq.finishIdempotentCommit(entryCtx, entry, rev)
+					unlockPath()
+					return
+				}
+			}
 			safeLogPrintf("commit queue: fenced conflict for %s at base revision %d, keeping terminal", entry.Path, entry.BaseRev)
-			cq.onCommitTerminalFailure(entry, err)
+			cq.finishResolveFailure(entryCtx, entry, err)
 			unlockPath()
 			return
 		}
@@ -2503,6 +2523,24 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 		return
 	}
 	cq.onCommitTerminalFailure(entry, lastErr)
+}
+
+func (cq *CommitQueue) verifyReservedUpload(ctx context.Context, entry *CommitEntry) int64 {
+	// Use the upload's bound bytes or generation-checked spill reader.
+	// Drop the shadow lock before network I/O and success cleanup.
+	reader, release, err := cq.entryReaderAt(ctx, entry)
+	if err != nil {
+		return 0
+	}
+	d := sha256.New()
+	n, err := io.Copy(d, io.NewSectionReader(reader, 0, entry.Size))
+	release()
+	if err != nil || n != entry.Size || entry.payloadBound && int64(len(entry.payload)) != n {
+		return 0
+	}
+	sum := [sha256.Size]byte(d.Sum(nil))
+	rev, _ := verifySelfLanding(ctx, cq.client, cq.remotePath(entry.Path), entry.Size, sum, entry.created.Revision, entry.created.ResourceID)
+	return rev
 }
 
 func (cq *CommitQueue) batchConfigSnapshot() commitBatchConfig {
@@ -2984,6 +3022,13 @@ func (cq *CommitQueue) commitNowClaimedPathLocked(ctx context.Context, entry *Co
 		return nil
 	}
 	committedRev, err := cq.uploadEntry(ctx, entry)
+	if errors.Is(err, client.ErrConflict) && entry.created.Revision > 0 && entry.Size > 0 {
+		if rev := cq.verifyReservedUpload(ctx, entry); rev > 0 {
+			// As in finishIdempotentCommit, equality proves bytes, not layout.
+			entry.ClassicObsEpoch = 0
+			committedRev, err = rev, nil
+		}
+	}
 	if err != nil {
 		if errors.Is(err, errCommitPayloadStale) {
 			// Report a partial resolution: the bytes are durable, but if the
@@ -3130,12 +3175,13 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		}
 		// A conflicting occupant is never a safe target for this create.
 		entry.DisableAutoResolveLWW = true
-		err := createForUpload(ctx, cq.client, apiPath, layout, entry.Mode, &entry.created, func(created client.CreateFileResult) error {
+		err := createForUpload(ctx, cq.client, apiPath, layout, entry.Mode, entry.Size == 0, &entry.created, func(created client.CreateFileResult) error {
 			entry.LandedResourceID = created.ResourceID
 			if cq.index == nil {
 				return nil
 			}
-			return cq.index.RecordCreateIfGeneration(entry.Path, entry.PendingIndexGen, created)
+			putGen := cmp.Or(entry.pendingPutGen, entry.PendingIndexGen)
+			return cq.index.RecordCreateIfGeneration(entry.Path, putGen, created)
 		})
 		if err != nil {
 			return 0, err
