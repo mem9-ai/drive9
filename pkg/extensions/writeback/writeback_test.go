@@ -1111,6 +1111,94 @@ func TestCommitQueueUpdateModeDuringBackoff(t *testing.T) {
 	}
 }
 
+func TestCommitQueueIdempotentChmod(t *testing.T) {
+	const path = "/script"
+	data := []byte("data")
+	for _, tc := range []struct {
+		name    string
+		spill   bool
+		stale   bool
+		replace bool
+	}{
+		{name: "inline-409"},
+		{name: "shadow-spill-409", spill: true},
+		{name: "stale-update-mode", stale: true},
+		{name: "inline-409-replaced", replace: true},
+		{name: "shadow-spill-409-replaced", spill: true, replace: true},
+		{name: "stale-replaced", stale: true, replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := testbackend.NewBackend()
+			backend.Seed(path, data)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.replace && r.Method == http.MethodGet && r.URL.Path == "/v1/fs"+path {
+					// Same revision, size and bytes, but a different inode.
+					backend.Seed(path, data)
+				}
+				backend.ServeHTTP(w, r)
+			}))
+			defer ts.Close()
+
+			ledger := mustStaging(t)
+			if err := ledger.Shadow.WriteFull(path, data, 0); err != nil {
+				t.Fatal(err)
+			}
+			put := ledger.Pending.PutWithBaseRevAndMode
+			if tc.spill {
+				put = ledger.Pending.PutShadowSpillWithMode
+			}
+			mode := uint32(0o755)
+			if tc.stale {
+				mode = 0o644
+			}
+			if _, err := put(path, int64(len(data)), staging.PendingNew, 0, mode, true); err != nil {
+				t.Fatal(err)
+			}
+			cq := NewCommitQueue(newTestClient(ts.URL), ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+			entry := cq.recoveredEntry(path)
+			wantPuts := 1
+			if tc.stale {
+				// Reject the upload in preflight, then change the mode between
+				// the duplicate's commit marker and generation retirement.
+				entry.DurableWatermarkRev = 1
+				wantPuts = 0
+				cq.OnSuccess = func(*CommitEntry, int64) {
+					if err := ledger.Pending.UpdateMode(path, 0o755); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			if err := cq.Enqueue(entry); err != nil {
+				t.Fatal(err)
+			}
+			cq.DrainAll()
+
+			reqs := backend.Requests()
+			if reqs["PUT /v1/fs"+path] != wantPuts || reqs["HEAD /v1/fs"+path] != 2 || reqs["POST /v1/fs"+path] != 0 {
+				t.Fatalf("unexpected requests during idempotent recovery: %v", reqs)
+			}
+			n, ok := backend.Node(path)
+			if tc.replace {
+				if !ok || n.Mode != 0o644 || reqs["POST /v2/meta/setattr"] != 0 || entry.LandedResourceID != "" {
+					t.Fatalf("adopted replacement: node=%+v landed=%q requests=%v", n, entry.LandedResourceID, reqs)
+				}
+				meta, ok := ledger.Pending.GetMeta(path)
+				if !ok || meta.Kind != staging.PendingConflict || !ledger.Shadow.Has(path) || cq.PathTerminalFailure(path) == nil {
+					t.Fatalf("replacement did not preserve a conflict: %+v", meta)
+				}
+				return
+			}
+			if !ok || n.Mode != 0o755 || reqs["POST /v2/meta/setattr"] != 1 ||
+				entry.LandedResourceID == "" || entry.LandedResourceID != n.ResourceID {
+				t.Fatalf("idempotent chmod: node=%+v landed=%q requests=%v", n, entry.LandedResourceID, reqs)
+			}
+			if ledger.Pending.HasPending(path) || ledger.Shadow.Has(path) || cq.PathTerminalFailure(path) != nil {
+				t.Fatalf("idempotent chmod left staging or a terminal failure: %v", cq.PathTerminalFailure(path))
+			}
+		})
+	}
+}
+
 func TestCommitQueueUpdateModeDuringUploadFencesLatestMetadata(t *testing.T) {
 	const path = "/script"
 	ledger, err := staging.NewStaging(t.TempDir())

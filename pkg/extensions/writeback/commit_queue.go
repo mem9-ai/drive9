@@ -76,11 +76,8 @@ type CommitEntry struct {
 	// based on an older revision are stale and must fail instead of overwriting
 	// that watermark through Release/CommitQueue.
 	DurableWatermarkRev int64
-	// LandedResourceID is the resource identity the object's completion
-	// ECHOED for this entry's publication (completion_identity_v1). It is the
-	// proof that the object now at the path is the one this commit produced,
-	// which is stronger than comparing revisions: a revision can legitimately
-	// advance for reasons unrelated to who wrote the bytes.
+	// LandedResourceID identifies the inode echoed by upload completion or
+	// verified across an idempotent read. A replacement can reuse a revision.
 	LandedResourceID string
 	// ExtentCommitted reports that this entry landed through the extent
 	// content-layout path (promotion or incremental PATCH), not classic PUT.
@@ -3448,8 +3445,7 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 
 	// Branch 1: idempotent — content already matches server.
 	if bytes.Equal(localData, serverData) {
-		safeLogPrintf("commit queue: auto-resolved conflict for %s (idempotent, content matches server rev %d)", entry.Path, serverRev)
-		cq.finishIdempotentCommit(entryCtx, entry, serverRev)
+		cq.resolveMatchingConflict(entryCtx, entry, stat)
 		return
 	}
 
@@ -3681,14 +3677,23 @@ func (cq *CommitQueue) tryResolveShadowSpillIdempotent(entryCtx context.Context,
 		}
 	}
 
-	safeLogPrintf("commit queue: auto-resolved ShadowSpill conflict for %s (idempotent, %d bytes match server rev %d)", entry.Path, localSize, stat.Revision)
 	// onCommitSuccess removes the shadow generation. Release the OpenIfGeneration
 	// path lock first to avoid self-deadlock on generation-scoped cleanup.
 	_ = fd.Close()
 	fd = nil
 	release()
 	release = nil
-	cq.finishIdempotentCommit(entryCtx, entry, stat.Revision)
+	cq.resolveMatchingConflict(entryCtx, entry, stat)
+}
+
+func (cq *CommitQueue) resolveMatchingConflict(ctx context.Context, entry *CommitEntry, stat *client.StatResult) {
+	if _, err := cq.confirmIdempotentRead(ctx, entry.Path, stat); err != nil {
+		cq.finishResolveFailure(ctx, entry, err)
+		return
+	}
+	safeLogPrintf("commit queue: auto-resolved conflict for %s (idempotent, content matches server rev %d)", entry.Path, stat.Revision)
+	entry.LandedResourceID = stat.ResourceID
+	cq.finishIdempotentCommit(ctx, entry, stat.Revision)
 }
 
 // finishIdempotentCommit runs only after a successful equality read. Cancellation

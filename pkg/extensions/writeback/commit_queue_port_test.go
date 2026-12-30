@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
@@ -860,70 +861,66 @@ func TestShouldApplyRemoteModePreservesExplicitDefaultOverwrite(t *testing.T) {
 }
 
 func TestCommitQueueRetriesPostUploadChmodNotFound(t *testing.T) {
-	var putCalls atomic.Int32
-	var chmodCalls atomic.Int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPut:
-			putCalls.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok","revision":9,"resource_id":"uploaded"}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr":
-			// A legacy server has no setattr endpoint. Only this immediate
-			// attempt may fall back to the pathname.
-			chmodCalls.Add(1)
-			http.NotFound(w, r)
-		case r.Method == http.MethodPost && r.URL.RawQuery == "chmod":
-			if chmodCalls.Add(1) != 2 {
-				t.Error("expected one pathname chmod after the missing setattr endpoint")
+	const path = "/exec-retry.sh"
+	for _, tc := range []struct {
+		name        string
+		legacy      bool
+		lag         bool
+		wantSetAttr int32
+		wantChmod   int32
+	}{
+		{name: "inode-replica-lag", lag: true, wantSetAttr: 2},
+		{name: "pathname-replica-lag", legacy: true, lag: true, wantSetAttr: 1, wantChmod: 2},
+		{name: "unsupported-setattr", legacy: true, wantSetAttr: 1, wantChmod: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := testbackend.NewBackend()
+			var setAttrs, chmods atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v2/meta/setattr":
+					attempt := setAttrs.Add(1)
+					if tc.legacy {
+						http.NotFound(w, r)
+						return
+					}
+					if tc.lag && attempt == 1 {
+						http.Error(w, `{"code":"NOT_FOUND"}`, http.StatusNotFound)
+						return
+					}
+				case r.URL.Query().Has("chmod"):
+					if chmods.Add(1) == 1 && tc.lag {
+						http.NotFound(w, r)
+						return
+					}
+				}
+				backend.ServeHTTP(w, r)
+			}))
+			defer ts.Close()
+
+			ledger := mustStaging(t)
+			if err := ledger.Shadow.WriteFull(path, []byte("data"), 0); err != nil {
+				t.Fatal(err)
 			}
-			w.WriteHeader(http.StatusOK)
-		default:
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-	}))
-	defer ts.Close()
+			if _, err := ledger.Pending.PutWithBaseRevAndMode(path, 4, staging.PendingNew, 0, 0o755, true); err != nil {
+				t.Fatal(err)
+			}
+			cq := NewCommitQueue(newTestClient(ts.URL), ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+			defer cq.DrainAll()
+			if err := cq.CommitNow(t.Context(), cq.recoveredEntry(path)); err != nil {
+				t.Fatal(err)
+			}
 
-	shadow, err := staging.NewShadowStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer shadow.Close()
-	pending, err := staging.NewPendingIndex(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := shadow.WriteFull("/exec-retry.sh", []byte("data"), 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pending.PutWithBaseRevAndMode("/exec-retry.sh", 4, staging.PendingNew, 0, 0o755, true); err != nil {
-		t.Fatal(err)
-	}
-
-	cq := NewCommitQueue(newTestClient(ts.URL), shadow, pending, nil, 1, 8)
-	if err := cq.Enqueue(attachTestStagingGens(shadow, pending, &CommitEntry{
-		Path:    "/exec-retry.sh",
-		Size:    4,
-		Kind:    staging.PendingNew,
-		Mode:    0o755,
-		HasMode: true,
-	})); err != nil {
-		t.Fatal(err)
-	}
-	cq.DrainAll()
-
-	if got := putCalls.Load(); got != 1 {
-		t.Fatalf("PUT calls = %d, want 1", got)
-	}
-	if got := chmodCalls.Load(); got != 2 {
-		t.Fatalf("chmod calls = %d, want 2", got)
-	}
-	if pending.HasPending("/exec-retry.sh") {
-		t.Fatal("pending entry should be removed after chmod retry succeeds")
-	}
-	if shadow.Has("/exec-retry.sh") {
-		t.Fatal("shadow should be removed after chmod retry succeeds")
+			if puts := backend.Requests()["PUT /v1/fs"+path]; puts != 1 || setAttrs.Load() != tc.wantSetAttr || chmods.Load() != tc.wantChmod {
+				t.Fatalf("PUTs=%d setattr=%d chmod=%d, want 1, %d, %d", puts, setAttrs.Load(), chmods.Load(), tc.wantSetAttr, tc.wantChmod)
+			}
+			if n, ok := backend.Node(path); !ok || n.Mode != 0o755 {
+				t.Fatalf("remote after chmod = %+v, want mode 0755", n)
+			}
+			if ledger.Pending.HasPending(path) || ledger.Shadow.Has(path) {
+				t.Fatal("successful chmod left staging behind")
+			}
+		})
 	}
 }
 

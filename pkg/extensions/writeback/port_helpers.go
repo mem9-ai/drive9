@@ -132,8 +132,8 @@ func remoteChmodMode(mode uint32) uint32 {
 var errPendingChmodUnavailable = errors.New("cannot address uploaded inode for pending chmod")
 
 // applyPostUploadMode permits a legacy pathname chmod only immediately after
-// publication. A retry must target the original inode even if the name and
-// revision have both been reused.
+// publication, including short retries for replica lag. Deferred retries must
+// target the original inode even if the name and revision have both been reused.
 func applyPostUploadMode(ctx context.Context, cl *client.Client, perf *fusePerfCounters, path, resourceID string, mode uint32, allowPath bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -142,11 +142,18 @@ func applyPostUploadMode(ctx context.Context, cl *client.Client, perf *fusePerfC
 	var me *client.V2MetaError
 	usePath := resourceID == "" || cl.ViewBinding().LayerID != ""
 	if !usePath {
-		start := time.Now()
-		_, err = cl.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{NodeID: resourceID, Mode: &remoteMode})
-		perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
+		setAttr := func() error {
+			start := time.Now()
+			_, err := cl.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{NodeID: resourceID, Mode: &remoteMode})
+			perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
+			return err
+		}
+		if allowPath {
+			err = retryPostUploadMode(ctx, setAttr)
+		} else {
+			err = setAttr()
+		}
 		if errors.As(err, &me) {
-			// A bare 404 names the endpoint. Only NOT_FOUND names the inode.
 			if me.Code == client.V2MetaErrCodeNotFound {
 				safeLogPrintf("writeback: uploaded inode %s for %s is gone, skipping chmod", resourceID, path)
 				return nil
@@ -161,9 +168,12 @@ func applyPostUploadMode(ctx context.Context, cl *client.Client, perf *fusePerfC
 			}
 			return fmt.Errorf("%w on %s", errPendingChmodUnavailable, path)
 		}
-		start := time.Now()
-		err = cl.ChmodCtx(ctx, path, remoteMode)
-		perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
+		err = retryPostUploadMode(ctx, func() error {
+			start := time.Now()
+			err := cl.ChmodCtx(ctx, path, remoteMode)
+			perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
+			return err
+		})
 		if client.IsNotFound(err) {
 			safeLogPrintf("writeback: post-upload chmod not found for %s, skipping mode update", path)
 			return nil
@@ -206,6 +216,15 @@ func committedRevisionFromExpectedRevision(expectedRevision int64) (int64, bool)
 	return expectedRevision + 1, true
 }
 
+func postUploadModeNotFound(err error) bool {
+	var me *client.V2MetaError
+	if errors.As(err, &me) {
+		// A bare 404 means the endpoint is unsupported, not replica lag.
+		return me.Code == client.V2MetaErrCodeNotFound
+	}
+	return client.IsNotFound(err)
+}
+
 func retryPostUploadMode(ctx context.Context, apply func() error) error {
 	var lastErr error
 	for attempt := 0; attempt < postUploadModeAttempts; attempt++ {
@@ -213,7 +232,7 @@ func retryPostUploadMode(ctx context.Context, apply func() error) error {
 		if lastErr == nil {
 			return nil
 		}
-		if !client.IsNotFound(lastErr) || attempt == postUploadModeAttempts-1 {
+		if !postUploadModeNotFound(lastErr) || attempt == postUploadModeAttempts-1 {
 			return lastErr
 		}
 		delay := postUploadModeInitialDelay << attempt
