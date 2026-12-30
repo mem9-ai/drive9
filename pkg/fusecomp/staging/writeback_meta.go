@@ -11,6 +11,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1600,6 +1601,19 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 	pl := c.AcquirePathLock(remotePath)
 	t.LockWait = time.Since(lockStart)
 
+	var inheritedCreate client.CreateFileResult
+	if kind == PendingNew && baseRev == 0 {
+		c.mu.Lock()
+		prev := c.metas[remotePath]
+		if prev != nil && prev.Kind == PendingNew && prev.CreatedRev > 0 &&
+			(cacheLineage != 0 && prev.CacheLineageGen == cacheLineage ||
+				slices.Contains(cacheAncestors, prev.Generation) ||
+				slices.Contains(cacheAncestors, prev.PutGen())) {
+			inheritedCreate = prev.CreatedFile()
+		}
+		c.mu.Unlock()
+	}
+
 	// Compute file paths and allocate generation (no global lock needed;
 	// datFile/metaFile are pure functions of dir+remotePath, nextGen is atomic).
 	datPath := c.DatFile(remotePath)
@@ -1652,6 +1666,14 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 		ParentSnapshotID:  parentSnapshotID,
 		lineageTrusted:    lineageTrusted,
 		liveAncestors:     append([]string(nil), liveAncestors...),
+	}
+	if inheritedCreate.Revision > 0 {
+		meta.CreatedRev = inheritedCreate.Revision
+		meta.CreatedResourceID = inheritedCreate.ResourceID
+		meta.CreatedLayout = inheritedCreate.ContentLayout
+		if inheritedCreate.Mode != nil {
+			meta.CreatedMode = new(*inheritedCreate.Mode)
+		}
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {

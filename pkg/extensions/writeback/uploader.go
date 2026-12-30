@@ -1344,7 +1344,7 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 			u.perf.recordRemoteOp(perfRemoteWrite, lastErr, time.Since(uploadStart), uint64(len(data)))
 		}
 
-		if lastErr == nil {
+		if lastErr == nil || errors.Is(lastErr, client.ErrResourceMismatch) {
 			break
 		}
 		if errors.Is(lastErr, client.ErrConflict) {
@@ -1379,7 +1379,7 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 		if u.perf != nil {
 			u.perf.uploaderFailure.add(1)
 		}
-		if errors.Is(lastErr, client.ErrConflict) {
+		if errors.Is(lastErr, client.ErrConflict) || errors.Is(lastErr, client.ErrResourceMismatch) {
 			// TODO: persist a conflict marker or resolution flow so these
 			// entries do not remain pending forever across mounts.
 			safeLogPrintf("writeback upload conflict for %s at base revision %d (will keep local pending data): %v", localPath, meta.BaseRev, lastErr)

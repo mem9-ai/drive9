@@ -1570,7 +1570,7 @@ func classifyCommitTerminalReason(lastErr error) string {
 		return "conflict"
 	case errors.Is(lastErr, errLayerRolledBack):
 		return "abandoned"
-	case errors.Is(lastErr, client.ErrConflict), errors.Is(lastErr, errCommitPayloadStale):
+	case errors.Is(lastErr, client.ErrConflict), errors.Is(lastErr, client.ErrResourceMismatch), errors.Is(lastErr, errCommitPayloadStale):
 		return "conflict"
 	default:
 		return "upload_failure"
@@ -2469,13 +2469,13 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 			unlockPath()
 			return
 		}
+		if errors.Is(err, client.ErrResourceMismatch) || entry.DisableAutoResolveLWW && errors.Is(err, client.ErrConflict) {
+			safeLogPrintf("commit queue: fenced conflict for %s at base revision %d, keeping terminal", entry.Path, entry.BaseRev)
+			cq.onCommitTerminalFailure(entry, err)
+			unlockPath()
+			return
+		}
 		if errors.Is(err, client.ErrConflict) {
-			if entry.DisableAutoResolveLWW {
-				safeLogPrintf("commit queue: fenced conflict for %s at base revision %d, keeping terminal", entry.Path, entry.BaseRev)
-				cq.onCommitTerminalFailure(entry, err)
-				unlockPath()
-				return
-			}
 			if err := cq.validateEntryPayloadFreshCtx(entryCtx, entry); err != nil {
 				if cq.isEntryCanceled(entry) {
 					cq.removeFromQueue(entry)

@@ -7529,6 +7529,9 @@ func (w *Writeback) acknowledgeUploadedCreateWithResource(path string, rev int64
 			// synchronized under coOpenLocks, so a sibling landing advances
 			// their CAS base to the landed revision.
 			h.baseRev = rev
+			if resourceID != "" && h.resourceID == "" {
+				h.resourceID = resourceID
+			}
 		}
 		if source == pendingGenCache && cacheGeneration != 0 && h.stagedCacheGen == cacheGeneration {
 			// The close-sync create applied its initial permissions. Do not
@@ -11245,7 +11248,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 
 	var landedResourceID string
 	commitCtx := client.WithCompletedResourceSink(ctx, &landedResourceID)
-	committedRev, err := h.commitReaderOptHook(commitCtx, commitPath, newReader, size, isNew && size == 0, create, baseRev, onSelfConflict)
+	committedRev, err := h.commitReaderOptHook(commitCtx, commitPath, newReader, size, streamSum, isNew && size == 0, create, baseRev, onSelfConflict)
 	if create == nil && isStatusEAGAIN(err) {
 		// The conflict path could not attribute the row. If this handle
 		// streamed a previous image the server still holds byte-exactly,
@@ -11255,14 +11258,14 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 			selfSize, selfSum := h.selfLandSize, h.selfLandSum
 			h.mu.Unlock()
 			if selfSize > 0 {
-				if adopted, aerr := h.w.verifySelfLanding(ctx, commitPath, selfSize, selfSum); aerr == nil && adopted.rev > baseRev {
+				if rev, aerr := h.w.verifySelfLanding(ctx, commitPath, selfSize, selfSum, baseRev, ""); aerr == nil && rev > 0 {
+					h.w.landedAt(commitPath, rev, selfSize, 0, nil)
 					h.mu.Lock()
-					h.baseRev = adopted.rev
+					h.baseRev = rev
 					h.selfLandSize, h.selfLandSum = 0, [sha256.Size]byte{}
 					h.mu.Unlock()
-					baseRev = adopted.rev
 					landedResourceID = ""
-					committedRev, err = h.commitReaderOptHook(commitCtx, commitPath, newReader, size, false, nil, baseRev, onSelfConflict)
+					committedRev, err = h.commitReaderOptHook(commitCtx, commitPath, newReader, size, streamSum, false, nil, rev, onSelfConflict)
 				}
 			}
 		}
@@ -11270,7 +11273,9 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 	if err == nil {
 		if create != nil {
 			// A retried PUT may omit the ID. The reservation already proved it.
-			landedResourceID = create.created.ResourceID
+			if create.created.ResourceID != "" {
+				landedResourceID = create.created.ResourceID
+			}
 			if create.created.ModeApplied(remoteChmodMode(create.mode)) {
 				h.clearPendingMode(create.seq)
 			}
@@ -11335,23 +11340,22 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 // hashed window by window, so the verification itself has no size budget.
 const selfLandVerifyWindow = 1 << 20
 
-type selfLandingProof struct{ rev int64 }
-
-// verifySelfLanding proves the CURRENT remote row carries this handle's
-// previously streamed image under the same whole-file SHA-256 — the content
-// identity the multipart protocol itself trusts (Complete's checksum) — and
-// returns its revision. Size or digest mismatch proves a foreign write: no
-// adoption, the conflict stands. The read-back streams in windows, so
-// arbitrarily large images verify without materializing.
-func (w *Writeback) verifySelfLanding(ctx context.Context, path string, size int64, want [sha256.Size]byte) (selfLandingProof, error) {
-	st, serr := w.opts.Client.StatCtx(ctx, w.remotePath(path))
-	if serr != nil || st == nil {
-		return selfLandingProof{}, serr
+// verifySelfLanding returns a newer revision only if the same remote file
+// holds the whole image. A legacy create may have no inode to compare.
+func (w *Writeback) verifySelfLanding(ctx context.Context, path string, size int64, want [sha256.Size]byte, baseRev int64, resourceID string) (int64, error) {
+	rp := w.remotePath(path)
+	st, err := w.opts.Client.StatCtx(ctx, rp)
+	if err != nil {
+		return 0, err
+	}
+	if resourceID != "" && st.ResourceID != resourceID {
+		return 0, client.ErrResourceMismatch
+	}
+	if st.Revision <= baseRev {
+		return 0, nil
 	}
 	if st.Size != size {
-		// The row is not even the same size as our streamed image: a
-		// foreign write (or our own truncation) owns it now.
-		return selfLandingProof{}, nil
+		return 0, client.ErrConflict
 	}
 	d := sha256.New()
 	for off := int64(0); off < size; off += selfLandVerifyWindow {
@@ -11359,25 +11363,30 @@ func (w *Writeback) verifySelfLanding(ctx context.Context, path string, size int
 		if off+int64(wantN) > size {
 			wantN = int(size - off)
 		}
-		chunk, rerr := w.opts.Client.ReadAtCtx(ctx, w.remotePath(path), off, int64(wantN))
+		chunk, rerr := w.opts.Client.ReadAtCtx(ctx, rp, off, int64(wantN))
 		if rerr != nil || len(chunk) != wantN {
-			return selfLandingProof{}, rerr
+			return 0, rerr
 		}
 		if _, werr := d.Write(chunk); werr != nil {
-			return selfLandingProof{}, werr
+			return 0, werr
 		}
 	}
-	var got [sha256.Size]byte
-	copy(got[:], d.Sum(nil))
-	if got != want {
-		return selfLandingProof{}, nil
+	if !bytes.Equal(d.Sum(nil), want[:]) {
+		return 0, client.ErrConflict
 	}
-	// The row's payload is the bytes WE streamed, under the content
-	// identity the upload protocol itself defines. The landed record stays
-	// identity-less (no retained bytes): this proof binds the ROW, not a
-	// cache entry, so nothing downstream may rebase on it.
-	w.landedAt(path, st.Revision, size, 0, nil)
-	return selfLandingProof{rev: st.Revision}, nil
+	// Range reads are path-based. Reject a replacement or a concurrent
+	// write during the read-back, even if the bytes happen to match.
+	after, err := w.opts.Client.StatCtx(ctx, rp)
+	if err != nil {
+		return 0, err
+	}
+	if after.ResourceID != st.ResourceID {
+		return 0, client.ErrResourceMismatch
+	}
+	if after.Revision != st.Revision || after.Size != size {
+		return 0, client.ErrConflict
+	}
+	return st.Revision, nil
 }
 
 // isStatusEAGAIN reports an fs.StatusError carrying EAGAIN.
@@ -11407,7 +11416,10 @@ func (w *Writeback) detachCommitContext(parent context.Context, size int64) (con
 
 // commitReaderOptHook serializes creation and the conditional content write.
 // Only a default-mode empty create can fall back to ordinary revision discovery.
-func (h *bufferingHandle) commitReaderOptHook(ctx context.Context, path string, newReader func() io.Reader, size int64, emptyCreate bool, create *inlineCreate, expectedRev int64, onSelfConflict func() (func() io.Reader, int64, bool)) (int64, error) {
+func (h *bufferingHandle) commitReaderOptHook(
+	ctx context.Context, path string, newReader func() io.Reader, size int64, streamSum [sha256.Size]byte,
+	emptyCreate bool, create *inlineCreate, expectedRev int64, onSelfConflict func() (func() io.Reader, int64, bool),
+) (int64, error) {
 	w := h.w
 	rp := w.remotePath(path)
 	// syncDataCommitContext + releaseTimeout: commits detach from the
@@ -11420,7 +11432,17 @@ func (h *bufferingHandle) commitReaderOptHook(ctx context.Context, path string, 
 	}
 	unlockCommit := w.commitLocks.lock(path)
 	defer unlockCommit()
+	verifyCreate := func() (int64, error) {
+		return w.verifySelfLanding(ctx, path, size, streamSum, create.created.Revision, create.created.ResourceID)
+	}
 	if create != nil {
+		// A previous PUT may have landed without a reply. Check before
+		// sending its bytes again, but keep the original CAS on a miss.
+		if size > 0 && create.created.Revision > 0 && create.created.ModeApplied(remoteChmodMode(create.mode)) {
+			if rev, err := verifyCreate(); rev > 0 || errors.Is(err, client.ErrResourceMismatch) || errors.Is(err, client.ErrConflict) {
+				return rev, err
+			}
+		}
 		// Never discover a new base for a mode-bearing create: a raced
 		// occupant belongs to someone else, even at the same revision.
 		err := createForUpload(ctx, w.opts.Client, rp, client.ContentLayoutSingle, create.mode, &create.created, func(result client.CreateFileResult) error {
@@ -11497,7 +11519,15 @@ func (h *bufferingHandle) commitReaderOptHook(ctx context.Context, path string, 
 			werr = w.opts.Client.WriteStreamConditional(sctx, rp, newReader(), size, nil, expected)
 		}
 		if werr != nil {
-			if create == nil && errors.Is(werr, client.ErrConflict) {
+			if errors.Is(werr, client.ErrConflict) {
+				if create != nil {
+					// A stale preflight can miss a committed PUT. Never rebase
+					// a reservation onto a newer revision and write over it.
+					if rev, err := verifyCreate(); rev > 0 || errors.Is(err, client.ErrResourceMismatch) {
+						return rev, err
+					}
+					return 0, mapErr(werr)
+				}
 				if st, serr := w.opts.Client.StatCtx(ctx, rp); serr == nil && st != nil {
 					if st.Revision == expected || w.landedCoversInode(path, st.Revision) {
 						if st.Revision != expected && onSelfConflict != nil {

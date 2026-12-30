@@ -104,13 +104,22 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 	if err := save(*created); err != nil {
 		return err
 	}
-	if created.ResourceID == "" {
-		return fmt.Errorf("create %s: missing resource ID for conditional upload", path)
-	}
 	if created.ModeApplied(perm) {
 		return nil
 	}
-	if err := retryPostUploadMode(ctx, func() error { return c.ChmodCtx(ctx, path, perm) }); err != nil {
+	if created.ResourceID != "" && c.ViewBinding().LayerID == "" {
+		// The path may have been replaced since the reservation. Never
+		// retry a missing inode by name.
+		_, err := c.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{
+			NodeID: created.ResourceID, ExpectedRevision: created.Revision, Mode: &perm,
+		})
+		if client.IsV2MetaNotFound(err) {
+			return client.ErrResourceMismatch
+		}
+		if err != nil {
+			return err
+		}
+	} else if err := retryPostUploadMode(ctx, func() error { return c.ChmodCtx(ctx, path, perm) }); err != nil {
 		return err
 	}
 	created.Mode = &perm
