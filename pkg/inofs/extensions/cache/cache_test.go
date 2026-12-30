@@ -4231,3 +4231,167 @@ func TestCacheOverlappingWritesPreserveRevisionHighWaterMarkAndBypassActiveL1(t 
 		}
 	})
 }
+
+func TestCacheReadAtDuringActiveWriteAndSetAttrModeNeverMixesStaleL1Blocks(t *testing.T) {
+	const blockSize = 4096
+
+	for _, tc := range []struct {
+		name        string
+		concurrency int
+		runSetAttr  bool
+	}{
+		{name: "parallel_with_setattr_mode", concurrency: 4, runSetAttr: true},
+		{name: "sequential_with_setattr_mode", concurrency: 1, runSetAttr: true},
+		{name: "parallel_without_setattr_mode", concurrency: 4, runSetAttr: false},
+		{name: "sequential_without_setattr_mode", concurrency: 1, runSetAttr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mem := inofs.NewMemFS()
+			committed := make(chan struct{})
+			releaseWrite := make(chan struct{})
+			var writeOnce, releaseOnce sync.Once
+			unblockWrite := func() { releaseOnce.Do(func() { close(releaseWrite) }) }
+			t.Cleanup(unblockWrite)
+
+			backend := &stagedWriteSegmentsFS{
+				BaseFS: inofs.BaseFS{Inner: mem},
+				mem:    mem,
+				onAfterWriteSegments: func(_ context.Context, _ uint64, segs []inofs.WriteSegment, _ inofs.Attr) {
+					if len(segs) == 1 && len(segs[0].Data) == 3*blockSize {
+						writeOnce.Do(func() {
+							close(committed)
+							<-releaseWrite
+						})
+					}
+				},
+			}
+
+			c := New(backend, Config{
+				Exclusive:               true,
+				AttrTTL:                 time.Hour,
+				EntryTTL:                time.Hour,
+				DirTTL:                  time.Hour,
+				BlockSize:               blockSize,
+				ParallelReadConcurrency: tc.concurrency,
+				ReadaheadBlocks:         -1,
+			})
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			attr, fh, err := c.Create(ctx, inofs.RootIno, "mix.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			_ = fh.Release(ctx)
+
+			// 1. Seed and cache 8 KiB of 'A' (2 blocks) in L1.
+			seedA := bytes.Repeat([]byte{'A'}, 2*blockSize)
+			szA := int64(len(seedA))
+			if _, err := c.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seedA}}, &szA); err != nil {
+				t.Fatalf("seed WriteSegments: %v", err)
+			}
+			if !c.data.hasBlock(attr.Ino, 0) || !c.data.hasBlock(attr.Ino, 1) {
+				t.Fatal("expected blocks 0 and 1 cached in L1 after seed write")
+			}
+
+			// 2. Replace with 12 KiB of 'B' (3 blocks), holding WriteSegments response after backend commit.
+			payloadB := bytes.Repeat([]byte{'B'}, 3*blockSize)
+			szB := int64(len(payloadB))
+			writeDone := make(chan error, 1)
+			go func() {
+				_, werr := c.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payloadB}}, &szB)
+				writeDone <- werr
+			}()
+			<-committed
+
+			// 3. Optionally complete metadata-only SetAttr(Mode) while WriteSegments is still active.
+			if tc.runSetAttr {
+				newMode := uint32(0o600)
+				if _, err := c.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Mode: &newMode}); err != nil {
+					t.Fatalf("SetAttr(Mode): %v", err)
+				}
+			}
+
+			// 4. Read all 12 KiB while WriteSegments is still active: must return 12 KiB of 'B'.
+			got := make([]byte, 3*blockSize)
+			n, err := c.ReadAt(ctx, attr.Ino, 0, got)
+			if err != nil {
+				t.Fatalf("ReadAt during active write: %v", err)
+			}
+			if n != len(payloadB) || !bytes.Equal(got[:n], payloadB) {
+				t.Fatalf("ReadAt during active write returned stale/mixed data: len=%d first=%q mid=%q last=%q, want 12KiB of 'B'",
+					n, got[0:1], got[blockSize:blockSize+1], got[2*blockSize:2*blockSize+1])
+			}
+
+			// 5. Release WriteSegments and verify post-write data + mode integrity.
+			unblockWrite()
+			if err := <-writeDone; err != nil {
+				t.Fatalf("WriteSegments: %v", err)
+			}
+			if tc.runSetAttr {
+				postAttr, err := c.GetAttr(ctx, attr.Ino)
+				if err != nil || postAttr.Mode != 0o600 || postAttr.Size != szB {
+					t.Fatalf("post-write GetAttr = (%+v, %v), want mode=0600 size=%d", postAttr, err, szB)
+				}
+			}
+			gotAfter := make([]byte, 3*blockSize)
+			n, err = c.ReadAt(ctx, attr.Ino, 0, gotAfter)
+			if err != nil || n != len(payloadB) || !bytes.Equal(gotAfter[:n], payloadB) {
+				t.Fatalf("post-write ReadAt mismatch: n=%d err=%v", n, err)
+			}
+		})
+	}
+
+	// Verify that even when no write is active and attrMap was invalidated,
+	// ReadAt still validates L1 blocks against inoMaxRev in both parallel and sequential paths.
+	for _, concurrency := range []int{4, 1} {
+		t.Run(fmt.Sprintf("inactive_write_attr_invalidated_uses_maxRev_c%d", concurrency), func(t *testing.T) {
+			ctx := context.Background()
+			mem := inofs.NewMemFS()
+			c := New(mem, Config{
+				Exclusive:               true,
+				AttrTTL:                 time.Hour,
+				EntryTTL:                time.Hour,
+				DirTTL:                  time.Hour,
+				BlockSize:               blockSize,
+				ParallelReadConcurrency: concurrency,
+				ReadaheadBlocks:         -1,
+			})
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			attr, fh, err := c.Create(ctx, inofs.RootIno, "maxrev.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			_ = fh.Release(ctx)
+
+			seedA := bytes.Repeat([]byte{'A'}, 2*blockSize)
+			szA := int64(len(seedA))
+			a1, err := c.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seedA}}, &szA)
+			if err != nil {
+				t.Fatalf("seed WriteSegments: %v", err)
+			}
+
+			// Backend advances directly to 12 KiB of 'B' (rev+1), attrMap is empty,
+			// but inoMaxRev has observed the newer revision.
+			payloadB := bytes.Repeat([]byte{'B'}, 3*blockSize)
+			szB := int64(len(payloadB))
+			bAttr, err := mem.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: payloadB}}, &szB)
+			if err != nil {
+				t.Fatalf("backend WriteSegments: %v", err)
+			}
+			if bAttr.Revision <= a1.Revision {
+				t.Fatalf("expected revision advance: a1=%d b=%d", a1.Revision, bAttr.Revision)
+			}
+			c.meta.invalidateAttr(attr.Ino)
+			c.meta.observeRev(attr.Ino, bAttr.Revision)
+
+			got := make([]byte, 3*blockSize)
+			n, err := c.ReadAt(ctx, attr.Ino, 0, got)
+			if err != nil || n != len(payloadB) || !bytes.Equal(got[:n], payloadB) {
+				t.Fatalf("ReadAt with invalidated attrMap and advanced inoMaxRev: n=%d err=%v first=%q last=%q",
+					n, err, got[0:1], got[2*blockSize:2*blockSize+1])
+			}
+		})
+	}
+}

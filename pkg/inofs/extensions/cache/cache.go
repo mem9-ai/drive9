@@ -526,6 +526,9 @@ func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	ts := time.Now()
 	allowAttr := !c.isWriteActive(attr.Ino)
 	dirUnchanged, revAdvanced := c.meta.putLookupPositiveIfUnchanged(parent, name, attr, fence, allowAttr, ts)
+	if !allowAttr && c.meta.observeRev(attr.Ino, attr.Revision) {
+		revAdvanced = true
+	}
 	if revAdvanced {
 		c.data.invalidateInode(attr.Ino)
 	}
@@ -564,8 +567,8 @@ func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 		if revAdvanced, _ := c.meta.putAttrIfUnchanged(attr, fence, time.Now()); revAdvanced {
 			c.data.invalidateInode(attr.Ino)
 		}
-	} else {
-		c.meta.observeRev(attr.Ino, attr.Revision)
+	} else if c.meta.observeRev(attr.Ino, attr.Revision) {
+		c.data.invalidateInode(attr.Ino)
 	}
 	return attr, nil
 }
@@ -581,7 +584,15 @@ func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			return inofs.Attr{}, err
 		}
 		c.meta.bumpInoAttrMut(ino)
-		c.putAttrIfNewer(attr, time.Now())
+		if !c.isWriteActive(ino) {
+			c.putAttrIfNewer(attr, time.Now())
+		} else {
+			c.bumpInodeExtGen(ino)
+			if c.meta.observeRev(attr.Ino, attr.Revision) {
+				c.data.invalidateInode(attr.Ino)
+			}
+			c.meta.invalidateAttr(ino)
+		}
 		c.cacheGen.Add(1)
 		return attr, nil
 	}
@@ -1524,20 +1535,28 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		return c.Inner.ReadAt(ctx, ino, off, dst)
 	}
 
+	if c.isWriteActive(ino) {
+		// While a write/truncate is actively in flight on this inode, bypass
+		// cached L1/L2 blocks and size shortcuts so concurrent readers never
+		// mix pre-write L1 blocks with post-write backend tail blocks or cache
+		// fetched blocks under a mismatched revision.
+		return c.Inner.ReadAt(ctx, ino, off, dst)
+	}
+
 	now := time.Now()
-	var knownRev int64
+	knownRev := c.meta.maxRev(ino)
 	var knownSize int64
 	var hasKnownAttr bool
-	if !c.isWriteActive(ino) {
-		if attr, ok := c.meta.getAttr(ino, now); ok {
-			if attr.Kind == inofs.KindRegular && !attr.Virtual && off >= attr.Size {
-				return 0, nil
-			}
-			hasKnownAttr = true
+	if attr, ok := c.meta.getAttr(ino, now); ok {
+		if attr.Revision > knownRev {
 			knownRev = attr.Revision
-			if !attr.Virtual {
-				knownSize = attr.Size
-			}
+		}
+		if attr.Kind == inofs.KindRegular && !attr.Virtual && off >= attr.Size {
+			return 0, nil
+		}
+		hasKnownAttr = true
+		if !attr.Virtual {
+			knownSize = attr.Size
 		}
 	}
 

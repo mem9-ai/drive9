@@ -263,29 +263,42 @@ func (m *metaCache) bumpInoAttrMut(ino uint64) {
 	m.mu.Unlock()
 }
 
-func (m *metaCache) observeRevLocked(ino uint64, rev int64) {
+func (m *metaCache) observeRevLocked(ino uint64, rev int64) bool {
 	if ino == 0 || rev <= 0 {
-		return
+		return false
 	}
 	if cur, exists := m.inoMaxRev[ino]; exists {
 		if rev > cur {
 			m.inoMaxRev[ino] = rev
+			return true
 		}
-		return
+		return false
 	}
 	if len(m.inoMaxRev) >= maxTrackedAttrMutSeq {
 		clear(m.inoMaxRev)
 	}
 	m.inoMaxRev[ino] = rev
+	return false
 }
 
-func (m *metaCache) observeRev(ino uint64, rev int64) {
+func (m *metaCache) observeRev(ino uint64, rev int64) bool {
 	if ino == 0 || rev <= 0 {
-		return
+		return false
 	}
 	m.mu.Lock()
-	m.observeRevLocked(ino, rev)
+	advanced := m.observeRevLocked(ino, rev)
 	m.mu.Unlock()
+	return advanced
+}
+
+func (m *metaCache) maxRev(ino uint64) int64 {
+	if ino == 0 {
+		return 0
+	}
+	m.mu.Lock()
+	rev := m.inoMaxRev[ino]
+	m.mu.Unlock()
+	return rev
 }
 
 func (m *metaCache) forgetInoRev(ino uint64) {
@@ -342,8 +355,7 @@ func (m *metaCache) getAttr(ino uint64, now time.Time) (inofs.Attr, bool) {
 // invalidate stale data blocks for that inode.
 func (m *metaCache) putAttrIfNewer(attr inofs.Attr, now time.Time) bool {
 	if !m.attrEnabled() {
-		m.observeRev(attr.Ino, attr.Revision)
-		return false
+		return m.observeRev(attr.Ino, attr.Revision)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -352,8 +364,7 @@ func (m *metaCache) putAttrIfNewer(attr inofs.Attr, now time.Time) bool {
 
 func (m *metaCache) putAttrIfUnchanged(attr inofs.Attr, fence attrFence, now time.Time) (bool, bool) {
 	if !m.attrEnabled() {
-		m.observeRev(attr.Ino, attr.Revision)
-		return false, false
+		return m.observeRev(attr.Ino, attr.Revision), false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -364,16 +375,18 @@ func (m *metaCache) putAttrIfUnchanged(attr inofs.Attr, fence attrFence, now tim
 }
 
 func (m *metaCache) putAttrIfNewerLocked(attr inofs.Attr, now time.Time) bool {
+	revAdvanced := false
 	if attr.Revision > 0 {
 		if maxRev := m.inoMaxRev[attr.Ino]; maxRev > attr.Revision {
 			return false
 		}
-		m.observeRevLocked(attr.Ino, attr.Revision)
+		if m.observeRevLocked(attr.Ino, attr.Revision) {
+			revAdvanced = true
+		}
 	}
 	if !m.attrEnabled() {
-		return false
+		return revAdvanced
 	}
-	revAdvanced := false
 	if elem, ok := m.attrMap[attr.Ino]; ok {
 		item := elem.Value.(*attrEntry)
 		if attr.Revision > 0 && item.attr.Revision > attr.Revision {
@@ -404,7 +417,7 @@ func (m *metaCache) putAttrIfNewerLocked(attr inofs.Attr, now time.Time) bool {
 		delete(m.attrMap, ev.ino)
 		m.attrLRU.Remove(back)
 	}
-	return false
+	return revAdvanced
 }
 
 func (m *metaCache) invalidateAttr(ino uint64) {
@@ -746,14 +759,15 @@ func (m *metaCache) warmDirEntriesLocked(dirIno uint64, entries []inofs.DirEntry
 			if entry.Attr.Revision > 0 && entry.Attr.Revision < m.inoMaxRev[entry.Ino] {
 				// Stale revision behind observed high-water mark; do not install.
 			} else {
-				if entry.Attr.Revision > 0 {
-					m.observeRevLocked(entry.Ino, entry.Attr.Revision)
+				advanced := false
+				if entry.Attr.Revision > 0 && m.observeRevLocked(entry.Ino, entry.Attr.Revision) {
+					advanced = true
 				}
 				if elem, ok := m.attrMap[entry.Ino]; ok {
 					item := elem.Value.(*attrEntry)
 					if entry.Attr.Revision == 0 || item.attr.Revision <= entry.Attr.Revision {
 						if item.attr.Revision > 0 && entry.Attr.Revision > item.attr.Revision {
-							revAdvancedInos = append(revAdvancedInos, entry.Ino)
+							advanced = true
 						}
 						item.attr = *entry.Attr
 						item.expiresAt = now.Add(m.cfg.AttrTTL)
@@ -762,6 +776,9 @@ func (m *metaCache) warmDirEntriesLocked(dirIno uint64, entries []inofs.DirEntry
 				} else {
 					ae := &attrEntry{ino: entry.Ino, attr: *entry.Attr, expiresAt: now.Add(m.cfg.AttrTTL)}
 					m.attrMap[entry.Ino] = m.attrLRU.PushFront(ae)
+				}
+				if advanced {
+					revAdvancedInos = append(revAdvancedInos, entry.Ino)
 				}
 			}
 		}
@@ -828,8 +845,8 @@ func (m *metaCache) installDirLocked(dirIno uint64, entries []inofs.DirEntry, no
 		cp.Attr = nil
 		if !attrEnabled && entry.Attr != nil && (childAttrAllowed == nil || childAttrAllowed(entry.Ino)) {
 			if entry.Attr.Revision == 0 || entry.Attr.Revision >= m.inoMaxRev[entry.Ino] {
-				if entry.Attr.Revision > 0 {
-					m.observeRevLocked(entry.Ino, entry.Attr.Revision)
+				if entry.Attr.Revision > 0 && m.observeRevLocked(entry.Ino, entry.Attr.Revision) {
+					revAdvancedInos = append(revAdvancedInos, entry.Ino)
 				}
 				attrCopy := *entry.Attr
 				cp.Attr = &attrCopy
