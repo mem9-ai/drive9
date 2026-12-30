@@ -17,7 +17,7 @@ import (
 const bootstrapBody = `{"tenant":{"tenant_id":"d","status":"active","inline_threshold":1024,"max_upload_bytes":8192},
 "capabilities":{"drive_id":"d","view":{"kind":"main"},"supported_views":["main"],"root_id":"root","base_root_path":"/"},
 "root":{"node_id":"root","kind":"dir","mode":493},
-"page":{"entries":[{"name":"hello","node_id":"n","kind":"file","attr":{"node_id":"n","kind":"file","mode":420,"size":5}}]},
+"page":{"entries":[{"name":"hello","node_id":"n","kind":"file","attr":{"node_id":"n","kind":"file","mode":420,"size":5}}],"next_cursor":""},
 "git_index_absent":true}`
 
 func TestMountBootstrapExplicitFsyncSingleRequest(t *testing.T) {

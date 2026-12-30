@@ -2513,6 +2513,71 @@ func TestGitCopyFileRangeOverlappingSelfCopy(t *testing.T) {
 
 /* Dormant-by-Default & Fast-Clone On-Demand Discovery Tests */
 
+func TestBootstrapIndexMissRechecked(t *testing.T) {
+	for _, trigger := range []string{"first .git access", "direct lookup", "idle rescan"} {
+		t.Run(trigger, func(t *testing.T) {
+			mock, srv := newMockGitServer(t)
+			refreshed := make(chan struct{}, 1)
+			interval := time.Hour
+			if trigger == "idle rescan" {
+				interval = 25 * time.Millisecond
+			}
+			mem := inofs.NewMemFS()
+			repo, err := mem.Mkdir(t.Context(), inofs.RootIno, "repo", 0o755)
+			if err != nil {
+				t.Fatal(err)
+			}
+			localRoot := t.TempDir()
+			if trigger == "direct lookup" {
+				localRoot = ""
+			}
+			g, err := New(mem, Config{
+				Client:             client.New(srv.URL, ""),
+				LocalRoot:          localRoot,
+				IndexAbsentAtMount: true,
+				RescanInterval:     interval,
+				OnWorkspaceRefresh: func(bool) {
+					select {
+					case refreshed <- struct{}{}:
+					default:
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The first workspace was registered after bootstrap, before Start.
+			// No local marker or reset event will wake this exclusive mount.
+			mock.addWorkspace(client.GitWorkspace{WorkspaceID: "ws", RootPath: "/repo"})
+			if err := g.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = g.Stop(t.Context()) }()
+			if trigger == "idle rescan" {
+				select {
+				case <-refreshed:
+				case <-time.After(3 * time.Second):
+					t.Fatal("idle mount never discovered workspace")
+				}
+			} else if mock.listCalls.Load() != 0 {
+				t.Fatal("bootstrap miss added a synchronous workspace list")
+			}
+			if trigger == "direct lookup" {
+				if _, err := g.Lookup(t.Context(), inofs.RootIno, "repo"); err != nil {
+					t.Fatal(err)
+				}
+				_, _ = g.Lookup(t.Context(), repo.Ino, ".git")
+				if !g.hasWorkspaces.Load() {
+					t.Fatal("direct .git lookup failed to discover workspace")
+				}
+			}
+			if !g.RoutesLocalCtx(t.Context(), "/repo/.git/HEAD") {
+				t.Fatal("registered .git was routed to the remote tree")
+			}
+		})
+	}
+}
+
 func TestDormantMountZeroRefresh(t *testing.T) {
 	ctx := context.Background()
 	mock, srv := newMockGitServer(t)

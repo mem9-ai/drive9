@@ -610,8 +610,6 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 	}
 	cfg = cfg.withDefaults()
 	g := &FS{
-		dormantConfirmed: cfg.IndexAbsentAtMount,
-
 		BaseFS:        inofs.BaseFS{Inner: inner},
 		cfg:           cfg,
 		cl:            cfg.Client,
@@ -851,7 +849,9 @@ func (g *FS) Start(ctx context.Context) error {
 	g.mu.RLock()
 	armed := g.armed
 	g.mu.RUnlock()
-	if !armed {
+	// A workspace may have appeared between bootstrap and Start. Leave
+	// dormancy unconfirmed so RoutesLocalCtx checks the first .git path.
+	if !armed && !g.cfg.IndexAbsentAtMount {
 		armed = g.maybeArmFromIndex(probeCtx)
 	}
 	if armed {
@@ -875,6 +875,9 @@ func (g *FS) Start(ctx context.Context) error {
 				indexAdvanced := false
 				if isArmed {
 					indexAdvanced = g.maybeRescanRemoteIndex(tickCtx)
+				} else if g.cfg.IndexAbsentAtMount && g.maybeArmFromIndex(tickCtx) {
+					// Exclusive mounts may never get an SSE reset or a local marker.
+					g.ensureLoaded(tickCtx)
 				}
 				if isArmed && (localArmed || indexAdvanced || g.hasWorkspaces.Load()) {
 					g.refreshWorkspaces(tickCtx, localArmed || indexAdvanced)

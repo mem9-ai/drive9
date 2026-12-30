@@ -84,10 +84,23 @@ func (c *Client) MountBootstrap(ctx context.Context, gitIndex bool) (*MountBoots
 		}
 		return nil, err
 	}
+	// Only an explicit empty cursor proves that the entire root was read.
+	// Keep this stricter wire requirement local to bootstrap.
 	var boot MountBootstrap
-	if err := json.Unmarshal(data, &boot); err != nil {
+	wire := struct {
+		*MountBootstrap
+		Page *struct {
+			Entries    []V2MetaDirEntry `json:"entries"`
+			NextCursor *string          `json:"next_cursor"`
+		} `json:"page"`
+	}{MountBootstrap: &boot}
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return nil, fmt.Errorf("decode mount bootstrap: %w", err)
 	}
+	if wire.Page == nil || wire.Page.NextCursor == nil {
+		return nil, errors.New("missing mount bootstrap page cursor")
+	}
+	boot.Page = &V2MetaReadDirResponse{Entries: wire.Page.Entries, NextCursor: *wire.Page.NextCursor}
 	if err := boot.validate(); err != nil {
 		return nil, err
 	}

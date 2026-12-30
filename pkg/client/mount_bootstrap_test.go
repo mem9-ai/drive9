@@ -72,6 +72,8 @@ func TestMountBootstrapFallback(t *testing.T) {
 		{"wrong tenant", 200, strings.Replace(mountSnapshot, `"drive_id":"drive"`, `"drive_id":"other"`, 1), false},
 		{"wrong view", 200, strings.Replace(mountSnapshot, `"kind":"main"`, `"kind":"working"`, 1), false},
 		{"wrong root", 200, strings.Replace(mountSnapshot, `"kind":"dir"`, `"kind":"file"`, 1), false},
+		{"missing cursor", 200, strings.Replace(mountSnapshot, `,"next_cursor":"f"`, "", 1), false},
+		{"null cursor", 200, strings.Replace(mountSnapshot, `"next_cursor":"f"`, `"next_cursor":null`, 1), false},
 		{"invalid entry", 200, strings.Replace(mountSnapshot, `"name":"f"`, `"name":"../x"`, 1), false},
 		{"mismatched attribute", 200, strings.Replace(mountSnapshot, `"node_id":"n"`, `"node_id":"x"`, 1), false},
 	} {

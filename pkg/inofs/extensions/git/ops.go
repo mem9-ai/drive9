@@ -22,6 +22,10 @@ import (
 /* Core inofs.Filesystem Operations */
 
 func (g *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
+	// Without the local overlay, Lookup can precede any RoutesLocalCtx call.
+	if name == ".git" && g.cfg.IndexAbsentAtMount && !g.hasWorkspaces.Load() && g.maybeArmFromIndex(ctx) {
+		g.ensureLoaded(ctx)
+	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
 		if g.localRoot != "" && name != "." && name != ".." {
 			if parentPath, ok := g.dirPathOf(parent); ok {
