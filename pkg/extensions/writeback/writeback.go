@@ -480,6 +480,8 @@ func removeCacheAncestorGen(list []uint64, gen uint64) []uint64 {
 type bufferingHandle struct {
 	w    *Writeback
 	path string
+	// The inode returned by open/create. Revisions can repeat after replacement.
+	resourceID string
 	// baseLoaded marks a buffer that published a real base (or the lazy
 	// seed): a provisional buffer whose preload failed is discarded so a
 	// retried write re-initializes instead of committing a replacement
@@ -949,7 +951,7 @@ func New(opts Options) (*Writeback, error) {
 		up.OnSuccess = func(meta staging.WriteBackMeta, committedRev int64, gens StagingGens) {
 			unlock := w.pathLocks.lock(meta.Path)
 			defer unlock()
-			w.acknowledgeUploadedCreate(meta.Path, committedRev, meta.Generation, pendingGenCache, meta.Generation)
+			w.acknowledgeUploadedCreateWithResource(meta.Path, committedRev, meta.Generation, pendingGenCache, meta.Generation, gens.ResourceID)
 			// A landing supersedes a loss record for the path — but only when it
 			// landed a generation at or above the lost one: an older upload
 			// finishing says nothing about an image that died after it. This runs
@@ -974,7 +976,7 @@ func New(opts Options) (*Writeback, error) {
 				}
 			}
 			if committedRev > 0 {
-				w.observeClassicLanded(meta.Path, committedRev, "", gens.ClassicEpoch)
+				w.observeClassicLanded(meta.Path, committedRev, gens.ResourceID, gens.ClassicEpoch)
 			}
 			if opts.Events != nil {
 				// a local commit settle updates
@@ -1038,7 +1040,7 @@ func New(opts Options) (*Writeback, error) {
 			// RestorePart pointed at a shadow generation the queue deletes.
 			if entry.SnapshotID != "" {
 				if h := w.handleForStagedSnapshot(entry.SnapshotID); h != nil {
-					if !h.completeStagedLanding(committedRev, entry.Size, entry.SnapshotID, false) {
+					if !h.completeStagedLanding(committedRev, entry.Size, entry.SnapshotID, entry.LandedResourceID, false) {
 						// The buffer moved past the staged image, but its
 						// still-unchanged evicted parts reference THIS
 						// shadow generation and have no other restore
@@ -1069,7 +1071,7 @@ func New(opts Options) (*Writeback, error) {
 			// Queue entries carry PendingIndexGen, a generation space separate from
 			// the .dat/.meta cache; only use it for live-handle lineage, never
 			// to rebase a cache entry that merely shares the number.
-			w.acknowledgeUploadedCreate(entry.Path, committedRev, entry.PendingIndexGen, pendingGenQueue, 0)
+			w.acknowledgeUploadedCreateWithResource(entry.Path, committedRev, entry.PendingIndexGen, pendingGenQueue, 0, entry.LandedResourceID)
 			w.clearLinkedReaderPendingImages(entry.Path)
 			if w.opts.Policy == PolicyWriteSync || w.opts.Policy == PolicyCloseSync {
 				w.armBypass(entry.Path, committedRev, entry.Size, "sync-commit")
@@ -1272,9 +1274,36 @@ func (w *Writeback) canDeferExclusiveCreate(flags, mode uint32) bool {
 	if w == nil || !w.opts.Exclusive || w.opts.Policy == PolicyWriteSync || hasSyncOpenFlag(flags) {
 		return false
 	}
-	// Without batch mode upload, keep non-default O_EXCL creates synchronous so
-	// creation-time mode can be applied atomically without a follow-up chmod.
-	return mode&posixPermissionModeMask == defaultRegularFileMode || w.opts.Client.CachedBatchWriteModeSupported()
+	// Only the staged writeback paths can batch a non-default mode and
+	// recover a denied item with a mode-bearing create. Empty files need
+	// the queue even on mounts with a small-file write cache.
+	return mode&posixPermissionModeMask == defaultRegularFileMode ||
+		(w.opts.Policy == PolicyWriteBack && w.queue != nil && w.opts.Client.CachedBatchWriteModeSupported())
+}
+
+func (w *Writeback) createExclusive(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+	if w.exclusiveAsyncNS() {
+		if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
+			return fs.Result{}, mapErr(err)
+		}
+	}
+	createEpoch := w.landedClearEpoch.Load()
+	res, err := next(ctx, op)
+	if err != nil || res.Handle == nil {
+		return res, err
+	}
+	if w.exclusiveAsyncNS() {
+		w.asyncNS.ClearTombstone(op.Path)
+		w.asyncNS.MarkAncestorsRemoteMayExist(op.Path)
+	}
+	h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: op.Flags,
+		objGen: w.nextObjGen.Add(1), resourceID: attrResourceID(res),
+		baseSize: attrSize(res), baseRev: attrRev(res), landedEpoch: createEpoch, forceSync: hasSyncOpenFlag(op.Flags)}
+	// The terminal already applied the creation mode, including any
+	// legacy chmod fallback. Only a subsequent setattr is pending.
+	w.track(h)
+	res.Handle = h
+	return res, nil
 }
 
 // SetMemoryBudget wires the process-wide memory budget the handle write
@@ -2803,36 +2832,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if res, ok := w.openPendingWritable(op); ok {
 			return res, nil
 		}
-		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 && !w.canDeferExclusiveCreate(flags, op.Mode) {
-			// O_EXCL must let the server arbitrate the create before the
-			// syscall reports success unless running in --exclusive mode.
-			if w.exclusiveAsyncNS() {
-				if err := w.asyncNS.WaitPath(ctx, op.Path); err != nil {
-					return fs.Result{}, mapErr(err)
-				}
-			}
-			createEpoch := w.landedClearEpoch.Load()
-			res, err := next(ctx, op)
-			if err != nil || res.Handle == nil {
-				return res, err
-			}
-			if w.exclusiveAsyncNS() {
-				w.asyncNS.ClearTombstone(op.Path)
-				w.asyncNS.MarkAncestorsRemoteMayExist(op.Path)
-			}
-			size := attrSize(res)
-			rev := int64(0)
-			if res.Attr != nil {
-				rev = res.Attr.Rev
-			}
-			h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: flags,
-				objGen:   w.nextObjGen.Add(1),
-				baseSize: size, baseRev: rev, landedEpoch: createEpoch, forceSync: hasSyncOpenFlag(flags)}
-			// The terminal already applied the creation mode, including any
-			// legacy chmod fallback. Only a subsequent setattr is pending.
-			w.track(h)
-			res.Handle = h
-			return res, nil
+		exclusiveCreate := op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0
+		if exclusiveCreate && !w.canDeferExclusiveCreate(flags, op.Mode) {
+			return w.createExclusive(ctx, op, next)
 		}
 		waitedForCommit := false
 		isWritableOpen := flags&(uint32(syscall.O_WRONLY)|uint32(syscall.O_RDWR)) != 0 ||
@@ -3075,7 +3077,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			trunc := flags&uint32(syscall.O_TRUNC) != 0 &&
 				flags&(uint32(syscall.O_WRONLY)|uint32(syscall.O_RDWR)) != 0
 			h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: op.Flags,
-				objGen:   w.activeObjGenAtPath(op.Path),
+				objGen: w.activeObjGenAtPath(op.Path), resourceID: attrResourceID(res),
 				baseSize: attrSize(res), baseRev: attrRev(res), trunc: trunc,
 				forceSync: hasSyncOpenFlag(op.Flags)}
 			adoptedPendingRev := false
@@ -3189,6 +3191,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 			}
 		}
+		if exclusiveCreate && fs.StatusOf(statErr) == gofuse.EACCES {
+			// A write-only grant cannot probe for absence. Let the server
+			// arbitrate O_EXCL instead of treating a denied stat as a miss.
+			return w.createExclusive(ctx, op, next)
+		}
 		if statErr == nil && flags&uint32(syscall.O_EXCL) != 0 {
 			return fs.Result{}, syscall.EEXIST
 		}
@@ -3242,7 +3249,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			trunc := flags&uint32(syscall.O_TRUNC) != 0 &&
 				flags&(uint32(syscall.O_WRONLY)|uint32(syscall.O_RDWR)) != 0
 			h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: op.Flags,
-				objGen:   w.activeObjGenAtPath(op.Path),
+				objGen: w.activeObjGenAtPath(op.Path), resourceID: attrResourceID(res),
 				baseSize: st.Size, baseRev: st.Rev, trunc: trunc,
 				forceSync: hasSyncOpenFlag(op.Flags)}
 			adoptedPendingRev := false
@@ -4528,9 +4535,11 @@ func (w *Writeback) doSetAttrMode(ctx context.Context, op *fs.Op, next fs.Next, 
 			break
 		}
 		// A clean, published handle has no future content commit to carry
-		// fchmod. It already identifies a file, so no read grant is needed
-		// to probe the path before changing its permissions.
+		// fchmod. On shared main mounts the pathname may already name another
+		// inode; Layer views are fenced and do not serve /v2/meta/*.
 		applyNow := h.extent != nil || (!h.dirty && !h.isNew && !h.trunc && !h.unlinked && !w.hasPendingLocalState(h.path))
+		byInode := op.Handle != nil && !w.opts.Exclusive && h.extent == nil &&
+			(w.opts.Client == nil || w.opts.Client.ViewBinding().LayerID == "")
 		h.modeSeq++
 		mySeq := h.modeSeq
 		var size int64
@@ -4546,7 +4555,7 @@ func (w *Writeback) doSetAttrMode(ctx context.Context, op *fs.Op, next fs.Next, 
 		}
 		h.mu.Unlock()
 		if applyNow {
-			if err := h.applyExplicitMode(ctx, op.Mode&0o7777, mySeq); err != nil {
+			if err := h.applyExplicitMode(ctx, op.Mode&0o7777, mySeq, byInode); err != nil {
 				return fs.Result{}, mapErr(err)
 			}
 			sz := h.sizeForAttr()
@@ -4896,7 +4905,7 @@ func (w *Writeback) adoptExtentHandle(h *bufferingHandle, e fs.Handle) bool {
 	return true
 }
 
-func (h *bufferingHandle) applyExplicitMode(ctx context.Context, mode uint32, mySeq uint64) error {
+func (h *bufferingHandle) applyExplicitMode(ctx context.Context, mode uint32, mySeq uint64, byInode bool) error {
 	if h.w == nil || h.w.opts.Client == nil {
 		return nil
 	}
@@ -4905,13 +4914,28 @@ func (h *bufferingHandle) applyExplicitMode(ctx context.Context, mode uint32, my
 	h.mu.Lock()
 	unlinked := h.unlinked
 	path := h.path
+	resourceID := h.resourceID
 	h.mu.Unlock()
 	if unlinked {
 		return nil
 	}
-	err := retryPostUploadMode(ctx, func() error {
-		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), mode&0o777)
-	})
+	perm := remoteChmodMode(mode)
+	var err error
+	if byInode {
+		// v1 chmod has no identity precondition. Even a fresh HEAD would
+		// race a replacement. Never retry an inode failure by pathname.
+		if resourceID == "" {
+			return syscall.ESTALE
+		}
+		_, err = h.w.opts.Client.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{NodeID: resourceID, Mode: &perm})
+		if client.IsV2MetaNotFound(err) {
+			return syscall.ESTALE
+		}
+	} else {
+		err = retryPostUploadMode(ctx, func() error {
+			return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), perm)
+		})
+	}
 	if err != nil {
 		if client.IsForbidden(err) {
 			// A token that cannot chmod can never satisfy an older pre-migration
@@ -7414,6 +7438,10 @@ func (h *bufferingHandle) checkoutDropCleanBuffer() {
 }
 
 func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation uint64, source pendingGenSource, cacheGeneration uint64) {
+	w.acknowledgeUploadedCreateWithResource(path, rev, generation, source, cacheGeneration, "")
+}
+
+func (w *Writeback) acknowledgeUploadedCreateWithResource(path string, rev int64, generation uint64, source pendingGenSource, cacheGeneration uint64, resourceID string) {
 	// Retire the name claim and, for an append opener composed over this
 	// generation, advance its CAS base. A pending-overwrite opener captured
 	// BaseRev R while the upload was in flight; leaving it at R stages its
@@ -7439,6 +7467,9 @@ func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation
 			if rev > 0 {
 				h.baseRev = rev
 			}
+			if resourceID != "" && h.resourceID == "" {
+				h.resourceID = resourceID
+			}
 		case source == pendingGenCache && cacheGeneration != 0 &&
 			(h.cacheLineageGen == cacheGeneration ||
 				cacheGenInList(h.cacheAncestorGens, cacheGeneration) ||
@@ -7450,6 +7481,9 @@ func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation
 			if rev > h.baseRev {
 				h.baseRev = rev
 			}
+			if resourceID != "" && h.resourceID == "" {
+				h.resourceID = resourceID
+			}
 			if !h.dirty && h.stagedCacheGen == cacheGeneration {
 				h.trunc = false
 			}
@@ -7457,6 +7491,9 @@ func (w *Writeback) acknowledgeUploadedCreate(path string, rev int64, generation
 		case source == pendingGenQueue && generation != 0 && h.supersededPendingGen == generation && h.supersededPendingSource == source:
 			if rev > 0 {
 				h.baseRev = rev
+			}
+			if resourceID != "" && h.resourceID == "" {
+				h.resourceID = resourceID
 			}
 		case h.objGen != 0 && !h.appendParticipant() && rev > h.baseRev:
 			// Co-open handles sharing a creation objGen keep their buffers
@@ -7754,6 +7791,13 @@ func (w *Writeback) pendingNamesUnder(dir string, seen map[string]struct{}) []st
 	return names
 }
 
+func attrResourceID(res fs.Result) string {
+	if res.Attr != nil {
+		return res.Attr.ResourceID
+	}
+	return ""
+}
+
 func attrRev(res fs.Result) int64 {
 	if res.Attr != nil {
 		return res.Attr.Rev
@@ -7897,7 +7941,7 @@ func (h *bufferingHandle) armRemoteRestoreLocked(size int64) {
 // the staged image the landing acknowledged. A newer mutation keeps its own
 // state. An empty snapshotID certifies nothing: substituting the CURRENT
 // staging would certify an in-progress image over the one that landed.
-func (h *bufferingHandle) completeStagedLanding(rev, size int64, snapshotID string, resetDirty bool) (certified bool) {
+func (h *bufferingHandle) completeStagedLanding(rev, size int64, snapshotID, resourceID string, resetDirty bool) (certified bool) {
 	if snapshotID == "" {
 		return false
 	}
@@ -7907,6 +7951,9 @@ func (h *bufferingHandle) completeStagedLanding(rev, size int64, snapshotID stri
 	h.isNew = false
 	if rev > 0 {
 		h.baseRev = rev
+	}
+	if resourceID != "" {
+		h.resourceID = resourceID
 	}
 	certified = h.stagedSnapshotID == snapshotID &&
 		(h.buf == nil || h.buf.ContentVersion() == h.stagedContentVersion)
@@ -9370,12 +9417,13 @@ func (w *Writeback) probeRemoteAuthoritative(ctx context.Context, path string) (
 		return fs.Attr{}, err
 	}
 	attr := fs.Attr{
-		Kind:      fs.KindFile,
-		Size:      st.Size,
-		Rev:       st.Revision,
-		Mtime:     st.Mtime,
-		Nlink:     st.Nlink,
-		ExtentIno: st.ExtentIno,
+		Kind:       fs.KindFile,
+		Size:       st.Size,
+		Rev:        st.Revision,
+		ResourceID: st.ResourceID,
+		Mtime:      st.Mtime,
+		Nlink:      st.Nlink,
+		ExtentIno:  st.ExtentIno,
 	}
 	if st.IsDir {
 		attr.Kind = fs.KindDir
@@ -11142,7 +11190,9 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 		return newReader, size, false
 	}
 
-	committedRev, err := h.w.commitReaderOptHook(ctx, commitPath, newReader, size, isNew && size == 0, baseRev, onSelfConflict)
+	var landedResourceID string
+	commitCtx := client.WithCompletedResourceSink(ctx, &landedResourceID)
+	committedRev, err := h.w.commitReaderOptHook(commitCtx, commitPath, newReader, size, isNew && size == 0, baseRev, onSelfConflict)
 	if isStatusEAGAIN(err) {
 		// The conflict path could not attribute the row. If this handle
 		// streamed a previous image the server still holds byte-exactly,
@@ -11158,7 +11208,8 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 					h.selfLandSize, h.selfLandSum = 0, [sha256.Size]byte{}
 					h.mu.Unlock()
 					baseRev = adopted.rev
-					committedRev, err = h.w.commitReaderOptHook(ctx, commitPath, newReader, size, false, baseRev, onSelfConflict)
+					landedResourceID = ""
+					committedRev, err = h.w.commitReaderOptHook(commitCtx, commitPath, newReader, size, false, baseRev, onSelfConflict)
 				}
 			}
 		}
@@ -11189,6 +11240,9 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 		h.retireDirtyLocked(commitGen)
 		if !supersededBySibling {
 			h.trunc = false
+			if landedResourceID != "" {
+				h.resourceID = landedResourceID
+			}
 		}
 		h.landed = true
 		h.isNew = false
@@ -12675,7 +12729,14 @@ func (h *bufferingHandle) finishStreaming(ctx context.Context) error {
 		dirtyParts = h.buf.DirtyStreamedParts()
 	}
 	h.mu.Unlock()
-	return stream.FinishStreaming(ctx, size, 0, nil, dirtyParts)
+	var landedResourceID string
+	err := stream.FinishStreaming(client.WithCompletedResourceSink(ctx, &landedResourceID), size, 0, nil, dirtyParts)
+	if err == nil && landedResourceID != "" {
+		h.mu.Lock()
+		h.resourceID = landedResourceID
+		h.mu.Unlock()
+	}
+	return err
 }
 
 type writeCacheSnapshot struct {

@@ -210,7 +210,7 @@ func classifyFSPostViewQuery(query url.Values) RouteAction {
 	case "append":
 		return RouteRejectUnsupported
 	case "create":
-		if queryKeysSubsetOf(query, "create", "layout") {
+		if queryKeysSubsetOf(query, "create", "layout", "mode") {
 			return RouteRewriteView
 		}
 	case "mkdir":

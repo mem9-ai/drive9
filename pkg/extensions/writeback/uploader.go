@@ -41,6 +41,7 @@ type StagingGens struct {
 	ShadowGen          staging.ContentGen
 	TerminalFailureSeq uint64
 	ClassicEpoch       uint64
+	ResourceID         string
 }
 
 // SnapshotStagingGensFunc snapshots the pendingIndex and shadowStore
@@ -730,18 +731,14 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	successGens := syncGens
 	successGens.WriteBackGen = gen
 	successGens.TerminalFailureSeq = failureSeq
-	var committedRev int64
-	threshold := u.directPutThreshold()
-	useDirectPUT := meta.Size == 0 || (threshold > 0 && meta.Size < threshold)
-	put := func(ctx context.Context, rev int64) (int64, error) {
-		if useDirectPUT {
-			return u.client.WriteCtxConditionalWithRevision(ctx, u.remotePath(localPath), data, rev)
-		}
-		return uploadBufferedRemoteFileWithRevision(ctx, u.client, u.remotePath(localPath), data, rev)
-	}
+	var (
+		created    client.CreateFileResult
+		resourceID string
+	)
+	uploadCtx := client.WithCompletedResourceSink(ctx, &resourceID)
 	uploadStart := time.Now()
-	committedRev, err = put(ctx, expectedRevision)
-	if errors.Is(err, client.ErrConflict) {
+	committedRev, err := u.uploadData(uploadCtx, meta, data, expectedRevision, &created)
+	if errors.Is(err, client.ErrConflict) && created.Revision == 0 {
 		// Same-origin repair (see uploadOne): this mount's own landing may
 		// have won a duplicate-commit race under this staging — rebase and
 		// retry once so the flush that routed here (close-sync's boundary,
@@ -749,9 +746,14 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		// race the mount itself can prove.
 		if rev, ok := u.resolveConflict(localPath, meta, data, expectedRevision); ok {
 			expectedRevision = rev
-			committedRev, err = put(ctx, expectedRevision)
+			resourceID = ""
+			committedRev, err = u.uploadData(uploadCtx, meta, data, expectedRevision, &created)
 		}
 	}
+	if resourceID == "" {
+		resourceID = created.ResourceID
+	}
+	successGens.ResourceID = resourceID
 	if u.perf != nil {
 		u.perf.recordRemoteOp(perfRemoteWrite, err, time.Since(uploadStart), uint64(len(data)))
 	}
@@ -761,18 +763,7 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		}
 		return 0, nil, err
 	}
-	// The landed record is written before the expected+1 fabrication below
-	// applies: a landed record may only carry a revision the upload itself
-	// reported. A completion that echoed no revision leaves committedRev 0,
-	// so nothing is recorded.
-	u.recordLanding(localPath, data, committedRev, meta)
-	if u.OnSuccess != nil && meta.LineageTrusted() && meta.SnapshotID != "" && meta.Size == int64(len(data)) && len(data) <= 1<<20 {
-		meta.LiveChecksum = payloadChecksum(data)
-	}
-	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
-	chmodCtx, chmodCancel := context.WithTimeout(ctx, 30*time.Second)
-	err = u.applyMode(chmodCtx, meta)
-	chmodCancel()
+	committedRev, err = u.finishSingleUpload(ctx, meta, data, expectedRevision, committedRev, created)
 	if err != nil {
 		if u.perf != nil {
 			u.perf.uploaderFailure.add(1)
@@ -796,6 +787,40 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		u.OnSuccess(*meta, committedRev, successGens)
 	}
 	return committedRev, meta, nil
+}
+
+func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision int64, created *client.CreateFileResult) (int64, error) {
+	path := u.remotePath(meta.Path)
+	if created.Revision == 0 && needsModeCreate(u.client, meta.Kind, expectedRevision, meta.HasMode, meta.Mode) {
+		var err error
+		*created, err = createForUpload(ctx, u.client, path, client.ContentLayoutSingle, meta.Mode)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if created.Revision > 0 {
+		if len(data) == 0 {
+			return created.Revision, nil
+		}
+		expectedRevision = created.Revision
+		ctx = client.WithExpectedResource(ctx, created.ResourceID)
+	}
+	return uploadBufferedRemoteFileWithRevision(ctx, u.client, path, data, expectedRevision)
+}
+
+func (u *WriteBackUploader) finishSingleUpload(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision, committedRev int64, created client.CreateFileResult) (int64, error) {
+	// Only a server-reported revision may be recorded as proof of landing.
+	u.recordLanding(meta.Path, data, committedRev, meta)
+	if u.OnSuccess != nil && meta.LineageTrusted() && meta.SnapshotID != "" && meta.Size == int64(len(data)) && len(data) <= 1<<20 {
+		meta.LiveChecksum = payloadChecksum(data)
+	}
+	if created.Revision > 0 {
+		// The create already established the requested permissions.
+		return committedRevisionForExpectedRevision(created.Revision, committedRev), nil
+	}
+	chmodCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return committedRevisionForExpectedRevision(expectedRevision, committedRev), u.applyMode(chmodCtx, meta)
 }
 
 func expectedRevisionForWriteBack(meta *staging.WriteBackMeta) (int64, error) {
@@ -1160,6 +1185,9 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 			continue
 		}
 		committedRev := res.Revision
+		if res.ResourceID != "" {
+			c.stagingGens.ResourceID = res.ResourceID
+		}
 		u.recordLanding(c.path, c.data, committedRev, c.meta)
 		if u.OnSuccess != nil && c.meta.LineageTrusted() && c.meta.SnapshotID != "" && c.meta.Size == int64(len(c.data)) && len(c.data) <= 1<<20 {
 			c.meta.LiveChecksum = payloadChecksum(c.data)
@@ -1281,6 +1309,8 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 	var (
 		lastErr      error
 		committedRev int64
+		created      client.CreateFileResult
+		resourceID   string
 		repaired     bool
 	)
 	for attempt := 0; attempt <= uploadMaxRetries; attempt++ {
@@ -1300,8 +1330,9 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout(meta.Size))
+		resourceID = ""
 		uploadStart := time.Now()
-		committedRev, lastErr = uploadBufferedRemoteFileWithRevision(ctx, u.client, u.remotePath(localPath), data, expectedRevision)
+		committedRev, lastErr = u.uploadData(client.WithCompletedResourceSink(ctx, &resourceID), meta, data, expectedRevision, &created)
 		cancel()
 		if u.perf != nil {
 			u.perf.recordRemoteOp(perfRemoteWrite, lastErr, time.Since(uploadStart), uint64(len(data)))
@@ -1320,7 +1351,7 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 			// newer duplicates while this worker holds the path gate, and
 			// re-repairing on the extra attempt would extend the gate
 			// beyond the single promised retry (the sync path repairs once).
-			if !repaired {
+			if !repaired && created.Revision == 0 {
 				if rev, ok := u.resolveConflict(localPath, meta, data, expectedRevision); ok {
 					expectedRevision = rev
 					repaired = true
@@ -1351,15 +1382,11 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 		safeLogPrintf("writeback upload failed for %s after %d attempts: %v (will retry on next mount)", localPath, uploadMaxRetries+1, lastErr)
 		return
 	}
-	u.recordLanding(localPath, data, committedRev, meta)
-	if u.OnSuccess != nil && meta.LineageTrusted() && meta.SnapshotID != "" && meta.Size == int64(len(data)) && len(data) <= 1<<20 {
-		// The proof identifies the data PUT even when its later chmod fails.
-		meta.LiveChecksum = payloadChecksum(data)
+	if resourceID == "" {
+		resourceID = created.ResourceID
 	}
-	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
-	chmodCtx, chmodCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	modeErr := u.applyMode(chmodCtx, meta)
-	chmodCancel()
+	stagingGens.ResourceID = resourceID
+	committedRev, modeErr := u.finishSingleUpload(context.Background(), meta, data, expectedRevision, committedRev, created)
 	if modeErr != nil {
 		if u.perf != nil {
 			u.perf.uploaderFailure.add(1)

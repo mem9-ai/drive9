@@ -23,6 +23,7 @@ import (
 	"github.com/mem9-ai/drive9/pkg/datastore"
 	"github.com/mem9-ai/drive9/pkg/s3client"
 	"github.com/mem9-ai/drive9/pkg/server"
+	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
 func newTestClient(t *testing.T) (*Client, func()) {
@@ -1556,6 +1557,39 @@ func TestCreateFileWithModeCtx(t *testing.T) {
 			if err != nil || got.Revision != 1 || got.ResourceID != "id" || got.ModeApplied(tc.mode) != tc.applied ||
 				(got.ContentLayout == ContentLayoutExtent) != (tc.layout == ContentLayoutExtent) {
 				t.Fatalf("create = %+v, err = %v", got, err)
+			}
+		})
+	}
+}
+
+func TestCreateFileWithModeCtxBoundView(t *testing.T) {
+	const layerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+	for _, tc := range []struct {
+		layout ContentLayout
+		mode   uint32
+		query  string
+	}{
+		{ContentLayoutSingle, 0o600, "create=1&mode=384"},
+		{ContentLayoutSingle, 0o000, "create=1&mode=0"},
+		{ContentLayoutExtent, 0o600, "create=1&layout=extent&mode=384"},
+		{ContentLayoutExtent, 0o000, "create=1&layout=extent&mode=0"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/views/"+layerID+"/v1/fs/tmp" ||
+					r.URL.RawQuery != tc.query || r.Header.Get(viewprotocol.FenceHeader) != "3" {
+					t.Errorf("unexpected view create %s %s, fence %q", r.Method, r.URL, r.Header.Get(viewprotocol.FenceHeader))
+				}
+				_ = json.NewEncoder(w).Encode(CreateFileResult{Revision: 1, ContentLayout: tc.layout, Mode: &tc.mode})
+			}))
+			t.Cleanup(ts.Close)
+			c, err := New(ts.URL, "").WithView(ViewBinding{LayerID: layerID, Fence: 3})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := c.CreateFileWithModeCtx(t.Context(), "/tmp", tc.layout, &tc.mode)
+			if err != nil || got.ContentLayout != tc.layout || !got.ModeApplied(tc.mode) {
+				t.Fatalf("view create = %+v, err = %v", got, err)
 			}
 		})
 	}

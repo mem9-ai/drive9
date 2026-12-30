@@ -1513,7 +1513,7 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 	if created.Revision > 0 {
 		return &client.StatResult{
 			Size: 0, Revision: created.Revision, Mtime: time.Now().Truncate(time.Second),
-			Mode: mode, HasMode: true, Nlink: 1,
+			Mode: mode, HasMode: true, Nlink: 1, ResourceID: created.ResourceID,
 		}, nil
 	}
 	// Old servers answered create without a revision; fall back to the stat
@@ -1522,6 +1522,9 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 	if serr != nil {
 		return nil, c.mapErr(serr)
 	}
+	// The legacy stat may already describe a replacement. Only the create
+	// reply can identify the inode for a later descriptor operation.
+	st.ResourceID = created.ResourceID
 	return st, nil
 }
 

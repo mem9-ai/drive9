@@ -104,7 +104,15 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	if cq.client == nil {
 		return 0, false, nil
 	}
-	st, statErr := cq.client.StatCtx(ctx, apiPath)
+	var st *client.StatResult
+	var statErr error
+	if entry.created.Revision > 0 {
+		// A write-only create already identified the empty target and layout.
+		// A separate HEAD would require a read grant.
+		st = &client.StatResult{ContentLayout: entry.created.ContentLayout, Revision: entry.created.Revision}
+	} else {
+		st, statErr = cq.client.StatCtx(ctx, apiPath)
+	}
 	replacedEmpty := false
 	if statErr == nil && st.ContentLayout != client.ContentLayoutExtent {
 		// A 0-byte classic occupant has no content any writer could be

@@ -3,6 +3,7 @@ package writeback
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -3485,34 +3486,212 @@ func TestDrainFlushRetargetDuringPausedCacheUploadSettlesUploadedPath(t *testing
 	})
 }
 
-func TestScopedExclusiveCreateAndChmod(t *testing.T) {
-	for _, opts := range []Options{
-		{Policy: PolicyWriteBack},
-		{Policy: PolicyWriteBack, Exclusive: true},
-		{Policy: PolicyCloseSync},
-		{Policy: PolicyWriteSync},
-	} {
-		t.Run(fmt.Sprintf("%s/exclusive=%t", opts.Policy, opts.Exclusive), func(t *testing.T) {
+func TestCleanFchmodAfterRemoteReplacement(t *testing.T) {
+	for _, keepLink := range []bool{false, true} {
+		t.Run(fmt.Sprintf("surviving-link=%t", keepLink), func(t *testing.T) {
 			ctx := t.Context()
 			b := testbackend.NewBackend()
-			var chmods atomic.Int32
+			b.Seed("/file", []byte("old"))
+			if keepLink {
+				b.SeedHardlink("/file", "/alias")
+			}
+			ch, wb := newStack(t, PolicyWriteBack, b)
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+			res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/file", Flags: syscall.O_RDWR, Kernel: &gofuse.OpenIn{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Simulate a different mount replacing the name at the same revision.
+			b.Remove("/file")
+			b.Seed("/file", []byte("new"))
+			_, err = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/file", Handle: res.Handle, HasMode: true, Mode: 0o600, Size: -1})
+			if keepLink {
+				if n, ok := b.Node("/alias"); err != nil || !ok || n.Mode != 0o600 {
+					t.Errorf("fchmod on original inode = %+v, err = %v", n, err)
+				}
+			} else if !errors.Is(err, syscall.ESTALE) {
+				t.Errorf("fchmod on removed inode = %v, want ESTALE", err)
+			}
+			if err := res.Handle.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n, ok := b.Node("/file"); !ok || n.Mode != 0o644 || string(n.Data) != "new" {
+				t.Errorf("replacement changed: %+v", n)
+			}
+		})
+	}
+	t.Run("lazy-create-sync-then-fchmod", func(t *testing.T) {
+		ctx := t.Context()
+		b := testbackend.NewBackend()
+		ch, wb := newStack(t, PolicyCloseSync, b)
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+		res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/lazy", Flags: syscall.O_CREAT | syscall.O_RDWR, Kernel: &gofuse.CreateIn{}, Mode: 0o644, HasMode: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := res.Handle.Write(ctx, 0, []byte("old")); err != nil {
+			t.Fatal(err)
+		}
+		if err := res.Handle.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/lazy", Handle: res.Handle, HasMode: true, Mode: 0o600, Size: -1}); err != nil {
+			t.Fatalf("fchmod after lazy create sync: %v", err)
+		}
+		if n, ok := b.Node("/lazy"); !ok || n.Mode != 0o600 {
+			t.Fatalf("original after fchmod = %+v", n)
+		}
+		b.Remove("/lazy")
+		b.Seed("/lazy", []byte("new"))
+		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/lazy", Handle: res.Handle, HasMode: true, Mode: 0o700, Size: -1}); !errors.Is(err, syscall.ESTALE) {
+			t.Fatalf("fchmod after replacement = %v, want ESTALE", err)
+		}
+		if err := res.Handle.Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n, ok := b.Node("/lazy"); !ok || n.Mode != 0o644 || string(n.Data) != "new" {
+			t.Errorf("replacement changed: %+v", n)
+		}
+	})
+	t.Run("bound-view-clean-fchmod", func(t *testing.T) {
+		ctx := t.Context()
+		const layerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+		b := testbackend.NewBackend()
+		b.Seed("/file", []byte("old"))
+		viewPrefix := "/v1/views/" + layerID
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if rest, ok := strings.CutPrefix(r.URL.Path, viewPrefix); ok {
+				r2 := r.Clone(r.Context())
+				r2.URL.Path = rest
+				b.ServeHTTP(w, r2)
+				return
+			}
+			b.ServeHTTP(w, r)
+		}))
+		t.Cleanup(ts.Close)
+		vc, err := client.New(ts.URL, "").WithView(client.ViewBinding{LayerID: layerID, Fence: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wb, err := New(Options{Policy: PolicyWriteBack, Client: vc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+		terminal, err := core.New(vc, core.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := fs.NewChain(wb, terminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/file", Flags: syscall.O_RDWR, Kernel: &gofuse.OpenIn{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/file", Handle: res.Handle, HasMode: true, Mode: 0o600, Size: -1}); err != nil {
+			t.Fatalf("bound view clean fchmod: %v", err)
+		}
+		if err := res.Handle.Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n, ok := b.Node("/file"); !ok || n.Mode != 0o600 {
+			t.Errorf("bound view mode = %+v, want 0600", n)
+		}
+	})
+}
+
+func TestScopedExclusiveCreateAndChmod(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		policy                  Policy
+		exclusive, queue, cache bool
+	}{
+		{"shared", PolicyWriteBack, false, false, false},
+		{"exclusive", PolicyWriteBack, true, false, false},
+		{"exclusive-queue", PolicyWriteBack, true, true, false},
+		{"exclusive-cache", PolicyWriteBack, true, true, true},
+		{"close-sync", PolicyCloseSync, false, false, false},
+		{"write-sync", PolicyWriteSync, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			b := testbackend.NewBackend()
+			var denied atomic.Int32
+			var retried atomic.Bool
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodHead && r.URL.Path == "/v1/fs/config.lock" {
+				switch {
+				case r.URL.Path == "/v1/status":
+					_, _ = w.Write([]byte(`{"inline_threshold":50000,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+					return
+				case r.URL.Path == "/v1/fs:batch-write":
+					var req struct {
+						Items []client.BatchWriteItem `json:"items"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Error(err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					results := make([]client.BatchWriteResult, len(req.Items))
+					for i, item := range req.Items {
+						if !strings.HasPrefix(item.Path, "/private") || !item.HasMode || item.ExpectedRevision != 0 {
+							t.Errorf("unexpected batch item %+v", item)
+						}
+						// A scoped token with only write cannot set hasMode, even
+						// for 0000. Reject before writing any bytes.
+						denied.Add(1)
+						results[i] = client.BatchWriteResult{Path: item.Path, Status: http.StatusForbidden, Revision: 0}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+					return
+				case r.Method == http.MethodHead && (r.URL.Path == "/v1/fs/config.lock" || strings.HasPrefix(r.URL.Path, "/v1/fs/private")):
 					http.Error(w, "no read grant", http.StatusForbidden)
 					return
-				}
-				if r.URL.Query().Has("chmod") {
-					chmods.Add(1)
-					if strings.HasPrefix(r.URL.Path, "/v1/fs/private") {
+				case strings.HasPrefix(r.URL.Path, "/v1/fs/private"):
+					if r.URL.Query().Has("chmod") {
+						t.Errorf("mktemp issued chmod for %s", r.URL.Path)
 						http.Error(w, "chmod denied", http.StatusForbidden)
 						return
+					}
+					if r.Method == http.MethodPut {
+						n, exists := b.Node(strings.TrimPrefix(r.URL.Path, "/v1/fs"))
+						if !exists || n.Mode == 0o644 || r.Header.Get("X-Dat9-Expected-Revision") != fmt.Sprint(n.Rev) {
+							t.Errorf("PUT without a conditional private create for %s: %+v", r.URL.Path, n)
+						}
+						if tc.queue && r.URL.Path == "/v1/fs/private-written" {
+							if id := r.Header.Get("X-Dat9-Expected-Resource"); id == "" || id != n.ResourceID {
+								t.Errorf("PUT resource = %q, want %q", id, n.ResourceID)
+							}
+							if !retried.Swap(true) {
+								http.Error(w, "retry content upload", http.StatusServiceUnavailable)
+								return
+							}
+						}
 					}
 				}
 				b.ServeHTTP(w, r)
 			}))
 			t.Cleanup(ts.Close)
 			cl := client.New(ts.URL, "")
-			opts.Client = cl
+			cl.Warm(ctx)
+			if !cl.CachedBatchWriteModeSupported() {
+				t.Fatal("batch mode was not negotiated")
+			}
+			opts := Options{Client: cl, Policy: tc.policy, Exclusive: tc.exclusive, UploadConcurrency: 1}
+			if tc.queue {
+				opts.Staging = mustStaging(t)
+				opts.BatchWindow = 100 * time.Millisecond
+				opts.BatchMaxFiles = 2
+			}
+			if tc.cache {
+				cache, err := staging.NewWriteBackCache(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts.WriteCache = cache
+			}
 			wb, err := New(opts)
 			if err != nil {
 				t.Fatal(err)
@@ -3522,38 +3701,39 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			dc := dircache.New(time.Minute)
+			terminal.Attach(dc)
 			ch, err := fs.NewChain(wb, terminal)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, tc := range []struct {
-				path string
-				data string
-				mode uint32
-			}{
-				{"/private", "", 0o600},
-				{"/private-written", "private", 0o600},
-				{"/temp", "edited", 0o644},
-				{"/config.lock", "", 0o755},
-			} {
-				path := tc.path
-				before := chmods.Load()
-				res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: path,
-					Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, Kernel: &gofuse.CreateIn{}, Mode: 0o600, HasMode: true})
+			type file struct {
+				path, data     string
+				initial, final uint32
+			}
+			create := func(f file) {
+				t.Helper()
+				// A local negative lets an exclusive mount defer without
+				// read access. Also exercise an uncached, denied probe.
+				if strings.HasPrefix(f.path, "/private") && f.path != "/private-no-read" {
+					dc.MarkNegative("/", strings.TrimPrefix(f.path, "/"))
+				}
+				res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: f.path,
+					Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, Kernel: &gofuse.CreateIn{}, Mode: f.initial, HasMode: true})
 				if err != nil {
-					t.Fatalf("create %s: %v", path, err)
+					t.Fatalf("create %s: %v", f.path, err)
 				}
-				if n, ok := b.Node(path); !ok || n.Mode != 0o600 {
-					t.Fatalf("initial %s = %+v", path, n)
+				if n, ok := b.Node(f.path); (!tc.queue && !ok) || (ok && n.Mode != f.initial) {
+					t.Fatalf("initial %s = %+v, want %o", f.path, n, f.initial)
 				}
-				if tc.data != "" {
-					if err := res.Handle.Write(ctx, 0, []byte(tc.data)); err != nil {
+				if f.data != "" {
+					if err := res.Handle.Write(ctx, 0, []byte(f.data)); err != nil {
 						t.Fatal(err)
 					}
 				}
-				if tc.mode != 0o600 {
-					if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: path, Handle: res.Handle, HasMode: true, Mode: tc.mode, Size: -1}); err != nil {
-						t.Fatalf("fchmod %s: %v", path, err)
+				if f.final != f.initial {
+					if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: f.path, Handle: res.Handle, HasMode: true, Mode: f.final, Size: -1}); err != nil {
+						t.Fatalf("fchmod %s: %v", f.path, err)
 					}
 				}
 				if err := res.Handle.Flush(ctx); err != nil {
@@ -3562,22 +3742,50 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 				if err := res.Handle.Release(ctx); err != nil {
 					t.Fatal(err)
 				}
+			}
+			check := func(f file) {
+				t.Helper()
+				if n, ok := b.Node(f.path); !ok || n.Mode != f.final || string(n.Data) != f.data {
+					t.Fatalf("final %s = %+v, want mode %o and data %q", f.path, n, f.final, f.data)
+				}
+			}
+			for _, f := range []file{
+				{"/private", "", 0o600, 0o600},
+				{"/private-written", "private", 0o600, 0o600},
+				{"/private-zero", "", 0, 0},
+				{"/private-zero-written", "private", 0, 0},
+				{"/private-no-read", "secret", 0o600, 0o600},
+				{"/temp", "edited", 0o600, 0o644},
+				{"/config.lock", "", 0o600, 0o755},
+			} {
+				create(f)
 				if err := wb.Drain(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if tc.mode == 0o600 && chmods.Load() != before {
-					t.Fatalf("mktemp issued a chmod for %s", path)
-				}
-				if path == "/temp" {
+				if f.path == "/temp" {
 					b.Seed("/document", []byte("old"))
-					if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: path, Path2: "/document"}); err != nil {
+					if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: f.path, Path2: "/document"}); err != nil {
 						t.Fatal(err)
 					}
-					path = "/document"
+					f.path = "/document"
 				}
-				if n, ok := b.Node(path); !ok || n.Mode != tc.mode || string(n.Data) != tc.data {
-					t.Fatalf("final %s = %+v, want mode %o and data %q", path, n, tc.mode, tc.data)
+				check(f)
+			}
+			if tc.queue {
+				// Submit both together so the queue and cache each exercise
+				// per-item fallback in addition to the single uploads above.
+				private := file{"/private-a", "a", 0o600, 0o600}
+				zero := file{"/private-b", "b", 0, 0}
+				create(private)
+				create(zero)
+				if err := wb.Drain(ctx); err != nil {
+					t.Fatal(err)
 				}
+				if got := denied.Load(); got != 2 {
+					t.Fatalf("denied batch items = %d, want 2", got)
+				}
+				check(private)
+				check(zero)
 			}
 		})
 	}

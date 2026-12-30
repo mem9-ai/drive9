@@ -82,6 +82,9 @@ type CommitEntry struct {
 	// which is stronger than comparing revisions: a revision can legitimately
 	// advance for reasons unrelated to who wrote the bytes.
 	LandedResourceID string
+	// created is the empty inode reserved by a single mode-bearing upload.
+	// Retain its CAS across retries without changing the staged payload base.
+	created client.CreateFileResult
 	// ExtentCommitted reports that this entry landed through the extent
 	// content-layout path (promotion or incremental PATCH), not classic PUT.
 	ExtentCommitted bool
@@ -2739,6 +2742,9 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 			continue
 		}
 		if result.OK() {
+			if result.ResourceID != "" {
+				entry.LandedResourceID = result.ResourceID
+			}
 			if err := cq.onCommitSuccessWithOptions(entry, entry.BaseRev, result.Revision, remoteItems[i].HasMode); err != nil {
 				safeLogPrintf("commit queue: batch post-upload failed for %s: %v", entry.Path, err)
 				cq.onCommitPostUploadFailure(entry, err)
@@ -3103,6 +3109,28 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		expectedRevision = resolvedRev
 	}
 
+	if entry.created.Revision == 0 && needsModeCreate(cq.client, entry.Kind, expectedRevision, entry.HasMode, entry.Mode) {
+		layout := client.ContentLayoutSingle
+		if cq.extentTakeover && entry.Size > 0 && cq.extentRouteFor(entry.Path, entry.Size) {
+			layout = client.ContentLayoutExtent
+		}
+		// A conflicting occupant is never a safe target for this create.
+		entry.DisableAutoResolveLWW = true
+		created, err := createForUpload(ctx, cq.client, apiPath, layout, entry.Mode)
+		if err != nil {
+			return 0, err
+		}
+		entry.created = created
+		entry.LandedResourceID = created.ResourceID
+	}
+	if entry.created.Revision > 0 {
+		if entry.Size == 0 {
+			return entry.created.Revision, nil
+		}
+		expectedRevision = entry.created.Revision
+		ctx = client.WithExpectedResource(ctx, entry.created.ResourceID)
+	}
+
 	// Extent content layout: route large commits through the extent block
 	// plane before the classic direct-PUT/multipart decision. Fresh
 	// large files are taken over by extent sessions here; existing extent
@@ -3115,9 +3143,14 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 
 	// ShadowSpill entries: stream directly from shadow file to avoid loading
 	// multi-GiB files into memory. Uses io.SectionReader over the shadow fd.
+	var landedID string
+	uploadCtx := client.WithCompletedResourceSink(ctx, &landedID)
 	if entry.ShadowSpill {
 		start := time.Now()
-		committedRev, err := cq.uploadShadowSpill(ctx, entry, expectedRevision)
+		committedRev, err := cq.uploadShadowSpill(uploadCtx, entry, expectedRevision)
+		if err == nil && landedID != "" {
+			entry.LandedResourceID = landedID
+		}
 		if cq.perf != nil {
 			var bytes uint64
 			if entry.Size > 0 {
@@ -3145,7 +3178,10 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 	useDirectPUT := entry.Size == 0 || (threshold > 0 && entry.Size < threshold)
 	if useDirectPUT {
 		start := time.Now()
-		committedRev, err := cq.client.WriteCtxConditionalWithRevision(ctx, apiPath, data, expectedRevision)
+		committedRev, err := cq.client.WriteCtxConditionalWithRevision(uploadCtx, apiPath, data, expectedRevision)
+		if err == nil && landedID != "" {
+			entry.LandedResourceID = landedID
+		}
 		if cq.perf != nil {
 			cq.perf.recordRemoteOp(perfRemoteWrite, err, time.Since(start), uint64(len(data)))
 		}
@@ -3154,7 +3190,10 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 
 	// Larger non-ShadowSpill files: multipart upload.
 	start := time.Now()
-	committedRev, err := uploadBufferedRemoteFileWithRevision(ctx, cq.client, apiPath, data, expectedRevision)
+	committedRev, err := uploadBufferedRemoteFileWithRevision(uploadCtx, cq.client, apiPath, data, expectedRevision)
+	if err == nil && landedID != "" {
+		entry.LandedResourceID = landedID
+	}
 	if cq.perf != nil {
 		cq.perf.recordRemoteOp(perfRemoteWrite, err, time.Since(start), uint64(len(data)))
 	}
@@ -3225,6 +3264,9 @@ func (cq *CommitQueue) rebuildQueuedIndexLocked() {
 }
 
 func (cq *CommitQueue) onCommitSuccess(entry *CommitEntry, expectedRevision, committedRev int64) error {
+	if entry.created.Revision > 0 && entry.Size > 0 {
+		expectedRevision = entry.created.Revision
+	}
 	return cq.onCommitSuccessWithOptions(entry, expectedRevision, committedRev, false)
 }
 
@@ -3250,7 +3292,12 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 			applyMode, applyHasMode = meta.Mode, true
 		}
 	}
-	if !remoteModeAlreadyApplied && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
+	needsChmod := !remoteModeAlreadyApplied && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode)
+	if entry.created.Mode != nil {
+		// A later explicit chmod can also restore 0644 over a private create.
+		needsChmod = !entry.created.ModeApplied(remoteChmodMode(applyMode))
+	}
+	if needsChmod {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		var err error
 		mode := applyMode & posixPermissionModeMask
