@@ -1864,12 +1864,14 @@ func (c *FS) readDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	now := time.Now()
 	if isCacheCursor {
 		var fence dirPrefetchFence
-		if pending != nil && c.data.published != nil {
+		// Published metadata still needs validation when content caching is off.
+		deferred := pending != nil && (c.cfg.PreparePublishedPage != nil || c.data.published != nil)
+		if deferred {
 			fence = c.meta.dirPrefetchSnapshot(ino)
 		}
 		entries, hit := c.cachedDir(ino, now)
 		if hit || cursor != "" {
-			if c.data.published == nil {
+			if c.data.published == nil && !deferred {
 				if hit {
 					c.recordCacheHit("dir", true)
 				} else {
@@ -1895,7 +1897,7 @@ func (c *FS) readDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				return inofs.DirPage{}, err
 			}
 			page := sliceDirPage(entries, startIdx, limit)
-			if hit && pending != nil {
+			if hit && deferred {
 				// Validate each receiver independently, but index the shared page once.
 				var remember sync.Once
 				*pending = func(commit bool, _ map[string]inofs.Attr) (inofs.DirPage, error) {
@@ -1915,6 +1917,9 @@ func (c *FS) readDirPage(ctx context.Context, ino uint64, cursor string, limit i
 					if _, err := c.observePage(ino, "", inofs.DirPage{Entries: entries}, startGen, fence, page.Entries); err != nil {
 						return inofs.DirPage{}, err
 					}
+					if deferred {
+						fence.dirMutReset = c.meta.dirPrefetchSnapshot(ino).dirMutReset
+					}
 				} else {
 					c.rememberPublished(page.Entries, startGen)
 				}
@@ -1928,7 +1933,11 @@ func (c *FS) readDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				if !commit {
 					return page, nil
 				}
-				return once()
+				accepted, err := once()
+				if err != nil {
+					return inofs.DirPage{}, err
+				}
+				return c.meta.deliverPage(ino, accepted, fence)
 			}
 			return page, nil
 		}

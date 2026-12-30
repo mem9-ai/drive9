@@ -884,3 +884,57 @@ func TestPublishedDeferredCacheHit(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishedDeferredPageReceivers(t *testing.T) {
+	for _, content := range []bool{true, false} {
+		for _, refill := range []bool{false, true} {
+			t.Run(fmt.Sprintf("content=%t/refill=%t", content, refill), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					entries := []inofs.DirEntry{candidateEntry(2, 3), candidateEntry(3, 4)}
+					c, backend := newCandidateCache(t, entries, func(cfg *Config) {
+						cfg.DirTTL = time.Second
+						if !content {
+							cfg.MaxDataBytes = -1
+						}
+						cfg.PreparePublishedPage = func(context.Context, uint64, string, int) (inofs.DirPage, inofs.PublishedPageAction, error) {
+							t.Fatal("unexpected backend cursor")
+							return inofs.DirPage{}, nil, inofs.ErrNoSys
+						}
+					})
+					seedPinFile(t, backend, 2, []byte("old"))
+					seedPinFile(t, backend, 3, []byte("data"))
+					c.meta.putDir(1, entries, time.Now())
+					first, err := c.ReadDirPage(t.Context(), 1, "", 1)
+					if err != nil || first.NextCursor == "" {
+						t.Fatal("missing synthetic cursor", err)
+					}
+					// Keep the returned listing independent of the live node's attributes.
+					c.Inner = &candidateListing{backend, []inofs.DirEntry{candidateEntry(2, 3), candidateEntry(3, 4)}}
+					var wantReads int64
+					if refill {
+						time.Sleep(2 * time.Second)
+						wantReads = 1
+					}
+					_, accept, err := c.PreparePublishedPage(t.Context(), 1, first.NextCursor, 1)
+					if err != nil || accept == nil {
+						t.Fatalf("missing deferred action: %v", err)
+					}
+					for range 2 {
+						p, err := accept(true, nil)
+						if err != nil || len(p.Entries) != 1 || p.Entries[0].Ino != 3 || p.Entries[0].Attr == nil || p.Entries[0].Attr.Revision != 2 || p.NextCursor != "" {
+							t.Fatalf("valid delivery: %+v %v", p, err)
+						}
+					}
+					entries[1].Attr.Revision, entries[1].Attr.Size = 7, 9
+					c.RefreshPublished(*entries[1].Attr)
+					if p, err := accept(true, nil); !errors.Is(err, inofs.ErrAgain) || len(p.Entries) != 0 {
+						t.Errorf("stale delivery: %+v %v", p, err)
+					}
+					if (c.data.published != nil) != content || backend.readDirs.Load() != wantReads || backend.batchReads.Load() != 0 || backend.readAts.Load() != 0 {
+						t.Fatalf("index=%t listings=%d batches=%d reads=%d", c.data.published != nil, backend.readDirs.Load(), backend.batchReads.Load(), backend.readAts.Load())
+					}
+				})
+			})
+		}
+	}
+}
