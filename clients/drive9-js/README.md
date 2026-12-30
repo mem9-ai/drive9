@@ -34,17 +34,22 @@ main().catch(console.error);
 ## Try a two-file release
 
 What happens if an agent updates a manifest and fails before it writes the
-release notes? Run this example after `npm install drive9`. Set
-`DRIVE9_SERVER` and `DRIVE9_API_KEY` for a disposable workspace with LayerFS.
-The script creates a unique directory, prints its path and removes it on success.
+release notes? After `npm install drive9`, check that `drive9 ctx show` lists
+a **disposable workspace with LayerFS**. Run the example there without
+copying the API key. It creates a unique directory, prints its path and
+removes it on success.
 
 ```bash
-node node_modules/drive9/examples/transaction.mjs
+node node_modules/drive9/examples/transaction.mjs --use-current-context
 ```
 
 If your package lacks the example (including `drive9@0.5.0`), save
 [transaction.mjs](https://github.com/mem9-ai/drive9/blob/main/clients/drive9-js/examples/transaction.mjs)
-in your project and run `node transaction.mjs`.
+in your project and run `node transaction.mjs --use-current-context`.
+
+The flag reads the active context from `~/.drive9/config` and rejects
+environment overrides. To use a test workspace specified by
+`DRIVE9_SERVER` and `DRIVE9_API_KEY`, omit the flag.
 
 After the failure both files stay at `v1`. A successful retry publishes both
 at `v2`. When another writer puts the manifest on hold, the final merge

@@ -3,11 +3,25 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Client, isMergeConflict, isTransactionOutcomeUnknown } from "drive9";
 
-const { DRIVE9_SERVER, DRIVE9_API_KEY } = process.env;
-if (!DRIVE9_SERVER?.trim() || !DRIVE9_API_KEY?.trim()) {
-  throw new Error("Set DRIVE9_SERVER and DRIVE9_API_KEY for a test workspace.");
+function testClient() {
+  const args = process.argv.slice(2);
+  const { DRIVE9_SERVER, DRIVE9_BASE, DRIVE9_API_KEY, DRIVE9_CONFIG } = process.env;
+  if (args.length === 1 && args[0] === "--use-current-context") {
+    if ([DRIVE9_SERVER, DRIVE9_BASE, DRIVE9_API_KEY, DRIVE9_CONFIG].some(v => v?.trim())) {
+      throw new Error("Unset DRIVE9_SERVER, DRIVE9_BASE, DRIVE9_API_KEY and DRIVE9_CONFIG before using the current context.");
+    }
+    const client = Client.defaultClient();
+    if (!client.apiKey) throw new Error("Select a disposable workspace with the Drive9 CLI first.");
+    return client;
+  }
+  if (args.length) throw new Error("Usage: node transaction.mjs [--use-current-context]");
+  if (!DRIVE9_SERVER?.trim() || !DRIVE9_API_KEY?.trim()) {
+    throw new Error("Set DRIVE9_SERVER and DRIVE9_API_KEY for a test workspace or pass --use-current-context.");
+  }
+  return new Client(DRIVE9_SERVER.trim(), DRIVE9_API_KEY.trim());
 }
-const main = new Client(DRIVE9_SERVER.trim(), DRIVE9_API_KEY.trim());
+
+const main = testClient();
 const dir = `/release-${randomUUID()}/`;
 const manifest = `${dir}manifest.txt`;
 const notes = `${dir}notes.txt`;
