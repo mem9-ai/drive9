@@ -917,6 +917,8 @@ func TestWritebackRetryDelay(t *testing.T) {
 	}
 	for _, err := range []error{nil, client.ErrConflict, errCommitPayloadStale, errLayerRolledBack,
 		errors.New("boom"), syscall.EIO, syscall.ENOSPC, shadowReadError("/truncated", io.ErrUnexpectedEOF),
+		shadowReadError("/GOAWAY", io.ErrUnexpectedEOF),
+		shadowReadError("/INTERNAL_ERROR.log", io.EOF),
 		&url.Error{Err: context.Canceled},
 		&url.Error{Op: "Put", Err: errors.New("unsupported protocol scheme")},
 		&url.Error{Op: "Put", Err: &os.PathError{Op: "read", Path: "/tmp/spill", Err: syscall.EIO}}} {

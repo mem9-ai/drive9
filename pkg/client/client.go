@@ -232,12 +232,23 @@ func isTransientHTTP2Error(err error) bool {
 	if errors.As(err, &stream) || errors.As(err, &goAway) {
 		return true
 	}
-	// net/http's bundled HTTP/2 transport uses unexported error types.
-	msg := err.Error()
-	return strings.Contains(msg, "stream error:") ||
-		strings.Contains(msg, "GOAWAY") ||
-		strings.Contains(msg, "ENHANCE_YOUR_CALM") ||
-		strings.Contains(msg, "INTERNAL_ERROR")
+	// net/http's bundled HTTP/2 errors aren't all exported. Match the
+	// transport's message formats, never codes embedded in paths or URLs.
+	for cause := errors.Unwrap(err); cause != nil; cause = errors.Unwrap(cause) {
+		err = cause
+	}
+	msg := strings.TrimPrefix(err.Error(), "v2/meta presigned PUT: ")
+	msg = strings.TrimPrefix(msg, "http2: Transport: cannot retry err [")
+	if strings.HasPrefix(msg, "stream error: stream ID ") ||
+		strings.HasPrefix(msg, "http2: server sent GOAWAY") ||
+		strings.HasPrefix(msg, "http2: Transport received GOAWAY") ||
+		strings.HasPrefix(msg, "http2: Transport received Server's graceful shutdown GOAWAY") {
+		return true
+	}
+	code := strings.TrimPrefix(msg, "http2: ")
+	code = strings.TrimPrefix(code, "connection error: ")
+	code = strings.TrimPrefix(code, "closing connection with ")
+	return code == "ENHANCE_YOUR_CALM" || code == "INTERNAL_ERROR"
 }
 
 // IsNotFound reports whether err is an HTTP 404 StatusError.

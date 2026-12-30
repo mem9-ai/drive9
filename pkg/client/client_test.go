@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"golang.org/x/net/http2"
@@ -34,6 +35,8 @@ func TestIsTransientWriteErrorHTTP2(t *testing.T) {
 		http2.GoAwayError{LastStreamID: 3, ErrCode: http2.ErrCodeNo}, //nolint:staticcheck // Exercise legacy x/net transport errors.
 		errors.New("stream error: stream ID 1; INTERNAL_ERROR; received from peer"),
 		errors.New("http2: server sent GOAWAY and closed the connection"),
+		errors.New("http2: Transport received GOAWAY from server ErrCode:NO_ERROR"),
+		errors.New("connection error: INTERNAL_ERROR"),
 		errors.New("http2: ENHANCE_YOUR_CALM"),
 	} {
 		wrapped := &url.Error{Op: "Put", URL: "https://example.com", Err: err}
@@ -43,6 +46,18 @@ func TestIsTransientWriteErrorHTTP2(t *testing.T) {
 	}
 	if IsTransientWriteError(&StatusError{StatusCode: http.StatusForbidden, Message: "INTERNAL_ERROR"}) {
 		t.Error("HTTP/2 text overrode a permanent HTTP status")
+	}
+	for _, err := range []error{
+		&os.PathError{Op: "read", Path: "/GOAWAY", Err: syscall.EIO},
+		errors.New("open /GOAWAY: permission denied"),
+		errors.New("open /INTERNAL_ERROR.log: permission denied"),
+		errors.New("open /ENHANCE_YOUR_CALM: permission denied"),
+		errors.New("open /stream error: stream ID 1: permission denied"),
+		&url.Error{Op: "Put", URL: "https://example.com/GOAWAY", Err: errors.New("read /INTERNAL_ERROR.log: corrupt data")},
+	} {
+		if IsTransientWriteError(err) || isV2MetaRetryableTransportError(t.Context(), err) {
+			t.Errorf("unexpected retry for %v", err)
+		}
 	}
 }
 
