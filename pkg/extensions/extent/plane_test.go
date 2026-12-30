@@ -398,8 +398,8 @@ func newFakeV2(t *testing.T) *fakeV2 {
 				}
 			}
 			f.mu.Lock()
-			if f.nativeCreate && f.patches == 0 && (body.ExpectedRevision != 1 || r.Header.Get("X-Dat9-Expected-Resource") != f.ids[path]) {
-				t.Errorf("first PATCH missing create preconditions: rev=%d headers=%v", body.ExpectedRevision, r.Header)
+			if f.nativeCreate && (f.patches == 0 && body.ExpectedRevision != 1 || r.Header.Get("X-Dat9-Expected-Resource") != f.ids[path]) {
+				t.Errorf("PATCH missing create preconditions: rev=%d headers=%v", body.ExpectedRevision, r.Header)
 			}
 			f.patches++
 			f.patchPaths = append(f.patchPaths, path)
@@ -687,9 +687,13 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.mu.Lock()
+			revision := int64(f.completes)
 			if strings.HasPrefix(r.URL.Path, "/v2/uploads/u1/") && f.lastPatch != nil {
 				// The PATCH session: land its dirty blocks on the target.
 				f.applyPatchLocked()
+				if f.createRev > 0 {
+					revision = f.createRev
+				}
 			} else {
 				path := ""
 				if len(f.creates) > 0 {
@@ -730,7 +734,7 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			f.mu.Unlock()
 			// Echo the landed object's identity: the client captures it
 			// as the ownership proof for post-upload stat outages.
-			completion := map[string]any{"status": "completed", "revision": f.completes}
+			completion := map[string]any{"status": "completed", "revision": revision}
 			if f.completeEcho {
 				completion["resource_id"] = landedID
 			}
@@ -4092,7 +4096,7 @@ func TestFreshCreateMarkerDoesNotSurviveReuse(t *testing.T) {
 	first := inoFor(br.fullPath("/d/reuse.bin"))
 	br.freshCreate[first] = true
 	br.createIDs[first] = "old"
-	br.reservedCreate[first] = client.CreateFileResult{Revision: 1, ResourceID: "old"}
+	br.reservedCreate[first] = reservedExtentCreate{created: client.CreateFileResult{Revision: 1, ResourceID: "old"}}
 	br.pendingCreateMode[first] = createModeRetry{mode: 0o600}
 	br.mu.Unlock()
 	br.ForgetPath("/d/reuse.bin")
@@ -4419,27 +4423,32 @@ func TestExtentLostCreateReply(t *testing.T) {
 }
 
 func TestExtentLostCreateAndPatchReplies(t *testing.T) {
+	const padded = "\x00data\x00"
+	sparse := strings.Repeat("\x00", len(padded))
 	for _, tc := range []struct {
-		name    string
-		wantErr error
+		name, initial, want string
+		wantRev             int64
+		wantPatches         int
+		wantErr             error
 	}{
-		{"landed", nil},
-		{"sparse", nil},
-		{"replacement-during-read", client.ErrResourceMismatch},
+		{"landed", padded, padded, 2, 1, nil},
+		{"sparse", sparse, sparse, 2, 1, nil},
+		{"appended-after-lost-patch", "data", "datamore", 3, 2, nil},
+		{"shrink-then-grow", padded, "\x00da\x00\x00\x00", 4, 3, nil},
+		{"edit-after-verification", "data", "edit", 3, 3, client.ErrConflict},
+		{"replacement-during-read", padded, padded, 2, 1, client.ErrResourceMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeV2(t)
 			f.nativeCreate, f.loseCreateReply, f.losePatchReply = true, true, true
 			f.createModes = make(map[string]uint32)
 			b, ino := newFreshExtentBridge(t, f, 0o600)
-			want := "\x00data\x00"
-			if tc.name == "sparse" {
-				want = strings.Repeat("\x00", len(want))
-				b.recordTruncate(ino, int64(len(want)))
+			if off := strings.Index(tc.initial, "data"); off < 0 {
+				b.recordTruncate(ino, int64(len(tc.initial)))
 			} else {
 				sum := sha256Hex([]byte("data"))
 				b.StageBlockForTest(sum, []byte("data"))
-				b.AddPendingForTest(ino, 0, 1, sum, 4, int64(len(want)))
+				b.AddPendingForTest(ino, 0, uint32(off), sum, 4, int64(len(tc.initial)))
 			}
 			ctx := t.Context()
 			if err := b.FlushFile(ctx, ino); err == nil || !b.hasCreateID(ino) {
@@ -4452,15 +4461,31 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			}
 			f.mu.Lock()
 			delete(f.statFail, "/tmp")
+			f.losePatchReply, f.afterComplete = false, nil
 			reserved := b.reservedCreate[ino]
-			if reserved.ResourceID != f.createdID || reserved.Revision != 1 || f.createRev != 2 {
-				t.Errorf("reservation = %+v, remote = %s/%d", reserved, f.createdID, f.createRev)
+			if reserved.created.ResourceID != f.createdID || reserved.created.Revision != 1 || f.createRev != 2 || f.extent["/tmp"] != tc.initial {
+				t.Errorf("reservation = %+v, remote = %s/%d %q", reserved, f.createdID, f.createRev, f.extent["/tmp"])
 			}
 			f.mu.Unlock()
+			switch tc.name {
+			case "appended-after-lost-patch", "edit-after-verification":
+				sum := sha256Hex([]byte("more"))
+				b.StageBlockForTest(sum, []byte("more"))
+				b.AddPendingForTest(ino, 0, 4, sum, 4, 8)
+			case "shrink-then-grow":
+				b.recordTruncate(ino, 3)
+				b.recordTruncate(ino, 6)
+			}
 			var read atomic.Bool
 			onRead := func(string, string, context.Context) {
 				read.Store(true)
-				if tc.wantErr != nil {
+				switch tc.name {
+				case "edit-after-verification":
+					f.setAfterHead(func(path string) {
+						f.afterHead = nil
+						f.createRev, f.extent[path] = 3, "edit"
+					})
+				case "replacement-during-read":
 					f.mu.Lock()
 					f.ids["/tmp"] = "replacement"
 					f.mu.Unlock()
@@ -4471,13 +4496,101 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) || !read.Load() || b.HasUncommitted(ino) != (tc.wantErr != nil) {
 				t.Fatalf("retry = %v, read = %t, uncommitted = %t", err, read.Load(), b.HasUncommitted(ino))
 			}
-			if rev, size := b.publishedState(ino); err == nil && (rev != 2 || size != int64(len(want)) || b.isFreshCreate(ino)) {
+			if tc.name == "edit-after-verification" {
+				if err := b.FlushFile(ctx, ino); !errors.Is(err, client.ErrConflict) {
+					t.Fatalf("flush after conflict = %v", err)
+				}
+			}
+			if rev, size := b.publishedState(ino); err == nil && (rev != tc.wantRev || size != int64(len(tc.want)) || b.isFreshCreate(ino)) {
 				t.Errorf("settled at revision %d, size %d, fresh = %t", rev, size, b.isFreshCreate(ino))
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			if len(f.createKeys) != 2 || f.createKeys[0] != f.createKeys[1] || f.patches != 1 || f.extent["/tmp"] != want {
-				t.Errorf("creates = %v, patches = %d, data = %q", f.createKeys, f.patches, f.extent["/tmp"])
+			if len(f.createKeys) != 2 || f.createKeys[0] != f.createKeys[1] || f.patches != tc.wantPatches || f.createRev != tc.wantRev || f.extent["/tmp"] != tc.want {
+				t.Errorf("creates = %v, patches = %d, rev = %d, data = %q", f.createKeys, f.patches, f.createRev, f.extent["/tmp"])
+			}
+		})
+	}
+}
+
+func TestExtentVerifyReservedPatchHonorsCancel(t *testing.T) {
+	const largeSize int64 = 1 << 40 // 1 TiB logical sparse file; zero memory allocated
+	for _, tc := range []struct {
+		name      string
+		withBlock bool
+	}{
+		{"sparse-readback", false},
+		{"sparse-staged-hash", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var reached atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodHead:
+					w.Header().Set("X-Dat9-Content-Layout", string(client.ContentLayoutExtent))
+					w.Header().Set("X-Dat9-Resource-ID", "res-sparse")
+					w.Header().Set("X-Dat9-Mode", fmt.Sprint(0o600))
+					if tc.withBlock {
+						w.Header().Set("X-Dat9-Revision", "1")
+						w.Header().Set("Content-Length", "0")
+					} else {
+						w.Header().Set("X-Dat9-Revision", "2")
+						w.Header().Set("Content-Length", fmt.Sprint(largeSize))
+					}
+					w.WriteHeader(http.StatusOK)
+					if tc.withBlock {
+						reached.Store(true)
+						time.AfterFunc(50*time.Millisecond, cancel)
+					}
+				case http.MethodGet:
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-Dat9-Content-Layout", string(client.ContentLayoutExtent))
+					_ = json.NewEncoder(w).Encode(client.ExtentReadPlan{Size: largeSize, Revision: 2})
+					reached.Store(true)
+					// Cancel once ReadStream is synthesizing 1 TiB of zeroes.
+					time.AfterFunc(50*time.Millisecond, cancel)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			cl := client.New(srv.URL, "")
+			b := NewBridge(Config{Client: cl, RemoteRoot: "/", CacheDir: engineCacheDir(t)})
+			ino := inoFor("/tmp")
+			mode := uint32(0o600)
+			res := client.CreateFileResult{Revision: 1, ResourceID: "res-sparse", ContentLayout: client.ContentLayoutExtent, Mode: &mode}
+			b.mu.Lock()
+			b.paths[ino] = "/tmp"
+			b.sizes[ino] = largeSize
+			b.modes[ino] = mode
+			b.freshCreate[ino] = true
+			b.layoutPending[ino] = true
+			b.layoutPendingID[ino] = res.ResourceID
+			if tc.withBlock {
+				b.reservedCreate[ino] = reservedExtentCreate{created: res}
+			} else {
+				b.truncs[ino] = largeSize
+				b.reservedCreate[ino] = reservedExtentCreate{created: res, sentSize: largeSize, sentSparse: true, sentValid: true}
+			}
+			b.mu.Unlock()
+			if tc.withBlock {
+				sum := sha256Hex([]byte("tail"))
+				b.StageBlockForTest(sum, []byte("tail"))
+				b.AddPendingForTest(ino, uint32((largeSize-4)/meta.ChunkSize), uint32((largeSize-4)%meta.ChunkSize), sum, 4, largeSize)
+			}
+			start := time.Now()
+			err := b.FlushFile(ctx, ino)
+			if !errors.Is(err, context.Canceled) || !reached.Load() {
+				t.Fatalf("flush = %v (reached=%t), want context.Canceled", err, reached.Load())
+			}
+			if elapsed := time.Since(start); elapsed > 5*time.Second {
+				t.Fatalf("cancellation took %v", elapsed)
+			}
+			if !b.HasUncommitted(ino) {
+				t.Fatal("canceled verification dropped uncommitted reservation")
 			}
 		})
 	}

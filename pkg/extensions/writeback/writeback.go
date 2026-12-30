@@ -480,10 +480,13 @@ func removeCacheAncestorGen(list []uint64, gen uint64) []uint64 {
 // inlineCreate keeps the original creation permissions and the server's
 // reservation across failures of the legacy chmod or conditional upload.
 type inlineCreate struct {
-	mode     uint32
-	seq      uint64
-	createID string
-	created  client.CreateFileResult
+	mode      uint32
+	seq       uint64
+	createID  string
+	created   client.CreateFileResult
+	sentSize  int64
+	sentSum   [sha256.Size]byte
+	sentValid bool
 }
 
 type bufferingHandle struct {
@@ -11360,9 +11363,6 @@ func verifySelfLanding(ctx context.Context, c *client.Client, rp string, size in
 	if resourceID != "" && st.ResourceID != resourceID {
 		return 0, client.ErrResourceMismatch
 	}
-	if st.Revision <= baseRev && st.Size == 0 && !st.HasMode {
-		return 0, nil
-	}
 	if !modeMatches(st) {
 		return 0, client.ErrConflict
 	}
@@ -11453,20 +11453,37 @@ func (h *bufferingHandle) commitReaderOptHook(
 	verifyCreate := func() (int64, error) {
 		return verifySelfLanding(ctx, w.opts.Client, rp, size, streamSum, create.created.Revision, create.created.ResourceID, &create.mode)
 	}
-	if create != nil {
-		// A previous PUT may have landed without a reply. Check before
-		// sending its bytes again, but keep the original CAS on a miss.
-		if size > 0 && create.created.Revision > 0 && create.created.ModeApplied(remoteChmodMode(create.mode)) {
-			if rev, err := verifyCreate(); rev > 0 || errors.Is(err, client.ErrResourceMismatch) || errors.Is(err, client.ErrConflict) {
-				return rev, err
+	if create != nil && size > 0 && create.created.Revision > 0 && create.created.ModeApplied(remoteChmodMode(create.mode)) {
+		// If the buffer changed after a lost PUT reply, only the attempted
+		// image on the reserved inode can establish a new conditional base.
+		if resID := create.created.ResourceID; resID != "" && create.sentValid && (size != create.sentSize || streamSum != create.sentSum) {
+			rev, err := verifySelfLanding(ctx, w.opts.Client, rp, create.sentSize, create.sentSum, create.created.Revision, resID, &create.mode)
+			if err != nil {
+				return 0, err
 			}
+			if rev > 0 {
+				h.mu.Lock()
+				h.baseRev, h.resourceID = rev, resID
+				h.isNew, h.create = false, nil
+				h.mu.Unlock()
+				create = nil
+				expectedRev = rev
+				ctx = client.WithExpectedResource(ctx, resID)
+			}
+		} else if rev, err := verifyCreate(); rev > 0 || errors.Is(err, client.ErrResourceMismatch) || errors.Is(err, client.ErrConflict) {
+			return rev, err
 		}
+	}
+	if create != nil {
 		// Never discover a new base for a mode-bearing create: a raced
 		// occupant belongs to someone else, even at the same revision.
-		err := createForUpload(ctx, w.opts.Client, rp, client.ContentLayoutSingle, create.mode, size == 0, &create.createID, &create.created, func() error {
+		saveCreate := func() {
 			h.mu.Lock()
 			h.create = new(*create)
 			h.mu.Unlock()
+		}
+		err := createForUpload(ctx, w.opts.Client, rp, client.ContentLayoutSingle, create.mode, size == 0, &create.createID, &create.created, func() error {
+			saveCreate()
 			return nil
 		})
 		if err != nil {
@@ -11478,6 +11495,10 @@ func (h *bufferingHandle) commitReaderOptHook(
 		}
 		expectedRev = create.created.Revision
 		ctx = client.WithExpectedResource(ctx, create.created.ResourceID)
+		if create.created.ResourceID != "" {
+			create.sentSize, create.sentSum, create.sentValid = size, streamSum, true
+			saveCreate()
+		}
 	} else if emptyCreate {
 		// v1 fallback order: create endpoint first; any failure (conflict
 		// against a raced create included) falls back to the conditional

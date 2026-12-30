@@ -34,6 +34,7 @@ package extent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"hash/fnv"
 	"os"
@@ -111,7 +112,7 @@ type Bridge struct {
 	// Replay the key only until the empty extent and its mode are confirmed.
 	// The first PATCH stays bound to that reservation across lost replies.
 	createIDs         map[meta.Ino]string
-	reservedCreate    map[meta.Ino]client.CreateFileResult
+	reservedCreate    map[meta.Ino]reservedExtentCreate
 	pendingCreateMode map[meta.Ino]createModeRetry
 	// layoutPendingID is the resource identity of OUR landed upload for
 	// an inode, carried forward as X-Dat9-Expected-Resource on PATCH commits.
@@ -198,6 +199,14 @@ type pendingWrite struct {
 	size     int64  // visible length
 }
 
+type reservedExtentCreate struct {
+	created    client.CreateFileResult
+	sentSize   int64
+	sentDigest [sha256.Size]byte
+	sentSparse bool
+	sentValid  bool
+}
+
 type createModeRetry struct {
 	target client.CreateFileResult
 	mode   uint32
@@ -249,7 +258,7 @@ func NewBridge(cfg Config) *Bridge {
 		layoutPendingID:   make(map[meta.Ino]string),
 		freshCreate:       make(map[meta.Ino]bool),
 		createIDs:         make(map[meta.Ino]string),
-		reservedCreate:    make(map[meta.Ino]client.CreateFileResult),
+		reservedCreate:    make(map[meta.Ino]reservedExtentCreate),
 		pendingCreateMode: make(map[meta.Ino]createModeRetry),
 		commitErr:         make(map[meta.Ino]error),
 		closedRetained:    make(map[meta.Ino]struct{}),
@@ -319,7 +328,7 @@ func (b *Bridge) ResetForGeneration(cl *client.Client) {
 	b.layoutPendingID = make(map[meta.Ino]string)
 	b.freshCreate = make(map[meta.Ino]bool)
 	b.createIDs = make(map[meta.Ino]string)
-	b.reservedCreate = make(map[meta.Ino]client.CreateFileResult)
+	b.reservedCreate = make(map[meta.Ino]reservedExtentCreate)
 	b.pendingCreateMode = make(map[meta.Ino]createModeRetry)
 	b.commitErr = make(map[meta.Ino]error)
 	b.closedRetained = make(map[meta.Ino]struct{})

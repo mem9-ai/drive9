@@ -93,11 +93,14 @@ func statReservation(ctx context.Context, c *client.Client, path string) (*clien
 }
 
 func verifyEmptyReservation(ctx context.Context, c *client.Client, path string, created client.CreateFileResult) error {
+	if created.ResourceID == "" {
+		return client.ErrResourceMismatch
+	}
 	st, err := statReservation(ctx, c, path)
 	if err != nil {
 		return err
 	}
-	if (created.ResourceID != "" && st.ResourceID != created.ResourceID) || st.Revision != created.Revision || st.Size != 0 {
+	if st.ResourceID != created.ResourceID || st.Revision != created.Revision || st.Size != 0 {
 		return client.ErrResourceMismatch
 	}
 	return nil
@@ -142,10 +145,15 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 		}
 		*created = result
 	}
-	if err := save(); err != nil {
-		return err
+	modeApplied := created.ModeApplied(perm)
+	// Only checkpoint a reservation whose mode is confirmed or can be
+	// completed by inode. A transient setattr failure must resume here.
+	if modeApplied || created.ResourceID != "" && c.ViewBinding().LayerID == "" {
+		if err := save(); err != nil {
+			return err
+		}
 	}
-	if created.ModeApplied(perm) {
+	if modeApplied {
 		if resumed && empty {
 			return verifyEmptyReservation(ctx, c, path, *created)
 		}
@@ -163,6 +171,13 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 		return nil
 	}
 	if err := chmodRemote(ctx, c, path, *created, perm); err != nil {
+		if !resumed && errors.Is(err, syscall.EOPNOTSUPP) {
+			// Keep the key so an upgraded server can replay the same create.
+			*created = client.CreateFileResult{}
+			if saveErr := save(); saveErr != nil {
+				return errors.Join(err, saveErr)
+			}
+		}
 		return err
 	}
 	created.Mode = &perm
@@ -174,7 +189,9 @@ func setAttrUnsupported(me *client.V2MetaError) bool {
 		(me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusMethodNotAllowed || me.StatusCode == http.StatusNotImplemented)
 }
 
-// Only the reserved inode may receive the create mode, even on the first attempt.
+// Non-default creation modes require a mode echo from POST ?create=1&mode=
+// on main or a layer, or inode-bound POST /v2/meta/setattr using the returned
+// resource_id on main. An unguarded pathname chmod could change a replacement.
 func chmodRemote(ctx context.Context, c *client.Client, path string, target client.CreateFileResult, perm uint32) error {
 	if target.ResourceID == "" || c.ViewBinding().LayerID != "" {
 		return fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)

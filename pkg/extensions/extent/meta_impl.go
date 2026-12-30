@@ -1156,7 +1156,7 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 	if err != nil && !fresh {
 		return err
 	}
-	if confirmed && (fresh || st.ResourceID != reserved.ResourceID) {
+	if confirmed && (fresh || st.ResourceID != reserved.created.ResourceID) {
 		return client.ErrResourceMismatch
 	}
 	if !fresh && st.IsDir {
@@ -1344,20 +1344,122 @@ func (b *Bridge) assemblePatchBlocks(ctx context.Context, path string, pending [
 	return blocks, nil
 }
 
+var zeroCheckBuf [32 << 10]byte
+
+type zeroCheckWriter struct{}
+
+func (zeroCheckWriter) Write(p []byte) (int, error) {
+	orig := len(p)
+	for len(p) > 0 {
+		n := min(len(p), len(zeroCheckBuf))
+		if !bytes.Equal(p[:n], zeroCheckBuf[:n]) {
+			return 0, client.ErrConflict
+		}
+		p = p[n:]
+	}
+	return orig, nil
+}
+
+func copyContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
+	buf := make([]byte, len(zeroCheckBuf))
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if err := ctx.Err(); err != nil {
+				return total, err
+			}
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return total, werr
+			}
+			total += int64(n)
+		}
+		if rerr == io.EOF {
+			return total, nil
+		}
+		if rerr != nil {
+			return total, rerr
+		}
+	}
+}
+
+func (r reservedExtentCreate) matchesEmpty(st *client.StatResult) bool {
+	return st.ResourceID == r.created.ResourceID && st.Revision == r.created.Revision && st.Size == 0
+}
+
+func (b *Bridge) hashStagedImage(ctx context.Context, path string, pending []pendingWrite, size int64) ([sha256.Size]byte, error) {
+	image := &sparseImageAt{bridge: b, ctx: ctx, path: path, size: size, writes: pending}
+	d := sha256.New()
+	if _, err := copyContext(ctx, d, io.NewSectionReader(image, 0, size)); err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return [sha256.Size]byte(d.Sum(nil)), nil
+}
+
 func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string, pending []pendingWrite, size int64, base *client.StatResult) (int64, error) {
 	b.mu.Lock()
 	reserved, firstPatch := b.reservedCreate[ino]
 	b.mu.Unlock()
 	expRes := b.publicationIdentity(ino)
 	if firstPatch {
-		expRes = reserved.ResourceID
-		if base.ResourceID != expRes || base.Revision != reserved.Revision || base.Size != 0 {
-			return b.verifyReservedPatch(ctx, ino, path, reserved, base, pending, size)
+		expRes = reserved.created.ResourceID
+	}
+	if firstPatch && !reserved.matchesEmpty(base) {
+		after, err := b.verifyReservedPatch(ctx, ino, path, reserved, base)
+		if err != nil {
+			return 0, err
+		}
+		// Writes may have changed the staged image since the lost reply.
+		if size == reserved.sentSize {
+			if reserved.sentSparse {
+				if len(pending) == 0 {
+					return after.Revision, nil
+				}
+				image := &sparseImageAt{bridge: b, ctx: ctx, path: path, size: size, writes: pending}
+				_, err := copyContext(ctx, zeroCheckWriter{}, io.NewSectionReader(image, 0, size))
+				if err == nil {
+					return after.Revision, nil
+				}
+				if !errors.Is(err, client.ErrConflict) {
+					return 0, err
+				}
+			} else {
+				digest, err := b.hashStagedImage(ctx, path, pending, size)
+				if err != nil {
+					return 0, err
+				}
+				if digest == reserved.sentDigest {
+					return after.Revision, nil
+				}
+			}
+		}
+		base, firstPatch = after, false
+		if len(pending) > 0 {
+			if err := b.applyTruncateFloor(ctx, ino, path, base, size); err != nil {
+				return 0, err
+			}
 		}
 	}
 	blocks, err := b.assemblePatchBlocks(ctx, path, pending)
 	if err != nil {
 		return 0, err
+	}
+	if firstPatch {
+		if len(pending) == 0 {
+			reserved.sentSize, reserved.sentDigest, reserved.sentSparse, reserved.sentValid = size, [sha256.Size]byte{}, true, true
+		} else {
+			digest, err := b.hashStagedImage(ctx, path, pending, size)
+			if err != nil {
+				return 0, err
+			}
+			reserved.sentSize, reserved.sentDigest, reserved.sentSparse, reserved.sentValid = size, digest, false, true
+		}
+		b.mu.Lock()
+		b.reservedCreate[ino] = reserved
+		b.mu.Unlock()
 	}
 	// Capture the revision the completion echoes for THIS publication. It is
 	// the only revision a later read may treat as already-published here:
@@ -1369,6 +1471,14 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 	if err == nil {
 		b.recordLandedRevisionWithSize(ino, landedRev, size)
 		return landedRev, nil
+	}
+	if !firstPatch && expRes != "" && b.isLayoutPending(ino) {
+		// A writer can race the follow-up PATCH after the final HEAD.
+		// Keep later flushes bound to the verified revision on conflict.
+		if errors.Is(err, client.ErrConflict) {
+			b.setVerifyBase(ino, base.Revision, expRes)
+		}
+		return 0, err
 	}
 	if errors.Is(err, client.ErrResourceMismatch) {
 		if !firstPatch {
@@ -1386,10 +1496,14 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 	// The first PATCH may only replace our empty reservation. Never
 	// rebase it onto an intervening edit, even on the same inode.
 	if firstPatch {
-		if st.ResourceID == expRes && st.Revision == reserved.Revision && st.Size == 0 {
+		if reserved.matchesEmpty(st) {
 			return 0, err
 		}
-		return b.verifyReservedPatch(ctx, ino, path, reserved, st, pending, size)
+		after, err := b.verifyReservedPatch(ctx, ino, path, reserved, st)
+		if err != nil {
+			return 0, err
+		}
+		return after.Revision, nil
 	}
 	// The re-stat must still hold OUR object — a layout-pending upload's
 	// captured identity constrains conflict retries exactly like a
@@ -1412,46 +1526,56 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 }
 
 // A lost PATCH reply is only recoverable if the same inode holds the
-// entire staged image, including holes, throughout the read-back.
-func (b *Bridge) verifyReservedPatch(ctx context.Context, ino meta.Ino, path string, reserved client.CreateFileResult, st *client.StatResult, pending []pendingWrite, size int64) (int64, error) {
-	if st.ResourceID != reserved.ResourceID {
-		return 0, client.ErrResourceMismatch
+// entire attempted image, including holes, throughout the read-back.
+func (b *Bridge) verifyReservedPatch(ctx context.Context, ino meta.Ino, path string, reserved reservedExtentCreate, st *client.StatResult) (*client.StatResult, error) {
+	if st.ResourceID != reserved.created.ResourceID {
+		return nil, client.ErrResourceMismatch
 	}
-	if st.Revision <= reserved.Revision || st.Size != size {
-		return 0, client.ErrConflict
+	if !reserved.sentValid || st.Revision <= reserved.created.Revision || st.Size != reserved.sentSize {
+		return nil, client.ErrConflict
 	}
-	image := &sparseImageAt{bridge: b, ctx: ctx, path: path, size: size, writes: pending}
-	want, got := sha256.New(), sha256.New()
-	if _, err := io.Copy(want, io.NewSectionReader(image, 0, size)); err != nil {
-		return 0, err
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	rc, err := b.client().ReadStream(ctx, path)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	n, err := io.Copy(got, rc)
+	var n int64
+	if reserved.sentSparse {
+		n, err = copyContext(ctx, zeroCheckWriter{}, rc)
+	} else {
+		got := sha256.New()
+		n, err = copyContext(ctx, got, rc)
+		if err == nil && (n != reserved.sentSize || !bytes.Equal(got.Sum(nil), reserved.sentDigest[:])) {
+			err = client.ErrConflict
+		}
+	}
 	_ = rc.Close()
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if n != size || !bytes.Equal(got.Sum(nil), want.Sum(nil)) {
-		return 0, client.ErrConflict
+	if n != reserved.sentSize {
+		return nil, client.ErrConflict
 	}
 	after, err := b.client().StatCtx(ctx, path)
 	if client.IsNotFound(err) {
-		return 0, client.ErrResourceMismatch
+		return nil, client.ErrResourceMismatch
 	}
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if after.ResourceID != reserved.ResourceID {
-		return 0, client.ErrResourceMismatch
+	if after.ResourceID != reserved.created.ResourceID {
+		return nil, client.ErrResourceMismatch
 	}
-	if after.Revision != st.Revision || after.Size != size {
-		return 0, client.ErrConflict
+	if after.Revision != st.Revision || after.Size != reserved.sentSize {
+		return nil, client.ErrConflict
 	}
-	b.recordLandedRevisionWithSize(ino, st.Revision, size)
-	return st.Revision, nil
+	b.recordLandedRevisionWithSize(ino, st.Revision, st.Size)
+	b.mu.Lock()
+	delete(b.reservedCreate, ino)
+	b.mu.Unlock()
+	return after, nil
 }
 
 func (b *Bridge) applyTruncateFloor(ctx context.Context, ino meta.Ino, path string, st *client.StatResult, size int64) error {
@@ -1618,7 +1742,7 @@ func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path strin
 	b.mu.Lock()
 	if reserved, ok := b.reservedCreate[ino]; ok {
 		b.mu.Unlock()
-		return reserved, nil
+		return reserved.created, nil
 	}
 	id := b.createIDs[ino]
 	if id == "" {
@@ -1674,7 +1798,7 @@ func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path strin
 	}
 	if created.ContentLayout == client.ContentLayoutExtent {
 		b.mu.Lock()
-		b.reservedCreate[ino] = created
+		b.reservedCreate[ino] = reservedExtentCreate{created: created}
 		delete(b.createIDs, ino)
 		b.mu.Unlock()
 	}
@@ -1944,6 +2068,9 @@ type sparseImageAt struct {
 }
 
 func (s *sparseImageAt) ReadAt(p []byte, off int64) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
 	if off >= s.size {
 		return 0, io.EOF
 	}
