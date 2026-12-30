@@ -496,6 +496,14 @@ type gitNode struct {
 
 /* FS Middleware */
 
+// Once the registry is known, missing workspace data can only affect
+// names routed to that workspace.
+const (
+	bootstrapReady uint32 = iota
+	bootstrapDiscover
+	bootstrapPartial
+)
+
 // FS wraps an inofs.Filesystem with inode-native git-workspace fast-clone
 // support. When no git workspaces exist, every hot-path operation forwards
 // straight to Inner via a single atomic load with zero mutex contention or
@@ -513,9 +521,8 @@ type FS struct {
 
 	// hasWorkspaces gates the zero-overhead fast path.
 	hasWorkspaces atomic.Bool
-	// bootstrapPending guards namespace routing until a fresh index miss
-	// or a fully loaded workspace list supersedes the bootstrap hint.
-	bootstrapPending atomic.Bool
+	// bootstrapState gates discovery only when startup deferred the index read.
+	bootstrapState atomic.Uint32
 	// hasPendingRoots is true while at least one mount-local workspace root has
 	// been observed with a pre-registration pending marker and is not yet
 	// loaded in workspaces.
@@ -634,7 +641,9 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 		bgRestoreSem:  make(chan struct{}, 2),
 		blobCache:     make(map[string][]byte),
 	}
-	g.bootstrapPending.Store(cfg.IndexAbsentAtMount)
+	if cfg.IndexAbsentAtMount {
+		g.bootstrapState.Store(bootstrapDiscover)
+	}
 	if g.localRoot != "" {
 		g.checkpoints = debounce.NewFlushDebouncer(cfg.CheckpointDebounce)
 	}
@@ -858,7 +867,7 @@ func (g *FS) Start(ctx context.Context) error {
 	g.mu.RUnlock()
 	// A workspace may have appeared between bootstrap and Start. Defer
 	// the probe only until the first operation that needs to route a name.
-	if !armed && !g.bootstrapPending.Load() {
+	if !armed && g.bootstrapState.Load() != bootstrapDiscover {
 		armed = g.maybeArmFromIndex(probeCtx)
 	}
 	if armed {
@@ -879,7 +888,7 @@ func (g *FS) Start(ctx context.Context) error {
 				g.mu.RLock()
 				isArmed := g.armed
 				g.mu.RUnlock()
-				if g.bootstrapPending.Load() {
+				if g.bootstrapState.Load() == bootstrapDiscover {
 					// Also cover idle mounts without an SSE reset or local marker.
 					_ = g.resolveBootstrapIndex(tickCtx)
 				} else if isArmed {
@@ -1008,29 +1017,102 @@ func (g *FS) tryArmFromLocalSignals(bypassThrottle bool) bool {
 	return false
 }
 
-// resolveBootstrapIndex runs before a namespace operation can bypass the
-// workspace overlay. Serialize the probe with refreshes so concurrent first
-// requests all see the loaded trees, even if the index was already read.
+// resolveBootstrapIndex serializes initial discovery. A failed registry
+// request cannot establish that any path is safe to forward to the base.
 func (g *FS) resolveBootstrapIndex(ctx context.Context) error {
-	if !g.bootstrapPending.Load() {
+	if g.bootstrapState.Load() != bootstrapDiscover {
 		return nil
 	}
 	return g.runForeground(ctx, func(ctx context.Context) error {
-		ctx, cancel := context.WithTimeout(ctx, defaultStartProbeTimeout)
+		probeCtx, cancel := context.WithTimeout(ctx, defaultStartProbeTimeout)
 		defer cancel()
 		g.ensureMu.Lock()
-		if g.bootstrapPending.Load() && g.maybeArmFromIndex(ctx) {
-			g.refreshWorkspacesLocked(ctx, false) // releases ensureMu
+		if g.bootstrapState.Load() == bootstrapDiscover && g.maybeArmFromIndex(probeCtx) {
+			g.refreshWorkspacesLocked(probeCtx, false) // releases ensureMu
 		} else {
 			g.ensureMu.Unlock()
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if g.bootstrapPending.Load() {
-			// An index or list failure is not proof that a base write is safe.
+		if g.bootstrapState.Load() == bootstrapDiscover {
 			return inofs.ErrAgain
 		}
+		return nil
+	})
+}
+
+func (w *workspace) bootstrapReady() bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.remoteOverlayLoaded && (w.headCommit == "" || w.treeLoaded == w.headCommit)
+}
+
+// Called with ensureMu held after publishing the registry or retrying one
+// workspace. The normal hot path needs only the atomic state check.
+func (g *FS) updateBootstrapState() {
+	if g.bootstrapState.Load() == bootstrapReady {
+		return
+	}
+	for _, w := range g.workspaces {
+		if !w.bootstrapReady() {
+			g.bootstrapState.Store(bootstrapPartial)
+			return
+		}
+	}
+	g.bootstrapState.Store(bootstrapReady)
+}
+
+// An empty name checks the directory itself. Use the same longest-prefix
+// resolution as the operation, including both endpoints of a rename.
+func (g *FS) resolveBootstrapPath(ctx context.Context, parent uint64, name string) error {
+	state := g.bootstrapState.Load()
+	if state == bootstrapReady {
+		return nil
+	}
+	if state == bootstrapDiscover {
+		if err := g.resolveBootstrapIndex(ctx); err != nil || g.bootstrapState.Load() == bootstrapReady {
+			return err
+		}
+	}
+	p, ok := g.dirPathOf(parent)
+	if !ok {
+		return inofs.ErrAgain
+	}
+	if name != "" {
+		p = joinViewPath(p, name)
+	}
+	w, _, found := g.workspaceFor(p)
+	if !found || w.bootstrapReady() {
+		return nil
+	}
+	if state == bootstrapDiscover {
+		// Discovery just attempted this workspace. Retry on the next access.
+		return inofs.ErrAgain
+	}
+	return g.runForeground(ctx, func(ctx context.Context) error {
+		g.ensureMu.Lock()
+		defer g.ensureMu.Unlock()
+		w, _, found := g.workspaceFor(p)
+		if !found || w.bootstrapReady() {
+			return nil
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, defaultStartProbeTimeout)
+		defer cancel()
+		w.mu.RLock()
+		needOverlay := !w.remoteOverlayLoaded
+		w.mu.RUnlock()
+		if needOverlay {
+			g.loadRemoteOverlay(probeCtx, w)
+		}
+		g.refreshTree(probeCtx, w, false)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !w.bootstrapReady() {
+			return inofs.ErrAgain
+		}
+		g.updateBootstrapState()
 		return nil
 	})
 }
@@ -1053,7 +1135,16 @@ func (g *FS) maybeArmFromIndex(ctx context.Context) bool {
 	idx, rev, err := g.cl.ReadGitWorkspaceIndex(ctx)
 	if err != nil {
 		g.cfg.Logger.Debug("read git workspace index failed", zap.Error(err))
-		return false
+		if ctx.Err() != nil || g.bootstrapState.Load() != bootstrapDiscover {
+			return false
+		}
+		// The index is a hint. A malformed or oversized document may never
+		// become readable, so let the authoritative registry decide routing.
+		g.mu.Lock()
+		g.armed = true
+		g.dormantConfirmed = false
+		g.mu.Unlock()
+		return true
 	}
 	relevant := false
 	if idx != nil {
@@ -1082,7 +1173,7 @@ func (g *FS) maybeArmFromIndex(ctx context.Context) bool {
 	}
 	if !g.armed {
 		g.dormantConfirmed = true
-		g.bootstrapPending.Store(false)
+		g.bootstrapState.Store(bootstrapReady)
 	}
 	return g.armed
 }
@@ -1374,17 +1465,9 @@ func (g *FS) refreshWorkspacesLocked(ctx context.Context, forced bool) {
 	}
 	g.mu.Unlock()
 
-	ready := true
 	for _, w := range ws {
 		g.loadRemoteOverlay(ctx, w)
 		g.refreshTree(ctx, w, forced)
-		if g.bootstrapPending.Load() {
-			// The first caller may have been canceled mid-refresh. Retry
-			// incomplete metadata before allowing lookups or mutations.
-			w.mu.RLock()
-			ready = ready && w.remoteOverlayLoaded && (w.headCommit == "" || w.treeLoaded == w.headCommit)
-			w.mu.RUnlock()
-		}
 	}
 
 	var invalidations []inofs.CacheEvent
@@ -1406,9 +1489,7 @@ func (g *FS) refreshWorkspacesLocked(ctx context.Context, forced bool) {
 	}
 
 	g.hasWorkspaces.Store(len(ws) > 0)
-	if ready {
-		g.bootstrapPending.Store(false)
-	}
+	g.updateBootstrapState()
 	g.ensureMu.Unlock()
 
 	for _, ev := range invalidations {

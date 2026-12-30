@@ -1,0 +1,185 @@
+package git
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/inofs"
+)
+
+func newDeferredGitFS(t *testing.T, mem inofs.Filesystem, handler http.HandlerFunc) *FS {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	g, err := New(mem, Config{
+		Client:             client.New(srv.URL, ""),
+		IndexAbsentAtMount: true,
+		RescanInterval:     time.Hour,
+		SyncPolicy:         "close-sync",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = g.Stop(context.Background()) })
+	return g
+}
+
+func TestBootstrapUnreadableIndexUsesRegistry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		registered bool
+	}{
+		{"malformed", false},
+		{"oversized", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			mock, _ := newMockGitServer(t)
+			mem := inofs.NewMemFS()
+			repo, err := mem.Mkdir(ctx, inofs.RootIno, "repo", 0o755)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.registered {
+				mock.addWorkspace(client.GitWorkspace{WorkspaceID: "ws", RootPath: "/repo"})
+			}
+			var registryDown atomic.Bool
+			registryDown.Store(true)
+			g := newDeferredGitFS(t, mem, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/fs" + client.GitWorkspaceIndexPath:
+					if tc.name == "oversized" {
+						w.Header().Set("Content-Length", strconv.Itoa(client.MaxGitWorkspaceIndexBytes+1))
+					} else if r.Method == http.MethodGet {
+						_, _ = w.Write([]byte("{broken"))
+					}
+					return
+				case "/v1/git-workspaces":
+					if registryDown.Load() {
+						http.Error(w, "registry unavailable", http.StatusForbidden)
+						return
+					}
+				}
+				mock.ServeHTTP(w, r)
+			})
+			g.recordDirPath(repo.Ino, "/repo")
+			create := func() (inofs.Attr, inofs.File, error) {
+				return g.Create(ctx, repo.Ino, "new", 0o644, uint32(os.O_CREATE|os.O_RDWR))
+			}
+			if _, _, err := create(); !errors.Is(err, inofs.ErrAgain) {
+				t.Fatalf("create before list = %v, want EAGAIN", err)
+			}
+			registryDown.Store(false)
+			attr, fh, err := create()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fh.WriteAt(ctx, 0, []byte("ok")); err != nil {
+				t.Fatal(err)
+			}
+			if err := fh.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if IsGitIno(attr.Ino) != tc.registered || mock.listCalls.Load() != 1 {
+				t.Fatalf("git inode = %v, registry calls = %d", IsGitIno(attr.Ino), mock.listCalls.Load())
+			}
+			_, err = mem.Lookup(ctx, repo.Ino, "new")
+			if tc.registered {
+				if !errors.Is(err, inofs.ErrNotFound) || string(mock.overlaySnapshot("ws")["new"].Content) != "ok" {
+					t.Fatalf("workspace write missed the overlay, base lookup = %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("empty registry blocked ordinary create: %v", err)
+			}
+		})
+	}
+}
+
+func TestBootstrapPartialWorkspaceIsolation(t *testing.T) {
+	for _, failed := range []string{"tree", "overlay"} {
+		t.Run(failed, func(t *testing.T) {
+			ctx := t.Context()
+			mock, _ := newMockGitServer(t)
+			mem := inofs.NewMemFS()
+			dirs := make(map[string]uint64)
+			const head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			for _, id := range []string{"bad", "good"} {
+				dir, err := mem.Mkdir(ctx, inofs.RootIno, id, 0o755)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dirs[id] = dir.Ino
+				mock.addWorkspace(client.GitWorkspace{WorkspaceID: id, RootPath: "/" + id, HeadCommit: head})
+				mock.setTree(id, head, []client.GitTreeNode{
+					{Path: "tracked", Kind: "file", Mode: "100644", SizeBytes: 7, ObjectSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+				})
+			}
+			const flags = uint32(os.O_CREATE | os.O_RDWR)
+			_, plain, err := mem.Create(ctx, inofs.RootIno, "plain", 0o644, flags)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := plain.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var failures atomic.Int32
+			var recovered atomic.Bool
+			g := newDeferredGitFS(t, mem, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/git-workspaces/bad/"+failed && !recovered.Load() {
+					failures.Add(1)
+					http.Error(w, "unavailable", http.StatusForbidden)
+					return
+				}
+				mock.ServeHTTP(w, r)
+			})
+			for name, ino := range dirs {
+				g.recordDirPath(ino, "/"+name)
+			}
+			if _, err := g.Lookup(ctx, inofs.RootIno, "plain"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := g.ReadDirPage(ctx, inofs.RootIno, "", 20); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.Rename(ctx, inofs.RootIno, "plain", inofs.RootIno, "moved", 0); err != nil {
+				t.Fatal(err)
+			}
+			if attr, err := g.Lookup(ctx, dirs["good"], "tracked"); err != nil || !IsGitIno(attr.Ino) {
+				t.Fatalf("healthy lookup = %+v, %v", attr, err)
+			}
+			if failures.Load() != 1 || mock.listCalls.Load() != 1 {
+				t.Fatalf("unrelated activity retried discovery: failures=%d lists=%d", failures.Load(), mock.listCalls.Load())
+			}
+			if _, err := g.ReadDir(ctx, dirs["bad"]); !errors.Is(err, inofs.ErrAgain) {
+				t.Fatalf("incomplete listing = %v", err)
+			}
+			if err := g.Rename(ctx, inofs.RootIno, "moved", dirs["bad"], "dest", 0); !errors.Is(err, inofs.ErrAgain) {
+				t.Fatalf("rename into incomplete workspace = %v", err)
+			}
+			if _, _, err := g.Create(ctx, dirs["bad"], "new", 0o644, flags); !errors.Is(err, inofs.ErrAgain) {
+				t.Fatalf("incomplete create = %v", err)
+			}
+			if _, err := mem.Lookup(ctx, dirs["bad"], "new"); !errors.Is(err, inofs.ErrNotFound) {
+				t.Fatalf("incomplete create reached base: %v", err)
+			}
+			recovered.Store(true)
+			if attr, err := g.Lookup(ctx, dirs["bad"], "tracked"); err != nil || !IsGitIno(attr.Ino) {
+				t.Fatalf("recovered lookup = %+v, %v", attr, err)
+			}
+			if mock.listCalls.Load() != 1 || g.bootstrapState.Load() != bootstrapReady {
+				t.Fatalf("recovery lists=%d state=%d", mock.listCalls.Load(), g.bootstrapState.Load())
+			}
+		})
+	}
+}

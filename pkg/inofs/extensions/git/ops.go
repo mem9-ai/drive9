@@ -22,7 +22,7 @@ import (
 /* Core inofs.Filesystem Operations */
 
 func (g *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
-	if err := g.resolveBootstrapIndex(ctx); err != nil {
+	if err := g.resolveBootstrapPath(ctx, parent, name); err != nil {
 		return inofs.Attr{}, err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
@@ -468,7 +468,7 @@ func (g *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 }
 
 func (g *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
-	if err := g.resolveBootstrapIndex(ctx); err != nil {
+	if err := g.resolveBootstrapPath(ctx, ino, ""); err != nil {
 		return nil, err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
@@ -768,7 +768,7 @@ func (g *FS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 }
 
 func (g *FS) Create(ctx context.Context, parent uint64, name string, mode, flags uint32) (inofs.Attr, inofs.File, error) {
-	if err := g.resolveBootstrapIndex(ctx); err != nil {
+	if err := g.resolveBootstrapPath(ctx, parent, name); err != nil {
 		return inofs.Attr{}, nil, err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
@@ -919,7 +919,7 @@ func (g *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 }
 
 func (g *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
-	if err := g.resolveBootstrapIndex(ctx); err != nil {
+	if err := g.resolveBootstrapPath(ctx, parent, name); err != nil {
 		return inofs.Attr{}, err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
@@ -999,7 +999,7 @@ workspaceAware:
 }
 
 func (g *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
-	if err := g.resolveBootstrapIndex(ctx); err != nil {
+	if err := g.resolveBootstrapPath(ctx, parent, name); err != nil {
 		return inofs.Attr{}, err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
@@ -1073,7 +1073,7 @@ workspaceAware:
 }
 
 func (g *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
-	if err := g.resolveBootstrapIndex(ctx); err != nil {
+	if err := g.resolveBootstrapPath(ctx, newParent, newName); err != nil {
 		return inofs.Attr{}, err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) && !IsGitIno(newParent) {
@@ -1098,7 +1098,7 @@ func (g *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 }
 
 func (g *FS) Unlink(ctx context.Context, parent uint64, name string) error {
-	if err := g.resolveBootstrapIndex(ctx); err != nil {
+	if err := g.resolveBootstrapPath(ctx, parent, name); err != nil {
 		return err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
@@ -1185,7 +1185,7 @@ workspaceAware:
 }
 
 func (g *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
-	if err := g.resolveBootstrapIndex(ctx); err != nil {
+	if err := g.resolveBootstrapPath(ctx, parent, name); err != nil {
 		return err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
@@ -1304,7 +1304,10 @@ workspaceAware:
 }
 
 func (g *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
-	if err := g.resolveBootstrapIndex(ctx); err != nil {
+	if err := g.resolveBootstrapPath(ctx, oldParent, oldName); err != nil {
+		return err
+	}
+	if err := g.resolveBootstrapPath(ctx, newParent, newName); err != nil {
 		return err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(oldParent) && !IsGitIno(newParent) {
@@ -2544,7 +2547,7 @@ func (g *FS) RemoveXattr(ctx context.Context, ino uint64, name string) error {
 }
 
 func (g *FS) Mknod(ctx context.Context, parent uint64, name string, mode uint32, rdev uint32) (inofs.Attr, error) {
-	if err := g.resolveBootstrapIndex(ctx); err != nil {
+	if err := g.resolveBootstrapPath(ctx, parent, name); err != nil {
 		return inofs.Attr{}, err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
@@ -2807,7 +2810,7 @@ func (g *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dst
 }
 
 func (g *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
-	if err := g.resolveBootstrapIndex(ctx); err != nil {
+	if err := g.resolveBootstrapPath(ctx, ino, ""); err != nil {
 		return inofs.DirPage{}, err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(ino) {
