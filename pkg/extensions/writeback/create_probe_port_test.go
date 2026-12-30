@@ -5043,7 +5043,7 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 			opts := Options{Client: cl, Policy: tc.policy, Exclusive: tc.exclusive, UploadConcurrency: 1}
 			if tc.queue {
 				opts.Staging = mustStaging(t)
-				opts.BatchWindow = 100 * time.Millisecond
+				opts.BatchWindow = 500 * time.Millisecond
 				opts.BatchMaxFiles = 2
 			}
 			if tc.cache {
@@ -5072,7 +5072,7 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 				path, data     string
 				initial, final uint32
 			}
-			create := func(f file) {
+			openAndFlush := func(f file) fs.Handle {
 				t.Helper()
 				// A local negative lets an exclusive mount defer without
 				// read access. Also exercise an uncached, denied probe.
@@ -5100,7 +5100,11 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 				if err := res.Handle.Flush(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if err := res.Handle.Release(ctx); err != nil {
+				return res.Handle
+			}
+			create := func(f file) {
+				t.Helper()
+				if err := openAndFlush(f).Release(ctx); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -5133,12 +5137,18 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 				check(f)
 			}
 			if tc.queue {
-				// Submit both together so the queue and cache each exercise
-				// per-item fallback in addition to the single uploads above.
+				// Stage both before releasing so cache submits land inside the
+				// same batch window without disk fsyncs racing the timer.
 				private := file{"/private-a", "a", 0o600, 0o600}
 				zero := file{"/private-b", "b", 0, 0}
-				create(private)
-				create(zero)
+				h1 := openAndFlush(private)
+				h2 := openAndFlush(zero)
+				if err := h1.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := h2.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
 				if err := wb.Drain(ctx); err != nil {
 					t.Fatal(err)
 				}
