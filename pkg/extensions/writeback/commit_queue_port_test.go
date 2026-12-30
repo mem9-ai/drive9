@@ -938,39 +938,35 @@ func TestCommitQueueChmodFailureKeepsPendingState(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	shadow, err := staging.NewShadowStore(t.TempDir())
-	if err != nil {
+	const path = "/exec-fail.sh"
+	ledger := mustStaging(t)
+	if err := ledger.Shadow.WriteFull(path, []byte("data"), 0); err != nil {
 		t.Fatal(err)
 	}
-	defer shadow.Close()
-	pending, err := staging.NewPendingIndex(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := shadow.WriteFull("/exec-fail.sh", []byte("data"), 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pending.PutWithBaseRevAndMode("/exec-fail.sh", 4, staging.PendingNew, 0, 0o755, true); err != nil {
+	if _, err := ledger.Pending.PutWithBaseRevAndMode(path, 4, staging.PendingNew, 0, 0o755, true); err != nil {
 		t.Fatal(err)
 	}
 
-	cq := NewCommitQueue(newTestClient(ts.URL), shadow, pending, nil, 1, 8)
+	cq := NewCommitQueue(newTestClient(ts.URL), ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
 	cq.DrainAll()
-	err = cq.CommitNow(context.Background(), &CommitEntry{
-		Path:    "/exec-fail.sh",
-		Size:    4,
-		Kind:    staging.PendingNew,
-		Mode:    0o755,
-		HasMode: true,
-	})
-	if err == nil {
+	if err := cq.CommitNow(t.Context(), cq.recoveredEntry(path)); err == nil {
 		t.Fatal("CommitNow should fail when chmod fails")
 	}
-	if !pending.HasPending("/exec-fail.sh") {
+	if !ledger.Pending.HasPending(path) {
 		t.Fatal("pending entry should be retained when chmod fails")
 	}
-	if !shadow.Has("/exec-fail.sh") {
+	if !ledger.Shadow.Has(path) {
 		t.Fatal("shadow should be retained when chmod fails")
+	}
+
+	// Without any later UpdateMode, the first chmod must already be
+	// recoverable from the WAL alone, even without the uploaded bytes.
+	restart := mustStaging(t)
+	if err := staging.ReplayJournalIntoPending(ledger.Journal, restart.Pending, restart.Shadow); err != nil {
+		t.Fatal(err)
+	}
+	if meta, ok := restart.Pending.GetMeta(path); !ok || meta.Kind != staging.PendingChmod || meta.Mode != 0o755 || meta.BaseRev != 9 {
+		t.Fatalf("replayed chmod = %+v", meta)
 	}
 }
 

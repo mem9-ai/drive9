@@ -1351,45 +1351,97 @@ func (idx *PendingIndex) UpdateSize(remotePath string, size int64) {
 	}
 }
 
+// MarkUploaded makes subsequent UpdateMode calls chmod-only, including those
+// racing the commit marker. If a chmod is outstanding, persist it before the
+// RPC. Otherwise the queue's normal commit marker is the only sync needed.
+func (idx *PendingIndex) MarkUploaded(remotePath string, putGen uint64, committedRev int64, appliedMode *uint32) error {
+	pl := idx.acquirePathLock(remotePath)
+	defer idx.releasePathLock(remotePath, pl)
+
+	idx.mu.Lock()
+	meta := idx.items[remotePath]
+	if meta == nil || meta.PutGen() != putGen || meta.Kind == PendingConflict {
+		idx.mu.Unlock()
+		return nil
+	}
+	updated := cloneWriteBackMeta(meta)
+	updated.Kind = PendingChmod
+	updated.BaseRev = committedRev
+	if !updated.HasMode || (appliedMode != nil && updated.Mode == *appliedMode) {
+		idx.items[remotePath] = &updated
+		idx.mu.Unlock()
+		return nil
+	}
+	updated.PutGeneration = putGen
+	updated.Generation = idx.nextGen.Add(1)
+	updated.Mtime = time.Now()
+	journal := idx.journal
+	idx.mu.Unlock()
+
+	if err := idx.persistMode(&updated, journal); err != nil {
+		idx.mu.Lock()
+		if cur := idx.items[remotePath]; cur != nil && cur.PutGen() == putGen && cur.Kind != PendingConflict {
+			fallback := cloneWriteBackMeta(cur)
+			fallback.Kind = PendingChmod
+			fallback.BaseRev = committedRev
+			idx.items[remotePath] = &fallback
+		}
+		idx.mu.Unlock()
+		return err
+	}
+	idx.mu.Lock()
+	idx.items[remotePath] = &updated
+	idx.mu.Unlock()
+	return nil
+}
+
 // UpdateMode advances the metadata generation while preserving the payload's
 // PutGeneration. cloneWriteBackMeta also captures it for legacy entries.
 func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-
+	idx.mu.RLock()
 	meta, ok := idx.items[remotePath]
 	if !ok {
+		idx.mu.RUnlock()
 		return nil
 	}
 	updated := cloneWriteBackMeta(meta)
+	journal := idx.journal
+	idx.mu.RUnlock()
+
 	updated.Mode = mode & posixPermissionModeMask
 	updated.HasMode = true
 	updated.LayerClean = false
 	updated.Generation = idx.nextGen.Add(1)
 	updated.Mtime = time.Now()
 
-	metaBytes, err := json.Marshal(&updated)
+	if err := idx.persistMode(&updated, journal); err != nil {
+		return err
+	}
+	idx.mu.Lock()
+	idx.items[remotePath] = &updated
+	idx.mu.Unlock()
+	return nil
+}
+
+func (idx *PendingIndex) persistMode(meta *WriteBackMeta, journal *Journal) error {
+	if journal == nil {
+		return idx.writeMetaFile(meta)
+	}
+	raw, err := json.Marshal(meta)
 	if err != nil {
 		return fmt.Errorf("pending index marshal mode: %w", err)
 	}
-	if idx.journal != nil {
-		if err := idx.journal.Append(JournalEntry{Op: JournalPendingMeta, Path: remotePath, Meta: metaBytes}); err != nil {
-			return fmt.Errorf("pending index journal mode: %w", err)
+	if err := journal.AppendSync(JournalEntry{Op: JournalPendingMeta, Path: meta.Path, Meta: raw}); err != nil {
+		if meta.Kind == PendingChmod {
+			// The data already landed. Supersede the old upload record
+			// on disk even when the WAL cannot be synced.
+			return idx.writeMetaFile(meta)
 		}
-		if err := idx.journal.FsyncShared(); err != nil {
-			return fmt.Errorf("pending index sync mode: %w", err)
-		}
-	} else {
-		metaPath := filepath.Join(idx.dir, HashPath(remotePath)+".meta")
-		if err := idx.writeFile(metaPath, metaBytes); err != nil {
-			return fmt.Errorf("pending index update mode: %w", err)
-		}
+		return fmt.Errorf("pending index journal mode: %w", err)
 	}
-	cp := updated
-	idx.items[remotePath] = &cp
 	return nil
 }
 

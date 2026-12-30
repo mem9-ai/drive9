@@ -1232,6 +1232,111 @@ func TestCommitQueueUpdateModeDuringChmod(t *testing.T) {
 	}
 }
 
+func TestCommitQueueRestartAfterModeUpdate(t *testing.T) {
+	const path = "/script"
+	for _, tc := range []struct {
+		name        string
+		duringChmod bool
+		deleted     bool
+	}{
+		{name: "after-marker/deleted", deleted: true},
+		{name: "after-marker/restore-0644"},
+		{name: "during-chmod/deleted", duringChmod: true, deleted: true},
+		{name: "during-chmod/restore-0644", duringChmod: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, restartDir := t.TempDir(), t.TempDir()
+			ledger, err := staging.NewStaging(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ledger.Close()
+			if err := ledger.Shadow.WriteFull(path, []byte("data"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ledger.Pending.PutWithBaseRevAndMode(path, 4, staging.PendingNew, 0, 0o700, true); err != nil {
+				t.Fatal(err)
+			}
+
+			backend := testbackend.NewBackend()
+			// Freeze the WAL and surviving shadow before finishCommit can
+			// apply the new mode or retire the pending generation.
+			snapshot := sync.OnceFunc(func() {
+				if n, ok := backend.Node(path); !ok || n.Mode&0o777 != 0o700 {
+					t.Errorf("remote at crash = %+v, want 0700", n)
+				}
+				if err := ledger.Pending.UpdateMode(path, 0o644); err != nil {
+					t.Error(err)
+				}
+				if err := os.CopyFS(restartDir, os.DirFS(dir)); err != nil {
+					t.Error(err)
+				}
+			})
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, exists := backend.Node(path); !exists && r.URL.Query().Has("chmod") {
+					http.NotFound(w, r)
+					return
+				}
+				backend.ServeHTTP(w, r)
+				if tc.duringChmod && r.URL.Query().Has("chmod") {
+					snapshot()
+				}
+			}))
+			defer ts.Close()
+			cl := newTestClient(ts.URL)
+			q := NewCommitQueue(cl, ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+			defer q.DrainAll()
+			if !tc.duringChmod {
+				q.OnSuccess = func(*CommitEntry, int64) { snapshot() }
+			}
+			if err := q.CommitNow(t.Context(), q.recoveredEntry(path)); err != nil {
+				t.Fatal(err)
+			}
+
+			// Restore the remote state at the crash, before the second chmod.
+			if tc.deleted {
+				backend.Remove(path)
+			} else {
+				backend.SetNodeMode(path, 0o700)
+			}
+			restart, err := staging.NewStaging(restartDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restart.Close()
+			if !restart.Shadow.Has(path) {
+				t.Fatal("missing shadow at crash")
+			}
+			if err := restart.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			if meta, ok := restart.Pending.GetMeta(path); !ok || meta.Kind != staging.PendingChmod || !meta.HasMode || meta.Mode != 0o644 {
+				t.Fatalf("replayed pending chmod = %+v", meta)
+			}
+			recovered := NewCommitQueue(cl, restart.Shadow, restart.Pending, restart.Journal, 1, 8)
+			if tc.duringChmod {
+				recovered.DrainAll()
+				if n := recovered.RecoverPendingSync(t.Context()); n != 1 {
+					t.Fatalf("recovered %d entries, want 1", n)
+				}
+			} else {
+				recovered.RecoverPending()
+				recovered.DrainAll()
+			}
+			if puts := backend.Requests()["PUT /v1/fs"+path]; puts != 1 {
+				t.Errorf("PUTs = %d, want only the original upload", puts)
+			}
+			n, exists := backend.Node(path)
+			if exists == tc.deleted || (exists && n.Mode&0o777 != 0o644) {
+				t.Errorf("remote after recovery = %+v, exists=%v, deleted=%v", n, exists, tc.deleted)
+			}
+			if restart.Pending.HasPending(path) || restart.Shadow.Has(path) {
+				t.Error("recovered chmod left staging behind")
+			}
+		})
+	}
+}
+
 func TestUploaderRetryLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cache, err := staging.NewWriteBackCache(t.TempDir())

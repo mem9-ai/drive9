@@ -220,8 +220,8 @@ type CommitQueue struct {
 	// revision. Used by dat9fs to seed readCache and update inode revision.
 	OnSuccess CommitSuccessFunc
 
-	// OnUploaded is called at the data-commit boundary before fallible mode,
-	// journal, or cleanup bookkeeping.
+	// OnUploaded reports the data landing once, before the remote chmod,
+	// commit marker, and cleanup.
 	OnUploaded CommitSuccessFunc
 
 	// OnCleanup is called after local commit state has been removed.
@@ -1722,6 +1722,28 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 		safeLogPrintf("commit queue: skipping conflicted entry for %s (preserved for manual recovery)", path)
 		return nil
 	}
+	entry := &CommitEntry{
+		Path:              path,
+		BaseRev:           meta.BaseRev,
+		Size:              meta.Size,
+		Kind:              meta.Kind,
+		ShadowSpill:       meta.ShadowSpill,
+		Mode:              meta.Mode,
+		HasMode:           meta.HasMode,
+		PayloadBaseRev:    meta.BaseRev,
+		PayloadBaseRevSet: true,
+		PendingIndexGen:   meta.PutGen(),
+		recovered:         true,
+	}
+	if meta.Kind == staging.PendingChmod {
+		// The shadow is only needed for generation-scoped cleanup. Never
+		// publish its contents again, even if the remote file disappeared.
+		if cq.shadows != nil {
+			entry.ShadowGen = cq.shadows.EnsureActiveGeneration(path)
+		}
+		entry.modeRetryRev = &entry.BaseRev // MarkUploaded recorded the landed revision.
+		return entry
+	}
 	if cq.shadows != nil && !cq.shadows.Has(path) {
 		// Shadow file missing — prune orphaned pending index entry so
 		// Lookup/GetAttr don't serve stale metadata.
@@ -1738,25 +1760,10 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 	// authoritative. Meta size can be stale (memory-only updates, or a
 	// WAL-resurrected entry from an older fsync) and would mis-route the
 	// direct-PUT vs multipart decision in uploadEntry.
-	size := meta.Size
 	if cq.shadows != nil {
 		if shadowSize := cq.shadows.Size(path); shadowSize >= 0 {
-			size = shadowSize
+			entry.Size = shadowSize
 		}
-	}
-	entry := &CommitEntry{
-		Path:              path,
-		BaseRev:           meta.BaseRev,
-		Size:              size,
-		Kind:              meta.Kind,
-		ShadowSpill:       meta.ShadowSpill,
-		Mode:              meta.Mode,
-		HasMode:           meta.HasMode,
-		PayloadBaseRev:    meta.BaseRev,
-		PayloadBaseRevSet: true,
-		PendingIndexGen:   meta.PutGen(),
-	}
-	if cq.shadows != nil {
 		entry.ShadowGen = shadowGen
 		if entry.ShadowGen == 0 {
 			safeLogPrintf("commit queue: skipping recovered pending entry for %s (shadow missing, short, or metadata replaced)", path)
@@ -1766,7 +1773,6 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 			return nil
 		}
 	}
-	entry.recovered = true
 	return entry
 }
 
@@ -2356,7 +2362,7 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 		}
 	}
 	if entry.modeRetryRev != nil {
-		if err := cq.finishCommit(entry, *entry.modeRetryRev, false); err != nil {
+		if err := cq.finishCommit(entry, *entry.modeRetryRev, nil); err != nil {
 			cq.onCommitPostUploadFailure(entry, err)
 		}
 		return
@@ -2880,6 +2886,9 @@ func (cq *CommitQueue) commitNowClaimedPathLocked(ctx context.Context, entry *Co
 	if cq.discardSupersededEntry(entry) || cq.discardLandedAncestor(ctx, entry) {
 		return nil
 	}
+	if entry.modeRetryRev != nil {
+		return cq.finishCommit(entry, *entry.modeRetryRev, nil)
+	}
 	committedRev, err := cq.uploadEntry(ctx, entry)
 	if err != nil {
 		if errors.Is(err, errCommitPayloadStale) {
@@ -3150,6 +3159,19 @@ func (cq *CommitQueue) onCommitSuccess(entry *CommitEntry, expectedRevision, com
 
 func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRevision, committedRev int64, remoteModeAlreadyApplied bool) error {
 	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
+	// Only the initial create can assume 0644. Once a chmod has run, a
+	// later change back to 0644 must be applied, including after restart.
+	var appliedMode *uint32
+	if remoteModeAlreadyApplied {
+		appliedMode = &entry.Mode
+	} else if entry.Kind == staging.PendingNew {
+		appliedMode = new(defaultRegularFileMode)
+	}
+	if cq.index != nil && entry.PendingIndexGen != 0 {
+		if err := cq.index.MarkUploaded(entry.Path, entry.PendingIndexGen, committedRev, appliedMode); err != nil {
+			safeLogPrintf("commit queue: cannot persist pending chmod for %s: %v (continuing cleanup)", entry.Path, err)
+		}
+	}
 	cq.rememberLanded(entry.Path, committedRev, entry.Size, cq.checksumLandedPayload(entry), entry.SnapshotID, entry.liveAncestors...)
 	cq.recordCommitSeq(entry.Path)
 	// The image landed remotely: a previously recorded terminal failure for
@@ -3160,7 +3182,7 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 		cq.OnUploaded(entry, committedRev)
 	}
 
-	return cq.finishCommit(entry, committedRev, remoteModeAlreadyApplied)
+	return cq.finishCommit(entry, committedRev, appliedMode)
 }
 
 func (cq *CommitQueue) applyCommitMode(path string, mode uint32) error {
@@ -3192,10 +3214,9 @@ func (cq *CommitQueue) applyCommitMode(path string, mode uint32) error {
 }
 
 // finishCommit resumes post-upload work without repeating publication callbacks.
-func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, remoteModeAlreadyApplied bool) error {
+func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, appliedMode *uint32) error {
 	// Handle chmods take the index path lock independently of cq.PathLock.
 	// PutGen identifies the payload. Generation identifies the mode we applied.
-	remoteMode := entry.Mode
 	var markerErr error
 	for {
 		mode, hasMode := entry.Mode, entry.HasMode
@@ -3215,18 +3236,12 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, remo
 			}
 		}
 
-		// The create default only applies until the first chmod. A later
-		// UpdateMode can change the mode back to that default.
-		needChmod := entry.modeRetryRev != nil || shouldApplyRemoteMode(entry.Kind, hasMode, mode)
-		if remoteModeAlreadyApplied {
-			needChmod = mode != remoteMode
-		}
-		if needChmod {
+		if hasMode && (appliedMode == nil || mode != *appliedMode) {
 			if err := cq.applyCommitMode(entry.Path, mode); err != nil {
 				entry.modeRetryRev = &committedRev
 				return err
 			}
-			remoteMode, remoteModeAlreadyApplied = mode, true
+			appliedMode = &mode
 		}
 
 		// A path-wide marker must never mask a newer pending WAL frame.

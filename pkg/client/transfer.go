@@ -1483,7 +1483,7 @@ func (c *Client) uploadPartsV2(ctx context.Context, plan *uploadPlanV2, ra io.Re
 			}
 
 			etag, err := c.uploadOnePartV2(ctx, p, data)
-			if err == errPresignExpired {
+			if IsPresignExpired(err) {
 				// Presigned URL expired — fetch a fresh one and retry once.
 				presignStart := time.Now()
 				fresh, presignErr := c.presignOnePart(ctx, plan.UploadID, p.Number)
@@ -1543,7 +1543,7 @@ func IsPresignExpired(err error) bool {
 
 // uploadOnePartV2 PUTs data to a presigned URL and returns the ETag.
 // Phase 1: no per-part checksum header — checksum negotiation deferred to #113/#114.
-// Returns errPresignExpired on 403 so callers can re-presign and retry.
+// A 403 signals a URL refresh and retains the S3 error for retry classification.
 func (c *Client) uploadOnePartV2(ctx context.Context, part presignedPart, data []byte) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, part.URL, bytes.NewReader(data))
 	if err != nil {
@@ -1563,12 +1563,13 @@ func (c *Client) uploadOnePartV2(ctx context.Context, part presignedPart, data [
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusForbidden {
-		return "", errPresignExpired
-	}
 	if resp.StatusCode >= 300 {
 		body := readPresignedErrorBody(resp)
-		return "", &presignedPutStatusError{Status: resp.StatusCode, Body: string(body)}
+		putErr := &presignedPutStatusError{Status: resp.StatusCode, Body: string(body)}
+		if resp.StatusCode == http.StatusForbidden {
+			return "", fmt.Errorf("%w (%w)", putErr, errPresignExpired)
+		}
+		return "", putErr
 	}
 
 	return resp.Header.Get("ETag"), nil

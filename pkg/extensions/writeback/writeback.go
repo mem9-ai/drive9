@@ -1067,6 +1067,10 @@ func New(opts Options) (*Writeback, error) {
 					w.wbCache.RemoveIfPutGeneration(entry.Path, putGen)
 				}
 			}
+			if entry.Kind == staging.PendingChmod {
+				// A recovered chmod cannot certify the old shadow for reads.
+				return
+			}
 			// Queue entries carry PendingIndexGen, a generation space separate from
 			// the .dat/.meta cache; only use it for live-handle lineage, never
 			// to rebase a cache entry that merely shares the number.
