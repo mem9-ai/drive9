@@ -273,6 +273,17 @@ func runMountEnsure(args []string) error {
 	case mountsupervisor.EnsureAlreadyHealthy:
 		fmt.Fprintf(os.Stderr, "drive9: mount ensure: already healthy at %s\n", mp)
 		return nil
+	case mountsupervisor.EnsureWait:
+		// A locally healthy orphan can still be awaiting the migration
+		// check. Leave it attached until this supervisor reports its result.
+		ready, err := mountsupervisor.WaitForEnsure(snap, 45*time.Second)
+		if err != nil {
+			return fmt.Errorf("drive9 mount ensure: %w", err)
+		}
+		if ready {
+			fmt.Fprintf(os.Stderr, "drive9: mount ensure: recovered under existing supervisor\n")
+			return nil
+		}
 	case mountsupervisor.EnsureAdopt:
 		// Dead/stale supervisor + live worker + healthy mount: adopt-by-monitor.
 		return ensureAdoptSupervisor(mp, snap)
@@ -282,20 +293,6 @@ func runMountEnsure(args []string) error {
 		return fmt.Errorf("drive9 mount ensure: clean: %w", err)
 	} else if cleaned {
 		fmt.Fprintf(os.Stderr, "drive9: mount ensure: cleaned stale mount at %s\n", mp)
-	}
-
-	// If supervisor identity still matches and not restart, wait for self-heal.
-	if !*restart && mountsupervisor.SupervisorIdentityAlive(snap) {
-		// Wait briefly for self-heal.
-		deadline := time.Now().Add(45 * time.Second)
-		for time.Now().Before(deadline) {
-			s2 := mountsupervisor.CollectStatus(mp)
-			if s2.Healthy {
-				fmt.Fprintf(os.Stderr, "drive9: mount ensure: recovered under existing supervisor\n")
-				return nil
-			}
-			time.Sleep(time.Second)
-		}
 	}
 
 	// Capture stored args + credentials BEFORE stop clears process state.

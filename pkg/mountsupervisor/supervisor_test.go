@@ -217,8 +217,9 @@ func TestDecideEnsureActionIdentity(t *testing.T) {
 		t.Skip("platform has no process creation metadata")
 	}
 
-	// Matching supervisor creation => already healthy (no adopt).
+	// Only a running, healthy supervisor can short-circuit ensure.
 	snap := StatusSnapshot{
+		State:              mountstate.SupervisorStateRunning,
 		Healthy:            true,
 		SupervisorPID:      self,
 		SupervisorCreation: ct,
@@ -268,8 +269,51 @@ func TestDecideEnsureActionIdentity(t *testing.T) {
 	if got := DecideEnsureAction(snap, true); got != EnsureRemount {
 		t.Fatalf("--restart: got %s want %s", got, EnsureRemount)
 	}
-	if got := DecideEnsureAction(StatusSnapshot{Healthy: false, SupervisorPID: self, SupervisorCreation: ct}, false); got != EnsureRemount {
-		t.Fatalf("unhealthy: got %s want %s", got, EnsureRemount)
+	snap.Healthy = false
+	if got := DecideEnsureAction(snap, false); got != EnsureWait {
+		t.Fatalf("unhealthy: got %s want %s", got, EnsureWait)
+	}
+}
+
+func TestWaitForEnsureSupervisorGeneration(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, reap := startStandInWorker(t)
+	snap := StatusSnapshot{MountPoint: mp, SupervisorPID: pid, SupervisorCreation: creation}
+	st := mountstate.SupervisorState{PID: pid, CreationTime: creation, State: mountstate.SupervisorStateRunning}
+	save := func() {
+		t.Helper()
+		if err := mountstate.WriteSupervisorState(mp, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
+	save()
+	if err := ResetCircuit(mp); err != nil {
+		t.Fatal(err)
+	}
+	healthy := func(string) error { return nil }
+	if ready, err := waitForEnsure(snap, 0, healthy); !ready || err != nil {
+		t.Fatalf("running after reset: ready=%v err=%v", ready, err)
+	}
+	unhealthy := func(string) error { return errors.New("unhealthy") }
+	if ready, err := waitForEnsure(snap, 0, unhealthy); ready || err != nil {
+		t.Fatalf("unhealthy after self-heal timeout: ready=%v err=%v", ready, err)
+	}
+	st.CreationTime++
+	save()
+	if ready, err := waitForEnsure(snap, 0, healthy); ready || err == nil {
+		t.Fatalf("accepted successor generation: ready=%v err=%v", ready, err)
+	}
+	st.State, st.LastExitCode = mountstate.SupervisorStateFailed, mountstate.ExitTenantMigrated
+	save()
+	if ready, err := WaitForEnsure(snap, 0); ready || err == nil || errors.Is(err, mountstate.ErrTenantMigrated) {
+		t.Fatalf("used successor migration result: ready=%v err=%v", ready, err)
+	}
+	st.CreationTime = creation
+	save()
+	reap()
+	if ready, err := WaitForEnsure(snap, 0); ready || !errors.Is(err, mountstate.ErrTenantMigrated) {
+		t.Fatalf("missed exited supervisor migration: ready=%v err=%v", ready, err)
 	}
 }
 

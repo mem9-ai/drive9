@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -595,15 +596,21 @@ func TestAdoptMigratedSourcePreservesLiveWorker(t *testing.T) {
 	mp := t.TempDir()
 	pid, creation, _ := startStandInWorker(t)
 	writePriorSupervisorState(t, mp, pid, creation)
+	checking, release := make(chan struct{}), make(chan struct{})
 	var checks atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		checks.Add(1)
+		if checks.Add(1) == 1 {
+			close(checking)
+		}
+		<-release
 		if r.URL.Path != "/v1/status" || r.Header.Get("Authorization") != "Bearer test-mount" {
 			t.Error("expected fresh status with the matched worker credential")
 		}
 		_, _ = w.Write([]byte(`{"status":"read_only","migration_state":"migrated"}`))
 	}))
 	defer srv.Close()
+	releaseStatus := sync.OnceFunc(func() { close(release) })
+	defer releaseStatus()
 	ps, _, err := mountstate.ReadProcessState(mp)
 	if err != nil {
 		t.Fatal(err)
@@ -623,8 +630,33 @@ func TestAdoptMigratedSourcePreservesLiveWorker(t *testing.T) {
 	defer s.unlock()
 	probes := 0
 	s.probeReady = func(string) error { probes++; return nil }
+	done := make(chan error, 1)
+	go func() { done <- s.loop() }()
+	select {
+	case <-checking:
+	case err := <-done:
+		t.Fatalf("adoption exited before status check: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("adoption did not reach status check")
+	}
+
+	// A second ensure sees a live supervisor and a locally healthy orphan
+	// while the migration response is still outstanding.
+	snap := CollectStatus(mp)
+	snap.Healthy = true
+	if got := DecideEnsureAction(snap, false); snap.State != mountstate.SupervisorStateStarting || got != EnsureWait {
+		t.Errorf("concurrent ensure: state=%s action=%s, want starting/wait", snap.State, got)
+	}
+	healthy := func(string) error { return nil }
+	if ok, err := waitForEnsure(snap, 0, healthy); ok || err == nil || errors.Is(err, mountstate.ErrTenantMigrated) {
+		t.Errorf("pending adoption must block success and cleanup: ready=%v err=%v", ok, err)
+	}
+	releaseStatus()
+	if ok, err := waitForEnsure(snap, 5*time.Second, healthy); ok || !errors.Is(err, mountstate.ErrTenantMigrated) {
+		t.Errorf("concurrent ensure: ready=%v err=%v, want migrated", ok, err)
+	}
 	var exit *SupervisorExitError
-	if err := s.loop(); !errors.As(err, &exit) || exit.Code != mountstate.ExitTenantMigrated ||
+	if err := <-done; !errors.As(err, &exit) || exit.Code != mountstate.ExitTenantMigrated ||
 		!strings.Contains(err.Error(), "mount the target region instead") {
 		t.Fatalf("adoption error = %v", err)
 	}
