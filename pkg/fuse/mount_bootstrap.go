@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/http/httptrace"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
@@ -22,16 +20,8 @@ func prepareMainBootstrap(ctx context.Context, cfg *MountConfig, cl *client.Clie
 	probeCtx, cancel := context.WithTimeout(ctx, v2StartupStatusProbeTimeout)
 	defer cancel()
 	start := time.Now()
-	var setup atomic.Int64
-	if cfg.SyncMode == "" || cfg.SyncMode == "auto" {
-		// Observe connection setup instead of charging tenant SQL time to
-		// network latency. Reused connections retain the legacy HEAD probe.
-		probeCtx = httptrace.WithClientTrace(probeCtx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-			if !info.Reused {
-				setup.Store(int64(time.Since(start)))
-			}
-		}})
-	}
+	// Leave auto durability to the runtime's HEAD probe. Connection setup
+	// alone can fall below the threshold even when a full request exceeds it.
 	boot, err := cl.MountBootstrap(probeCtx, cfg.EnableGitWorkspaces)
 	if errors.Is(err, client.ErrMountBootstrapUnsupported) {
 		return warmLegacyMount(ctx, cl)
@@ -51,9 +41,6 @@ func prepareMainBootstrap(ctx context.Context, cfg *MountConfig, cl *client.Clie
 	}
 	if strings.TrimSpace(boot.Tenant.MigrationState) == "migrated" {
 		return migratedMountError()
-	}
-	if duration := time.Duration(setup.Load()); duration > 0 {
-		cfg.SyncMode = syncModeForRTT(duration)
 	}
 	s := cfg.startup
 	s.mu.Lock()

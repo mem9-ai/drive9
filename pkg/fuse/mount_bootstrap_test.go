@@ -20,7 +20,7 @@ const bootstrapBody = `{"tenant":{"tenant_id":"d","status":"active","inline_thre
 "page":{"entries":[{"name":"hello","node_id":"n","kind":"file","attr":{"node_id":"n","kind":"file","mode":420,"size":5}}]},
 "git_index_absent":true}`
 
-func TestMountBootstrapSingleRequest(t *testing.T) {
+func TestMountBootstrapExplicitFsyncSingleRequest(t *testing.T) {
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -33,12 +33,20 @@ func TestMountBootstrapSingleRequest(t *testing.T) {
 	}))
 	defer srv.Close()
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	cfg := MountConfig{BootstrapMain: true, Exclusive: true, Server: srv.URL, APIKey: "test", MountPoint: t.TempDir(), CacheDir: t.TempDir(), RemoteRoot: "/", EnableGitWorkspaces: true, AttrTTL: time.Minute, DirTTL: time.Minute, EntryTTL: time.Minute}
+	cfg := MountConfig{
+		BootstrapMain: true, Exclusive: true, Server: srv.URL, APIKey: "test",
+		MountPoint: t.TempDir(), CacheDir: t.TempDir(), RemoteRoot: "/",
+		SyncMode: "strict", EnableGitWorkspaces: true,
+		AttrTTL: time.Minute, DirTTL: time.Minute, EntryTTL: time.Minute,
+	}
 	mv, err := prepareMountView(t.Context(), cfg, client.New(srv.URL, "test"), "boot-actor")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = mv.close(context.Background()) }()
+	if got := mv.switcher.current.syncMode; got != "strict" {
+		t.Fatalf("explicit fsync selected %q, want strict", got)
+	}
 	if mv.switcher.cfg.initialBootstrap != nil {
 		t.Fatal("snapshot leaked to runtime rebuild")
 	}
@@ -54,6 +62,47 @@ func TestMountBootstrapSingleRequest(t *testing.T) {
 	attr, err := v2.posix.GetAttr(t.Context(), entries[0].Ino)
 	if err != nil || attr.Size != 5 || requests.Load() != 1 {
 		t.Fatalf("attr=%+v err=%v requests=%d", attr, err, requests.Load())
+	}
+}
+
+func TestMountBootstrapAutoUsesHeadLatency(t *testing.T) {
+	var heads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/mounts:bootstrap":
+			_, _ = w.Write([]byte(bootstrapBody))
+		case r.Method == http.MethodHead && r.URL.Path == "/":
+			heads.Add(1)
+			// Delay the response after connection setup, past the 10 ms threshold.
+			time.Sleep(25 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected startup request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	cfg := MountConfig{
+		BootstrapMain: true, Exclusive: true, Server: srv.URL, APIKey: "test",
+		MountPoint: t.TempDir(), CacheDir: t.TempDir(), RemoteRoot: "/", SyncMode: "auto",
+	}
+	mv, err := prepareMountView(t.Context(), cfg, client.New(srv.URL, "test"), "boot-auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mv.close(context.Background()) }()
+	if got := mv.switcher.current.syncMode; got != "interactive" || heads.Load() != 1 {
+		t.Fatalf("mode=%q HEAD requests=%d, want interactive after one HEAD", got, heads.Load())
+	}
+}
+
+func TestSyncModeForRTTThreshold(t *testing.T) {
+	if got := syncModeForRTT(10 * time.Millisecond); got != "strict" {
+		t.Errorf("10 ms selected %q, want strict", got)
+	}
+	if got := syncModeForRTT(10*time.Millisecond + time.Nanosecond); got != "interactive" {
+		t.Errorf("above 10 ms selected %q, want interactive", got)
 	}
 }
 
