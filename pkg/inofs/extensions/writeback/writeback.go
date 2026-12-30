@@ -1360,23 +1360,25 @@ func clearBufBaseAttrLocked(buf *inodeBuf) {
 // same inode (staleContentReply == true).
 //
 // Because backend revisions increase strictly monotonically per content commit:
-//   - committedAttr.Revision < buf.baseRevision proves the intervening local
-//     content mutation (e.g. Open(O_TRUNC)) committed LATER on the backend, so
-//     buf.baseRevision is still valid and must be preserved to detect any
-//     subsequent peer edit during WAL crash recovery.
+//   - committedAttr.Revision <= buf.baseRevision proves the backend state at
+//     buf.baseRevision already includes (or supersedes) this flush commit—either
+//     an intervening local truncate/mutation committed later (<), or Open(O_TRUNC)'s
+//     follow-up GetAttr already observed this flush's committed revision (==).
+//     Preserve buf.baseRevision so any subsequent peer edit is still detected
+//     during WAL crash recovery.
 //   - committedAttr.Revision > buf.baseRevision (with no other direct content
 //     mutation currently in flight on realIno) proves this commit landed AFTER
 //     buf.baseRevision on the backend, so advancing buf.baseRevision to this
 //     commit's revision keeps single-client recovery consistent while still
 //     fencing against any later peer edit.
-//   - Otherwise (missing/equal revision, unverified buf base, or an active
-//     direct content mutation on realIno), clear buf's base revision so the
-//     next WAL sync refreshes from the backend.
+//   - Otherwise (missing revision, unverified buf base, or an active direct
+//     content mutation on realIno), clear buf's base revision so the next WAL
+//     sync refreshes from the backend.
 //
 // Returns true when buf's base revision/size state was updated or cleared.
 func (w *FS) reconcileStaleFlushBaseAttrLocked(realIno uint64, buf *inodeBuf, committedAttr inofs.Attr, hasCommittedAttr bool) bool {
 	if buf.hasBaseRevision && buf.baseRevision > 0 && hasCommittedAttr && committedAttr.Revision > 0 {
-		if committedAttr.Revision < buf.baseRevision {
+		if committedAttr.Revision <= buf.baseRevision {
 			return false
 		}
 		if committedAttr.Revision > buf.baseRevision && !w.hasActiveContentMutLocked(realIno) {
@@ -2993,7 +2995,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 				!w.directMutIntervenedLocked(resolved, directMutSnap{gen: fillSnap.directGen, active: fillSnap.activeMut})
 			if buf, ok := w.inodes[resolved]; ok {
 				flushSuperseded := buf.unknownFlushRevGen != snapUnknownFlushRevGen ||
-					(buf.flushGen != snapBufFlushGen && buf.maxFlushRev >= truncAttr.Revision)
+					(buf.flushGen != snapBufFlushGen && buf.maxFlushRev > truncAttr.Revision)
 				revFresh := gerr == nil &&
 					truncAttr.Ino == resolved &&
 					buf == truncBuf &&
