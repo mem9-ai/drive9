@@ -2151,6 +2151,11 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 			}
 			attr, innerFile, err := w.Inner.Create(innerCtx, resParent, name, mode, flags)
 			if err != nil {
+				if int(flags)&os.O_TRUNC != 0 && int(flags)&os.O_EXCL == 0 {
+					w.mu.Lock()
+					w.recordInodeFlushCommitLocked(0)
+					w.mu.Unlock()
+				}
 				return inofs.Attr{}, nil, err
 			}
 			if int(flags)&os.O_TRUNC != 0 {
@@ -2319,6 +2324,11 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 
 	innerFile, err := w.Inner.Open(ctx, resolved, flags)
 	if err != nil {
+		if int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags) {
+			w.mu.Lock()
+			w.recordInodeFlushCommitLocked(resolved)
+			w.mu.Unlock()
+		}
 		return nil, err
 	}
 	if int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags) {

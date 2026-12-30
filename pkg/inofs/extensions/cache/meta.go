@@ -434,6 +434,19 @@ func (m *metaCache) invalidateAttrLocked(ino uint64) {
 	}
 }
 
+// invalidateAllAttrs clears all cached attributes and advances attrResetGen so
+// concurrent attribute fetches and cached directory embedded attributes cannot
+// serve or install pre-mutation sizes, while preserving inoMaxRev high-water
+// marks for existing inodes.
+func (m *metaCache) invalidateAllAttrs() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.attrResetGen++
+	clear(m.inoAttrMutSeq)
+	clear(m.attrMap)
+	m.attrLRU.Init()
+}
+
 func (m *metaCache) touchParentAttr(parentIno uint64, nlinkDelta int, now time.Time) {
 	if !m.attrEnabled() {
 		return

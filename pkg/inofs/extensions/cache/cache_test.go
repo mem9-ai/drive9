@@ -3988,12 +3988,23 @@ type stagedWriteSegmentsFS struct {
 	onBeforeWriteSegments func(ctx context.Context, ino uint64, segs []inofs.WriteSegment)
 	onBeforeReadAt        func(ctx context.Context, ino uint64, off int64, dstLen int)
 	onAfterCreate         func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr)
+	onAfterCreateErr      func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr) error
 }
 
 func (f *stagedWriteSegmentsFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
 	attr, file, err := f.mem.Create(ctx, parent, name, mode, flags)
-	if err == nil && f.onAfterCreate != nil {
-		f.onAfterCreate(ctx, parent, name, flags, attr)
+	if err == nil {
+		if f.onAfterCreate != nil {
+			f.onAfterCreate(ctx, parent, name, flags, attr)
+		}
+		if f.onAfterCreateErr != nil {
+			if cerr := f.onAfterCreateErr(ctx, parent, name, flags, attr); cerr != nil {
+				if file != nil {
+					_ = file.Release(ctx)
+				}
+				return inofs.Attr{}, nil, cerr
+			}
+		}
 	}
 	return attr, file, err
 }
@@ -5036,6 +5047,94 @@ func TestCacheReadAtDuringInFlightCreateOTruncNeverReturnsTornPrefix(t *testing.
 			})
 		}
 	}
+
+	t.Run("cold_dentry_create_otrunc_lost_reply_invalidates_open_handle_cache", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		lostReplyErr := errors.New("simulated lost reply after server truncate")
+		const fname = "cold_lost_reply.bin"
+
+		backend := &stagedWriteSegmentsFS{
+			BaseFS: inofs.BaseFS{Inner: mem},
+			mem:    mem,
+			onAfterCreateErr: func(_ context.Context, _ uint64, n string, flags uint32, _ inofs.Attr) error {
+				if n == fname && int(flags)&os.O_TRUNC != 0 {
+					return lostReplyErr
+				}
+				return nil
+			},
+		}
+
+		diskDir := t.TempDir()
+		c := New(backend, Config{
+			Exclusive:               true,
+			AttrTTL:                 time.Hour,
+			EntryTTL:                time.Hour,
+			DirTTL:                  time.Hour,
+			DataTTL:                 time.Hour,
+			BlockSize:               blockSize,
+			MaxDataBytes:            4 * 1024 * 1024,
+			DiskCacheDir:            diskDir,
+			DiskCacheMaxBytes:       4 * 1024 * 1024,
+			DiskCacheFreeRatio:      -1,
+			ParallelReadConcurrency: 4,
+			ReadaheadBlocks:         -1,
+		})
+		t.Cleanup(func() { _ = c.Stop(ctx) })
+
+		// 1. Create and seed an 8 KiB file of 'A', keep an open handle, and warm
+		//    attrMap + L1 + L2 for both blocks.
+		attr, fh, err := mem.Create(ctx, inofs.RootIno, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		seedA := bytes.Repeat([]byte{'A'}, 2*blockSize)
+		szA := int64(len(seedA))
+		if _, err := mem.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seedA}}, &szA); err != nil {
+			t.Fatalf("seed WriteSegments: %v", err)
+		}
+
+		openHandle, err := c.Open(ctx, attr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = openHandle.Release(ctx) })
+
+		if gotAttr, err := c.GetAttr(ctx, attr.Ino); err != nil || gotAttr.Size != szA {
+			t.Fatalf("warm GetAttr = (%+v, %v), want Size=%d", gotAttr, err, szA)
+		}
+		warmBuf := make([]byte, 2*blockSize)
+		if n, err := openHandle.ReadAt(ctx, 0, warmBuf); err != nil || n != len(seedA) {
+			t.Fatalf("warm ReadAt = (%d, %v), want %d", n, err, len(seedA))
+		}
+		if !c.data.hasBlock(attr.Ino, 0) || !c.data.hasBlock(attr.Ino, 1) {
+			t.Fatal("expected both blocks cached in L1")
+		}
+		if files := listDiskBlockFiles(t, diskDir); len(files) != 2 {
+			t.Fatalf("expected 2 L2 block files, got %v", files)
+		}
+
+		// 2. Evict/expire the dentry so Create(O_TRUNC) observes existingIno == 0
+		//    while openHandle still has cached attr + L1 + L2 for attr.Ino.
+		c.meta.invalidateDentry(inofs.RootIno, fname)
+
+		// 3. Server commits truncate to 0 inside Create(O_TRUNC), then reply is lost.
+		if _, _, err := c.Create(ctx, inofs.RootIno, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC)); !errors.Is(err, lostReplyErr) {
+			t.Fatalf("Create(O_TRUNC) err = %v, want %v", err, lostReplyErr)
+		}
+
+		// 4. Subsequent ReadAt and GetAttr on the open handle MUST observe the
+		//    truncated 0-byte file, never stale pre-truncate L1/L2 blocks or attr.
+		postBuf := make([]byte, 2*blockSize)
+		if n, err := openHandle.ReadAt(ctx, 0, postBuf); err != nil || n != 0 {
+			t.Fatalf("post-lost-reply ReadAt = (%d, %v), want (0, nil)", n, err)
+		}
+		postAttr, err := c.GetAttr(ctx, attr.Ino)
+		if err != nil || postAttr.Size != 0 {
+			t.Fatalf("post-lost-reply GetAttr = (%+v, %v), want Size=0", postAttr, err)
+		}
+	})
 }
 
 func TestCacheExpiredAttrMaxRevDoesNotAuthorizeStaleL2OrMislabelFetch(t *testing.T) {

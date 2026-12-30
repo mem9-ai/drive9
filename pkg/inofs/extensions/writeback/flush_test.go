@@ -34,9 +34,10 @@ type toctouHookFS struct {
 	onReadDirPage   func(ctx context.Context, ino uint64, cursor string, limit int, callNum int, base func() (inofs.DirPage, error)) (inofs.DirPage, error)
 	onCopyFileRange func(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64, base func() (int64, error)) (int64, error)
 	onWriteAt       func(ctx context.Context, ino uint64, off int64, data []byte, base func() (int, error)) (int, error)
-	onBeforeReadAt  func(ctx context.Context, ino uint64, off int64, dstLen int)
-	onAfterCreate   func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr)
-	pinOnReadLookup atomic.Bool
+	onBeforeReadAt   func(ctx context.Context, ino uint64, off int64, dstLen int)
+	onAfterCreate    func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr)
+	onAfterCreateErr func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr) error
+	pinOnReadLookup  atomic.Bool
 }
 
 var (
@@ -214,13 +215,22 @@ func (h *toctouHookFS) WriteAt(ctx context.Context, ino uint64, off int64, data 
 func (h *toctouHookFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
 	attr, file, err := h.mem.Create(ctx, parent, name, mode, flags)
 	if err == nil {
-		h.recordPinIfRequested(ctx, attr.Ino)
 		h.mu.Lock()
 		fn := h.onAfterCreate
+		errFn := h.onAfterCreateErr
 		h.mu.Unlock()
 		if fn != nil {
 			fn(ctx, parent, name, flags, attr)
 		}
+		if errFn != nil {
+			if cerr := errFn(ctx, parent, name, flags, attr); cerr != nil {
+				if file != nil {
+					_ = file.Release(ctx)
+				}
+				return inofs.Attr{}, nil, cerr
+			}
+		}
+		h.recordPinIfRequested(ctx, attr.Ino)
 	}
 	return attr, file, err
 }
@@ -1537,6 +1547,75 @@ func TestPolicyWriteSyncWriteAtAdvancesFlushGenForMetadataReads(t *testing.T) {
 		}
 		if res.attr.Size != 0 {
 			t.Fatalf("GetAttr returned stale Size=%d after PolicyWriteSync Create(O_TRUNC), want 0", res.attr.Size)
+		}
+	})
+
+	t.Run("create_otrunc_lost_reply_error_retries_overlapping_getattr", func(t *testing.T) {
+		ctx := context.Background()
+		hook, wb := newStack(t, true)
+
+		const name = "sync_create_trunc_lost_reply.log"
+		attr0, f0, err := hook.mem.Create(ctx, inofs.RootIno, name, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("seed create: %v", err)
+		}
+		if _, err := f0.WriteAt(ctx, 0, append(append([]byte{}, seed27...), append27...)); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+		_ = f0.Release(ctx)
+
+		lostReplyErr := errors.New("simulated lost reply after server truncate")
+		staleCaptured := make(chan struct{})
+		truncDone := make(chan struct{})
+		var doneOnce sync.Once
+		unblock := func() { doneOnce.Do(func() { close(truncDone) }) }
+		t.Cleanup(unblock)
+
+		hook.mu.Lock()
+		hook.getAttrCalls[attr0.Ino] = 0
+		hook.onAfterCreateErr = func(_ context.Context, _ uint64, n string, flags uint32, _ inofs.Attr) error {
+			if n == name && int(flags)&os.O_TRUNC != 0 {
+				return lostReplyErr
+			}
+			return nil
+		}
+		hook.onGetAttr = func(ctx context.Context, ino uint64, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+			if ino != attr0.Ino || callNum != 1 {
+				return base()
+			}
+			staleAttr, gerr := base()
+			if gerr != nil {
+				return inofs.Attr{}, gerr
+			}
+			close(staleCaptured)
+			<-truncDone
+			return staleAttr, nil
+		}
+		hook.mu.Unlock()
+
+		type resT struct {
+			attr inofs.Attr
+			err  error
+		}
+		resCh := make(chan resT, 1)
+		go func() {
+			a, gerr := wb.GetAttr(ctx, attr0.Ino)
+			resCh <- resT{attr: a, err: gerr}
+		}()
+
+		<-staleCaptured
+		if _, _, err := wb.Create(ctx, inofs.RootIno, name, 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC)); !errors.Is(err, lostReplyErr) {
+			unblock()
+			t.Fatalf("Create(O_TRUNC) err = %v, want %v", err, lostReplyErr)
+		}
+		unblock()
+
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("GetAttr failed: %v", res.err)
+		}
+		if res.attr.Size != 0 {
+			t.Fatalf("GetAttr returned stale Size=%d after lost-reply Create(O_TRUNC), want 0", res.attr.Size)
 		}
 	})
 }

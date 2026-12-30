@@ -1373,6 +1373,16 @@ func (c *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 				c.meta.invalidateAttr(existingIno)
 				c.data.invalidateInode(existingIno)
 			}
+			// If a truncating Create fails without returning the target inode
+			// (e.g., cold dentry + lost reply after remote SetAttr(size=0)),
+			// we cannot tell which open inode may have been truncated on the
+			// server. Drop cached attrs and L1 blocks before releasing the
+			// active-truncate fence so open handles revalidate against backend.
+			if existingIno == 0 || !c.cfg.Exclusive {
+				c.bumpResetGen()
+				c.meta.invalidateAllAttrs()
+				c.data.resetL1()
+			}
 			c.endTruncCreate(existingIno, 0)
 		}
 		c.cacheGen.Add(1)
