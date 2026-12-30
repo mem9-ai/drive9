@@ -852,6 +852,98 @@ func (w *FS) endContentMutLocked(realIno uint64, tok contentMutToken) bool {
 	return clean
 }
 
+// abortContentMutLocked releases an in-flight content mutation token when the
+// remote operation is proven to have changed no content, size, or revision
+// (e.g. CopyFileRange returning (0, nil) or a no-op Fallocate), leaving
+// buf.contentMutGen, buf.baseRevision, and flushDoneSeq undisturbed.
+func (w *FS) abortContentMutLocked(realIno uint64) {
+	if realIno == 0 {
+		if w.inFlightRecoverMut > 0 {
+			w.inFlightRecoverMut--
+		}
+		return
+	}
+	if c := w.inFlightContentMut[realIno]; c <= 1 {
+		delete(w.inFlightContentMut, realIno)
+	} else {
+		w.inFlightContentMut[realIno] = c - 1
+	}
+}
+
+func isNonMutatingCreateErr(err error) bool {
+	return errors.Is(err, inofs.ErrNotFound) ||
+		errors.Is(err, inofs.ErrExist) ||
+		errors.Is(err, inofs.ErrNotDir) ||
+		errors.Is(err, inofs.ErrIsDir) ||
+		errors.Is(err, inofs.ErrPermission) ||
+		errors.Is(err, inofs.ErrAccess) ||
+		errors.Is(err, inofs.ErrInvalid) ||
+		errors.Is(err, inofs.ErrNameTooLong) ||
+		errors.Is(err, inofs.ErrNoSys) ||
+		errors.Is(err, inofs.ErrNotSup) ||
+		errors.Is(err, inofs.ErrReadOnly)
+}
+
+func (w *FS) fenceAmbiguousCreateTruncateError(
+	ctx context.Context,
+	resParent uint64,
+	name string,
+	mutTok directMutToken,
+	createErr error,
+) {
+	if isNonMutatingCreateErr(createErr) {
+		w.mu.Lock()
+		w.endDirectMutLocked(0, mutTok, nil)
+		w.recordInodeFlushCommitLocked(0)
+		w.mu.Unlock()
+		return
+	}
+
+	// Ambiguous failure (e.g. lost reply after server-side truncation): identify
+	// the target inode by (resParent, name) so we fence its content state without
+	// clearing unrelated inodes' WAL base revisions.
+	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.cfg.commitWaitTimeout())
+	targetAttr, lerr := w.Inner.Lookup(lookupCtx, resParent, name)
+	cancel()
+
+	w.mu.Lock()
+	w.endDirectMutLocked(0, mutTok, nil)
+	w.recordInodeFlushCommitLocked(0)
+	switch {
+	case lerr == nil && targetAttr.Ino > inofs.RootIno:
+		w.recordContentMutLocked(targetAttr.Ino)
+		if buf := w.inodes[targetAttr.Ino]; buf != nil {
+			clearBufBaseAttrLocked(buf)
+		}
+	case lerr != nil && !errors.Is(lerr, inofs.ErrNotFound):
+		// Double-fault fallback: neither Create nor Lookup identified the target.
+		w.recordContentMutLocked(0)
+		for _, buf := range w.inodes {
+			clearBufBaseAttrLocked(buf)
+		}
+	}
+	w.mu.Unlock()
+}
+
+func fallocateLeavesBufUnchanged(mode uint32, off, end int64, buf *inodeBuf, err error) bool {
+	if err != nil {
+		return false
+	}
+	if mode&inofs.FallocPunchHole != 0 {
+		return buf != nil && buf.hasBaseSize && buf.baseSize >= 0 && off >= buf.baseSize
+	}
+	if mode&inofs.FallocZeroRange != 0 {
+		return mode&inofs.FallocKeepSize != 0 && buf != nil && buf.hasBaseSize && buf.baseSize >= 0 && off >= buf.baseSize
+	}
+	// Plain preallocation (neither PUNCH_HOLE nor ZERO_RANGE): FallocKeepSize
+	// never mutates content, size, or revision; without FallocKeepSize it is a
+	// no-op when end <= existing file size.
+	if mode&inofs.FallocKeepSize != 0 {
+		return true
+	}
+	return buf != nil && buf.hasBaseSize && buf.baseSize >= 0 && end <= buf.baseSize
+}
+
 type openAttrFillSnap struct {
 	flushGen  uint64
 	directGen uint64
@@ -2618,10 +2710,7 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 			attr, innerFile, err := w.Inner.Create(innerCtx, resParent, name, mode, flags)
 			if err != nil {
 				if mayTruncExisting {
-					w.mu.Lock()
-					w.endDirectMutLocked(0, mutTok, nil)
-					w.recordInodeFlushCommitLocked(0)
-					w.mu.Unlock()
+					w.fenceAmbiguousCreateTruncateError(ctx, resParent, name, mutTok, err)
 				}
 				return inofs.Attr{}, nil, err
 			}
@@ -3766,11 +3855,15 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 		w.mu.Lock()
 		w.endDirectMutLocked(resolved, mutTok, nil)
-		w.endContentMutLocked(resolved, contentTok)
-		if buf := w.inodes[resolved]; buf != nil {
-			clearBufBaseAttrLocked(buf)
+		if fallocateLeavesBufUnchanged(mode, off, off+length, w.inodes[resolved], err) {
+			w.abortContentMutLocked(resolved)
+		} else {
+			w.endContentMutLocked(resolved, contentTok)
+			if buf := w.inodes[resolved]; buf != nil {
+				clearBufBaseAttrLocked(buf)
+			}
+			w.recordInodeFlushCommitLocked(resolved)
 		}
-		w.recordInodeFlushCommitLocked(resolved)
 		w.mu.Unlock()
 		return err
 	}
@@ -3818,11 +3911,15 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 		w.mu.Lock()
 		w.endDirectMutLocked(resolved, mutTok, nil)
-		w.endContentMutLocked(resolved, contentTok)
-		if buf := w.inodes[resolved]; buf != nil {
-			clearBufBaseAttrLocked(buf)
+		if fallocateLeavesBufUnchanged(mode, off, end, w.inodes[resolved], err) {
+			w.abortContentMutLocked(resolved)
+		} else {
+			w.endContentMutLocked(resolved, contentTok)
+			if buf := w.inodes[resolved]; buf != nil {
+				clearBufBaseAttrLocked(buf)
+			}
+			w.recordInodeFlushCommitLocked(resolved)
 		}
-		w.recordInodeFlushCommitLocked(resolved)
 		w.mu.Unlock()
 		return err
 	}
@@ -3862,11 +3959,15 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 	err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 	w.mu.Lock()
 	w.endDirectMutLocked(resolved, mutTok, nil)
-	w.endContentMutLocked(resolved, contentTok)
-	if buf := w.inodes[resolved]; buf != nil {
-		clearBufBaseAttrLocked(buf)
+	if fallocateLeavesBufUnchanged(mode, off, end, w.inodes[resolved], err) {
+		w.abortContentMutLocked(resolved)
+	} else {
+		w.endContentMutLocked(resolved, contentTok)
+		if buf := w.inodes[resolved]; buf != nil {
+			clearBufBaseAttrLocked(buf)
+		}
+		w.recordInodeFlushCommitLocked(resolved)
 	}
-	w.recordInodeFlushCommitLocked(resolved)
 	w.mu.Unlock()
 	return err
 }
