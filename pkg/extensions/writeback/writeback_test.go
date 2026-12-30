@@ -4,10 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mem9-ai/drive9/internal/testbackend"
@@ -882,5 +890,344 @@ func TestWritebackLiveSpillBelowInlineThreshold(t *testing.T) {
 	}
 	if n, ok := b.Node("/spill"); !ok || !bytes.Equal(n.Data, src) {
 		t.Fatalf("remote mismatch: present=%v size=%d leading zeros=%d", ok, len(n.Data), len(n.Data)-len(bytes.TrimLeft(n.Data, "\x00")))
+	}
+}
+
+func TestWritebackRetryDelay(t *testing.T) {
+	for _, err := range []error{
+		syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.EPIPE, syscall.EHOSTUNREACH,
+		syscall.ENETUNREACH, syscall.ETIMEDOUT, io.EOF, io.ErrUnexpectedEOF,
+		context.DeadlineExceeded, &net.DNSError{Err: "lookup failed"},
+		&url.Error{Op: "PUT", Err: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}},
+	} {
+		if got := writebackRetryDelay(fmt.Errorf("upload: %w", err), 0); got != 200*time.Millisecond {
+			t.Errorf("initial delay for %v = %s", err, got)
+		}
+	}
+	for _, code := range []int{408, 429, 500, 502, 503, 504} {
+		err := fmt.Errorf("upload: %w", &client.StatusError{StatusCode: code})
+		if writebackRetryDelay(err, 200*time.Millisecond) != 400*time.Millisecond || writebackRetryDelay(err, 20*time.Second) != 30*time.Second {
+			t.Errorf("wrong exponential backoff for HTTP %d", code)
+		}
+	}
+	for _, code := range []int{400, 401, 403, 404, 405, 409, 413, 422, 507} {
+		if writebackRetryDelay(&client.StatusError{StatusCode: code}, 0) != 0 {
+			t.Errorf("unexpected retry for HTTP %d", code)
+		}
+	}
+	for _, err := range []error{nil, client.ErrConflict, errCommitPayloadStale, errLayerRolledBack,
+		errors.New("boom"), syscall.EIO, syscall.ENOSPC, shadowReadError("/truncated", io.ErrUnexpectedEOF),
+		&url.Error{Err: context.Canceled},
+		&url.Error{Op: "Put", Err: errors.New("unsupported protocol scheme")},
+		&url.Error{Op: "Put", Err: &os.PathError{Op: "read", Path: "/tmp/spill", Err: syscall.EIO}}} {
+		if writebackRetryDelay(err, 0) != 0 {
+			t.Errorf("unexpected retry for %v", err)
+		}
+	}
+}
+
+func TestCommitQueueRefusedConnectionKeepsReplayableWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ledger, err := staging.NewStaging(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ledger.Close()
+		q := NewCommitQueue(nil, ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+		defer q.DrainAll()
+		var gate sync.Mutex
+		q.PathLock = func(string) func() { gate.Lock(); return gate.Unlock }
+		var attempts atomic.Int32
+		q.BeforeUpload = func(_ context.Context, path string) error {
+			if path == "/other" {
+				return errors.New("permanent")
+			}
+			attempts.Add(1)
+			return &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+		}
+		enqueue := func(path string) {
+			t.Helper()
+			if err := ledger.Shadow.WriteFull(path, []byte("save"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ledger.Pending.Put(path, 4, staging.PendingNew); err != nil {
+				t.Fatal(err)
+			}
+			entry := &CommitEntry{Path: path, Size: 4, Kind: staging.PendingNew}
+			if err := q.Enqueue(attachTestStagingGens(ledger.Shadow, ledger.Pending, entry)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		enqueue("/retry")
+		// Fake time takes us past the old five-attempt limit into capped backoff.
+		<-time.After(60 * time.Second)
+		synctest.Wait()
+		if attempts.Load() != 9 || q.Pending() != 1 || !q.HasPath("/retry") || q.InFlight("/retry") || q.Snapshot().Delayed != 1 {
+			t.Fatalf("after %d attempts: %+v", attempts.Load(), q.Snapshot())
+		}
+		if !gate.TryLock() {
+			t.Fatal("path lock held across backoff")
+		}
+		gate.Unlock()
+		if err := ledger.Journal.Replay(func(frame staging.JournalEntry) {
+			if frame.Op == staging.JournalCommit {
+				t.Errorf("transient failure wrote a commit marker for %s", frame.Path)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if q.PathTerminalFailure("/retry") != nil || !ledger.Shadow.Has("/retry") {
+			t.Fatal("transient error settled the pending image")
+		}
+		if m, ok := ledger.Pending.GetMeta("/retry"); !ok || m.Kind != staging.PendingNew {
+			t.Fatalf("pending image = %+v", m)
+		}
+		enqueue("/other")
+		synctest.Wait()
+		if q.HasPath("/other") || q.PathTerminalFailure("/other") == nil {
+			t.Fatal("unrelated permanent error did not settle immediately on the only worker")
+		}
+		// PendingIndex.UpdateMode bumps PendingIndex.Generation without replacing
+		// the shadow; the parked retry must stay live for the same payload.
+		if err := ledger.Pending.UpdateMode("/retry", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		if err := q.WaitIdle(ctx); !errors.Is(err, context.DeadlineExceeded) || attempts.Load() != 10 {
+			t.Fatalf("drain = %v, attempts = %d, want timeout after one immediate retry", err, attempts.Load())
+		}
+		if q.WaitPathDeadline("/retry", time.Millisecond) {
+			t.Fatal("reported a parked path as idle")
+		}
+		synctest.Wait()
+		before := attempts.Load()
+		enqueue("/retry")
+		synctest.Wait()
+		if q.Pending() != 1 || attempts.Load() != before+1 || q.PathTerminalFailure("/retry") != nil {
+			t.Fatalf("replacement did not supersede the delayed generation: %+v, attempts=%d", q.Snapshot(), attempts.Load())
+		}
+		if err := q.CancelPath("/retry"); err != nil {
+			t.Fatal(err)
+		}
+		before = attempts.Load()
+		<-time.After(time.Minute)
+		if q.Pending() != 0 || q.HasPath("/retry") || attempts.Load() != before {
+			t.Fatal("canceled retry fired again")
+		}
+		enqueue("/stop")
+		synctest.Wait()
+		start := time.Now()
+		q.DrainAll()
+		if time.Since(start) != 0 || q.Pending() != 0 || !ledger.Shadow.Has("/stop") {
+			t.Fatal("shutdown waited for a retry or lost the staged image")
+		}
+	})
+}
+
+func TestUploaderRetryLifecycle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := NewWriteBackUploader(nil, cache, 1)
+		defer u.DrainAll()
+		var attempts atomic.Int32
+		u.BeforeUpload = func(_ context.Context, path string) error {
+			if path == "/other" {
+				return &client.StatusError{StatusCode: 403}
+			}
+			attempts.Add(1)
+			return syscall.ECONNREFUSED
+		}
+		put := func(path string) {
+			t.Helper()
+			if err := cache.Put(path, []byte("save"), 4, staging.PendingNew); err != nil {
+				t.Fatal(err)
+			}
+		}
+		put("/retry")
+		u.Submit("/retry")
+		<-time.After(60 * time.Second)
+		synctest.Wait()
+		if attempts.Load() != 9 || !u.QueuedOrActive("/retry") || u.IsActiveOrInFlight("/retry") {
+			t.Fatalf("after %d attempts: %+v", attempts.Load(), u.Snapshot())
+		}
+		put("/other")
+		u.Submit("/other")
+		synctest.Wait()
+		if u.QueuedOrActive("/other") {
+			t.Fatal("permanent rejection did not settle")
+		}
+		// UpdateMode bumps Generation while preserving PutGen; the parked retry
+		// must keep retrying this payload with the updated mode.
+		if err := cache.UpdateMode("/retry", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := u.UploadSync(context.Background(), "/retry"); !errors.Is(err, syscall.ECONNREFUSED) || attempts.Load() != 10 {
+			t.Fatalf("synchronous retry = %v, attempts = %d", err, attempts.Load())
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		if err := u.WaitIdle(ctx); !errors.Is(err, context.DeadlineExceeded) || attempts.Load() != 11 {
+			t.Fatalf("drain = %v, attempts = %d", err, attempts.Load())
+		}
+		put("/retry") // a new, unsubmitted generation
+		<-time.After(31 * time.Second)
+		synctest.Wait()
+		if u.QueuedOrActive("/retry") || attempts.Load() != 11 || !cache.HasMeta("/retry") {
+			t.Fatal("old timer adopted the replacement image")
+		}
+		u.Submit("/retry")
+		synctest.Wait()
+		if !u.CancelQueued("/retry") || u.QueuedOrActive("/retry") {
+			t.Fatal("could not cancel delayed retry")
+		}
+		u.Submit("/retry")
+		synctest.Wait()
+		before := time.Now()
+		u.DrainAll()
+		if time.Since(before) != 0 || !cache.HasMeta("/retry") || u.QueuedOrActive("/retry") {
+			t.Fatal("stop waited for backoff or lost staging")
+		}
+	})
+}
+
+func TestInteractiveClosedFileRetriesWithoutDrain(t *testing.T) {
+	for _, track := range []string{"ledger", "cache"} {
+		t.Run(track, func(t *testing.T) {
+			backend := testbackend.NewBackend()
+			var puts atomic.Int32
+			landed := make(chan struct{})
+			opts := Options{Policy: PolicyWriteBack, SyncMode: "interactive"}
+			if track == "cache" {
+				c, err := staging.NewWriteBackCache(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts.WriteCache = c
+			}
+			ch, wb := newUploadStack(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					attempt := puts.Add(1)
+					if attempt == 1 {
+						http.Error(w, "outage", http.StatusInternalServerError)
+						return
+					}
+					backend.ServeHTTP(w, r)
+					if attempt == 2 {
+						close(landed)
+					}
+					return
+				}
+				backend.ServeHTTP(w, r)
+			}), opts)
+			defer func() { _ = wb.Stop(context.Background()) }()
+			wb.opts.Client.SetSmallFileThresholdForTests(1 << 20)
+			h := open(t, ch, "/closed")
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := h.Write(ctx, 0, []byte("saved")); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Flush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-landed:
+			case <-ctx.Done():
+				t.Fatalf("no background recovery after %d PUTs", puts.Load())
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n, ok := backend.Node("/closed"); !ok || string(n.Data) != "saved" || puts.Load() != 2 {
+				t.Fatalf("remote = %q, PUT count = %d", n.Data, puts.Load())
+			}
+			if wb.opts.Staging.Pending.HasPending("/closed") || wb.opts.Staging.Shadow.Has("/closed") ||
+				wb.pathTerminalFailure("/closed") != nil || (wb.wbCache != nil && wb.wbCache.HasMeta("/closed")) {
+				t.Fatal("landing did not clean up staging")
+			}
+		})
+	}
+}
+
+func TestBackgroundChmodRetryPreservesDataLanding(t *testing.T) {
+	for _, track := range []string{"ledger", "cache"} {
+		t.Run(track, func(t *testing.T) {
+			var puts, chmods atomic.Int32
+			done := make(chan struct{})
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPut:
+					puts.Add(1)
+					_, _ = w.Write([]byte(`{"revision":8}`))
+				case r.URL.Query().Has("chmod"):
+					if chmods.Add(1) == 1 {
+						http.Error(w, "unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer ts.Close()
+			cl := newTestClient(ts.URL)
+			const path = "/script"
+			if track == "ledger" {
+				ledger, err := staging.NewStaging(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ledger.Close()
+				q := NewCommitQueue(cl, ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+				defer q.DrainAll()
+				q.OnSuccess = func(*CommitEntry, int64) { close(done) }
+				if err := ledger.Shadow.WriteFull(path, []byte("data"), 0); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ledger.Pending.PutWithBaseRevAndMode(path, 4, staging.PendingNew, 0, 0o755, true); err != nil {
+					t.Fatal(err)
+				}
+				entry := &CommitEntry{Path: path, Size: 4, Kind: staging.PendingNew, Mode: 0o755, HasMode: true}
+				if err := q.Enqueue(attachTestStagingGens(ledger.Shadow, ledger.Pending, entry)); err != nil {
+					t.Fatal(err)
+				}
+				waitSignal(t, done, "commit after chmod retry")
+				q.DrainAll()
+				if q.CommitClock() != 1 || ledger.Pending.HasPending(path) || q.PathTerminalFailure(path) != nil {
+					t.Fatal("chmod repeated data publication or left pending state")
+				}
+			} else {
+				cache, err := staging.NewWriteBackCache(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				u := NewWriteBackUploader(cl, cache, 1)
+				defer u.DrainAll()
+				u.OnSuccess = func(meta staging.WriteBackMeta, _ int64, _ StagingGens) {
+					if meta.Kind == staging.PendingChmod {
+						close(done)
+					}
+				}
+				if err := cache.PutWithBaseRevAndMode(path, []byte("data"), 4, staging.PendingNew, 0, 0o755, true); err != nil {
+					t.Fatal(err)
+				}
+				u.Submit(path)
+				waitSignal(t, done, "cache chmod retry")
+				if cache.HasMeta(path) {
+					t.Fatal("chmod marker survived a successful retry")
+				}
+			}
+			if puts.Load() != 1 || chmods.Load() != 2 {
+				t.Fatalf("PUTs=%d chmods=%d, want 1 and 2", puts.Load(), chmods.Load())
+			}
+		})
 	}
 }

@@ -9,11 +9,13 @@ package writeback
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
@@ -136,10 +138,8 @@ func TestPortRecoveryConflictMarksEntryNotSilentRebase(t *testing.T) {
 	}
 }
 
-// v1 TestRecoveryFallbackSurvivesSecondRestart, retargeted to the new
-// terminal-failure policy: an entry whose recovery upload failed with the
-// server down is conflict-marked and preserved (never dropped); a fresh
-// staging of the same image lands once the server answers.
+// Shutting down during a transient outage must leave the original staged
+// image eligible for recovery on the next mount.
 func TestPortRecoverySurvivesSecondRestart(t *testing.T) {
 	const path = "/twice.txt"
 	var down atomic.Bool
@@ -173,51 +173,42 @@ func TestPortRecoverySurvivesSecondRestart(t *testing.T) {
 	if err := wb.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	_ = wb.WaitCommitQueueIdle(context.Background())
-	if got := puts.Load(); got == 0 {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := wb.Drain(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("drain during outage = %v, want deadline exceeded", err)
+	}
+	if err := wb.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if puts.Load() == 0 {
 		t.Fatal("recovery must attempt the upload even with the server down")
 	}
-	attemptsAfterOutage := puts.Load()
-	if _, ok := ledger.Pending.GetMeta(path); !ok {
-		t.Fatal("pending entry must survive the failed restart")
-	}
-
-	// New-design policy (documented in the ledger): a terminal failure at
-	// recovery marks the entry conflicted — preserved for manual recovery,
-	// never silently dropped. The bytes and the metadata survive.
 	meta, ok := ledger.Pending.GetMeta(path)
-	if !ok {
-		t.Fatal("acknowledged entry must survive the failed restart")
-	}
-	if meta.Kind != staging.PendingConflict {
-		t.Fatalf("post-failure kind = %v, want PendingConflict (preserved)", meta.Kind)
+	if !ok || meta.Kind != staging.PendingOverwrite || meta.BaseRev != 1 {
+		t.Fatalf("lost replayable overwrite: %+v", meta)
 	}
 	if data, err := ledger.Shadow.ReadAll(path); err != nil || string(data) != "survive" {
 		t.Fatalf("shadow = %q err=%v, want the preserved bytes", data, err)
 	}
-	// Manual recovery (v1 parity: "re-staging is not conflict
-	// resolution" — a Put onto a conflicted path stays conflicted): the
-	// operator clears the marker and re-stages; the entry then lands once
-	// the server answers.
+
+	before := puts.Load()
 	down.Store(false)
-	ledger.Pending.Remove(path)
-	if err := ledger.Shadow.WriteFull(path, []byte("survive"), 1); err != nil {
+	remount, err := New(wb.opts)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ledger.Pending.PutWithBaseRev(path, 6, staging.PendingOverwrite, 1); err != nil {
+	t.Cleanup(func() { _ = remount.Stop(context.Background()) })
+	ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := remount.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := wb.Start(context.Background()); err != nil {
+	if err := remount.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := wb.WaitCommitQueueIdle(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if got := puts.Load(); got <= attemptsAfterOutage {
-		t.Fatal("re-staged entry must land once the server answers")
-	}
-	if _, ok := ledger.Pending.GetMeta(path); ok {
-		t.Fatal("landed entry must clear")
+	if puts.Load() != before+1 || ledger.Pending.HasPending(path) || ledger.Shadow.Has(path) {
+		t.Fatal("remount did not upload and settle the original image exactly once")
 	}
 }
 

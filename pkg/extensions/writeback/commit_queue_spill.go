@@ -46,5 +46,5 @@ func (cq *CommitQueue) readSmallSpillPayload(entry *CommitEntry) ([]byte, error)
 	}
 	data := make([]byte, size)
 	_, err = io.ReadFull(fd, data)
-	return data, err
+	return data, shadowReadError(entry.Path, err)
 }

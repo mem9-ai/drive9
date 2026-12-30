@@ -629,14 +629,7 @@ func (w *FS) streamFlushBatch(
 		w.syncBufAccountingLocked(buf)
 		keepStreaming = buf.streamReady && w.inodes[realIno] == buf
 	}
-	w.mu.Unlock()
-
-	// Release snapshot spill refs before bumping counters so callers observing
-	// StreamingStats see reclaimed spill disk quota immediately.
-	releaseRefs()
-	if w.spill != nil {
-		w.spill.clearFlushError()
-	}
+	w.finishFlushLocked(releaseRefs)
 	if stageToRemove != "" && w.stage != nil {
 		w.stage.RemoveFile(stageToRemove)
 	}

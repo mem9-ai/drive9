@@ -4,13 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	randv2 "math/rand/v2"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
@@ -185,20 +182,6 @@ func isExtentTransientRetryable(err error) bool {
 		me.Code == client.V2MetaErrCodeSchemaConverging
 }
 
-func isTransientHTTPStatus(code int) bool {
-	switch code {
-	case http.StatusRequestTimeout,
-		http.StatusTooManyRequests,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
-	}
-}
-
 func hasTransientS3XMLCode(msg string) bool {
 	start := strings.Index(msg, "<Code>")
 	if start < 0 {
@@ -247,7 +230,7 @@ func classifyPresignedPutStatusErr(err error) (matched bool, retryable bool) {
 	if convErr != nil {
 		return false, false
 	}
-	return true, isTransientHTTPStatus(code)
+	return true, client.IsTransientHTTPStatus(code)
 }
 
 func isTransientHTTP2Error(err error) bool {
@@ -279,7 +262,7 @@ func isTransientWriteRetryable(ctx context.Context, err error) bool {
 	}
 	var me *client.V2MetaError
 	if errors.As(err, &me) {
-		return isTransientHTTPStatus(me.StatusCode) || me.Code == client.V2MetaErrCodeTimeout
+		return client.IsTransientWriteError(me)
 	}
 	if isTransientS3XMLError(err) {
 		return true
@@ -287,16 +270,7 @@ func isTransientWriteRetryable(ctx context.Context, err error) bool {
 	if matched, retryable := classifyPresignedPutStatusErr(err); matched {
 		return retryable
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) {
-		return true
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return true
-	}
-	return isTransientHTTP2Error(err)
+	return client.IsTransientWriteError(err) || isTransientHTTP2Error(err)
 }
 
 func isPresignExpiredErr(err error) bool {

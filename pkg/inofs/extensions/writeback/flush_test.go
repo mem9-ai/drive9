@@ -3,13 +3,20 @@ package writeback
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
+	"net/url"
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 	"github.com/mem9-ai/drive9/pkg/inofs/extensions/cache"
 )
@@ -22,21 +29,21 @@ type toctouHookFS struct {
 	inofs.BaseFS
 	mem *inofs.MemFS
 
-	mu              sync.Mutex
-	pins            map[uint64]int
-	getAttrCalls    map[uint64]int
-	lookupCalls     int
-	readDirCalls    int
-	readDirPgCalls  int
-	onGetAttr       func(ctx context.Context, ino uint64, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error)
-	onLookup        func(ctx context.Context, parent uint64, name string, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error)
-	onReadDir       func(ctx context.Context, ino uint64, callNum int, base func() ([]inofs.DirEntry, error)) ([]inofs.DirEntry, error)
-	onReadDirPage   func(ctx context.Context, ino uint64, cursor string, limit int, callNum int, base func() (inofs.DirPage, error)) (inofs.DirPage, error)
-	onCopyFileRange func(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64, base func() (int64, error)) (int64, error)
-	onSetAttr       func(ctx context.Context, ino uint64, req inofs.SetAttrRequest, base func() (inofs.Attr, error)) (inofs.Attr, error)
-	onFallocate     func(ctx context.Context, ino uint64, off, length int64, mode uint32, base func() error) error
-	onWriteAt       func(ctx context.Context, ino uint64, off int64, data []byte, base func() (int, error)) (int, error)
-	onWriteSegments func(ctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64, base func() (inofs.Attr, error)) (inofs.Attr, error)
+	mu               sync.Mutex
+	pins             map[uint64]int
+	getAttrCalls     map[uint64]int
+	lookupCalls      int
+	readDirCalls     int
+	readDirPgCalls   int
+	onGetAttr        func(ctx context.Context, ino uint64, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error)
+	onLookup         func(ctx context.Context, parent uint64, name string, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error)
+	onReadDir        func(ctx context.Context, ino uint64, callNum int, base func() ([]inofs.DirEntry, error)) ([]inofs.DirEntry, error)
+	onReadDirPage    func(ctx context.Context, ino uint64, cursor string, limit int, callNum int, base func() (inofs.DirPage, error)) (inofs.DirPage, error)
+	onCopyFileRange  func(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64, base func() (int64, error)) (int64, error)
+	onSetAttr        func(ctx context.Context, ino uint64, req inofs.SetAttrRequest, base func() (inofs.Attr, error)) (inofs.Attr, error)
+	onFallocate      func(ctx context.Context, ino uint64, off, length int64, mode uint32, base func() error) error
+	onWriteAt        func(ctx context.Context, ino uint64, off int64, data []byte, base func() (int, error)) (int, error)
+	onWriteSegments  func(ctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64, base func() (inofs.Attr, error)) (inofs.Attr, error)
 	onBeforeReadAt   func(ctx context.Context, ino uint64, off int64, dstLen int)
 	onAfterCreate    func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr)
 	onAfterCreateErr func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr) error
@@ -2165,4 +2172,183 @@ func TestWritebackCleanReadDelegatingToCacheNeverMixesVersions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTransientCommitErrors(t *testing.T) {
+	for _, err := range []error{
+		syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.EPIPE, syscall.EHOSTUNREACH,
+		syscall.ENETUNREACH, syscall.ETIMEDOUT, &net.DNSError{Err: "unreachable"},
+		&url.Error{Op: "POST", Err: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}},
+		&client.V2MetaError{StatusCode: 429}, &client.V2MetaError{StatusCode: 500},
+		&client.V2MetaError{StatusCode: 503}, inofs.ErrAgain, inofs.ErrConflictRevision,
+	} {
+		if !isTransientCommitErr(err) {
+			t.Errorf("expected transient commit error: %v", err)
+		}
+	}
+	for _, err := range []error{context.Canceled, inofs.ErrNoSpace, syscall.ENOSPC, &client.V2MetaError{StatusCode: 507}, inofs.ErrAccess} {
+		if isTransientCommitErr(err) {
+			t.Errorf("unexpected retry for %v", err)
+		}
+	}
+}
+
+type outageFS struct{ *spyFS }
+
+func (s *outageFS) Unlink(ctx context.Context, parent uint64, name string) error {
+	if err := s.maybeBlock(ctx); err != nil {
+		return err
+	}
+	return s.spyFS.Unlink(ctx, parent, name)
+}
+
+func TestBackgroundFlushRecoversAfterConnectionRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		spy := &outageFS{newSpyFS()}
+		spy.failNext = &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		counters := perf.NewCounters(true)
+		wb, err := New(spy, Config{
+			Policy: PolicyWriteBack, SyncMode: SyncInteractive, Exclusive: true,
+			CacheDir: t.TempDir(), WriteCacheFreeRatio: -1, SpillThresholdBytes: 32,
+			StreamingChunkBytes: -1, Perf: counters,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := wb.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = wb.Stop(ctx) }()
+
+		createMaterializedFile(t, spy.mem, inofs.RootIno, "unlink", nil)
+		if err := wb.Unlink(ctx, inofs.RootIno, "unlink"); err != nil {
+			t.Fatal(err)
+		}
+		files := map[string][]byte{
+			"dirty": []byte("buffered"), "spill": bytes.Repeat([]byte("spill"), 32),
+			"inline": []byte("new"), "deferred": bytes.Repeat([]byte("create"), 32),
+		}
+		for name, data := range files {
+			var f inofs.File
+			if name == "dirty" || name == "spill" {
+				a := createMaterializedFile(t, spy.mem, inofs.RootIno, name, nil)
+				f, err = wb.Open(ctx, a.Ino, uint32(os.O_RDWR))
+			} else {
+				var a inofs.Attr
+				a, f, err = wb.Create(ctx, inofs.RootIno, name, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+				if err == nil && !IsTempIno(a.Ino) {
+					t.Fatalf("%s was not deferred", name)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := f.WriteAt(ctx, 0, data); err != nil || n != len(data) {
+				t.Fatalf("write %s = %d, %v", name, n, err)
+			}
+			if err := f.Flush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Advance the fake clock through many failed background flushes.
+		<-time.After(9 * time.Second)
+		synctest.Wait()
+		snap := wb.PendingSnapshot()
+		if len(snap.Inodes) != 2 || len(snap.Dentries) != 3 || wb.SpilledBytes() == 0 || wb.StagedCount() == 0 {
+			t.Fatalf("lost pending work during outage: %+v, spill=%d staged=%d", snap, wb.SpilledBytes(), wb.StagedCount())
+		}
+		raw, _ := counters.SnapshotJSON()
+		var stats struct{ Counters map[string]uint64 }
+		if err := json.Unmarshal(raw, &stats); err != nil {
+			t.Fatal(err)
+		}
+		if stats.Counters["commit_retry"] < 10 || stats.Counters["commit_failure"] != 0 {
+			t.Fatalf("unexpected counters during outage: %v", stats.Counters)
+		}
+
+		// A waiter arriving just before recovery must survive a refused flush.
+		waiter := make(chan error, 1)
+		go func() {
+			waiter <- wb.spill.reserveCtx(ctx, wb.spill.maxBytes, true, nil)
+		}()
+		synctest.Wait()
+		wb.wakeWorkers()
+		synctest.Wait()
+		if !wb.spill.HasWaiters() {
+			t.Fatal("transient flush error failed the spill waiter")
+		}
+
+		spy.mu.Lock()
+		spy.failNext = nil
+		spy.mu.Unlock()
+		// Include the capped async-unlink backoff. No Drain or foreground
+		// operation prompts the retries.
+		<-time.After(6 * time.Second)
+		synctest.Wait()
+		select {
+		case err := <-waiter:
+			if err != nil {
+				t.Fatal(err)
+			}
+			wb.spill.releaseBytes(wb.spill.maxBytes)
+		default:
+			t.Fatal("spill waiter did not resume")
+		}
+		if snap := wb.PendingSnapshot(); len(snap.Inodes)+len(snap.Dentries) != 0 || wb.StagedCount() != 0 || wb.SpilledBytes() != 0 {
+			t.Fatalf("pending after recovery: %+v, spill=%d staged=%d", snap, wb.SpilledBytes(), wb.StagedCount())
+		}
+		if _, err := spy.mem.Lookup(ctx, inofs.RootIno, "unlink"); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("unlink after recovery: %v", err)
+		}
+		for name, want := range files {
+			a, err := spy.mem.Lookup(ctx, inofs.RootIno, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := spy.mem.BatchRead(ctx, []uint64{a.Ino})
+			if err != nil || !bytes.Equal(got[a.Ino], want) {
+				t.Errorf("recovered %s = %q, %v, want %q", name, got[a.Ino], err, want)
+			}
+		}
+	})
+}
+
+func TestDrainWaitsForBackgroundSpillRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wb, err := New(newSpyFS(), Config{Policy: PolicyWriteBack, CacheDir: t.TempDir(), WriteCacheFreeRatio: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		defer func() { _ = wb.Stop(ctx) }()
+		if err := wb.spill.tryReserve(1024); err != nil {
+			t.Fatal(err)
+		}
+		// The background RPC has succeeded and removed the dirty inode.
+		// Hold its final reference until after Drain observes the empty list.
+		release := make(chan struct{})
+		go func() {
+			wb.mu.Lock()
+			wb.finishFlushLocked(func() {
+				<-release
+				wb.spill.releaseBytes(1024)
+			})
+		}()
+		synctest.Wait()
+		done := make(chan error, 1)
+		go func() { done <- wb.Drain(ctx) }()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Error("Drain returned before spill cleanup")
+		}
+		close(release)
+		if err := <-done; err != nil || wb.SpilledBytes() != 0 {
+			t.Fatalf("drain = %v, spilled bytes = %d", err, wb.SpilledBytes())
+		}
+	})
 }

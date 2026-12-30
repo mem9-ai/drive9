@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"log"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
 
 // maxCommitQueuePending bounds queued entries before Enqueue backpressures.
@@ -18,6 +18,18 @@ const maxCommitQueuePending = 500
 
 // uploadTimeout bounds one queued upload.
 const uploadTimeout = 60 * time.Second
+
+// writebackRetryDelay returns zero for terminal failures. Only background
+// workers retry. Synchronous callers retain their own cancellation policy.
+func writebackRetryDelay(err error, previous time.Duration) time.Duration {
+	if errors.Is(err, errCommitPayloadStale) || errors.Is(err, errLayerRolledBack) || !client.IsTransientWriteError(err) {
+		return 0
+	}
+	if previous == 0 {
+		return 200 * time.Millisecond
+	}
+	return min(2*previous, 30*time.Second)
+}
 
 // probeDeadline bounds the detached existence probe at open (v1's
 // interrupt-safe mutations carried their own deadline once detached from

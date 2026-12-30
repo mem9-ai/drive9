@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
@@ -465,18 +465,12 @@ func isTransientCommitErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, inofs.ErrAgain) ||
+	return errors.Is(err, inofs.ErrAgain) ||
 		errors.Is(err, inofs.ErrBusy) ||
 		errors.Is(err, inofs.ErrConflictRevision) ||
 		errors.Is(err, inofs.ErrLayoutConflict) ||
 		errors.Is(err, inofs.ErrDeadlock) ||
-		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, io.EOF) {
-		return true
-	}
-	var netErr interface{ Timeout() bool }
-	return errors.As(err, &netErr) && netErr.Timeout()
+		client.IsTransientWriteError(err)
 }
 
 func (w *FS) recordCommitErr(err error) {
@@ -879,6 +873,19 @@ func withWriteCASOpts(ctx context.Context, idem string, mtime *time.Time) contex
 	return inofs.WithWriteCAS(ctx, opts)
 }
 
+// finishFlushLocked publishes a successful flush and drops the snapshot's
+// spill references outside w.mu. Register the cleanup before exposing a clean
+// inode so a concurrent Drain cannot return while the files are still charged.
+func (w *FS) finishFlushLocked(releaseRefs func()) {
+	if w.spill != nil {
+		w.spill.releasing.Add(1)
+		defer w.spill.releasing.Done()
+	}
+	w.mu.Unlock()
+	releaseRefs()
+	w.spill.clearFlushError()
+}
+
 func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) error {
 	w.mu.Lock()
 	if w.unlinkedInos[realIno] || !buf.hasPendingFlush() {
@@ -1164,14 +1171,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 		w.syncBufAccountingLocked(buf)
 	}
-	w.mu.Unlock()
-
-	// Release snapshot spill refs BEFORE returning so spill files are unlinked
-	// and SpilledBytes() reflects 0 immediately upon flush completion.
-	releaseRefs()
-	if w.spill != nil {
-		w.spill.clearFlushError()
-	}
+	w.finishFlushLocked(releaseRefs)
 	if stageToRemove != "" && w.stage != nil {
 		w.stage.RemoveFile(stageToRemove)
 	}
@@ -1296,6 +1296,10 @@ func (w *FS) Drain(ctx context.Context) error {
 		}
 		w.mu.Lock()
 		remaining := w.pendingCountLocked()
+		if remaining == 0 && w.spill != nil {
+			// Serialize Wait with Add. Cleanup itself never reacquires w.mu.
+			w.spill.releasing.Wait()
+		}
 		w.mu.Unlock()
 		if remaining == 0 {
 			break

@@ -1499,8 +1499,7 @@ func TestCommitQueueAutoResolveLWWSecond409Fallback(t *testing.T) {
 	}
 }
 
-// Test axis 4: Non-conflict errors (500) still follow existing retry + terminal failure.
-func TestCommitQueueNonConflictErrorUnchanged(t *testing.T) {
+func TestCommitQueuePermanentRejectionLogsTerminalFailure(t *testing.T) {
 	var logBuf bytes.Buffer
 	oldWriter := log.Writer()
 	oldFlags := log.Flags()
@@ -1514,7 +1513,7 @@ func TestCommitQueueNonConflictErrorUnchanged(t *testing.T) {
 	var calls int
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		http.Error(w, `{"error":"internal"}`, http.StatusInternalServerError)
+		http.Error(w, `{"error":"invalid write"}`, http.StatusBadRequest)
 	}))
 	defer ts.Close()
 
@@ -1529,10 +1528,10 @@ func TestCommitQueueNonConflictErrorUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := shadow.WriteFull("/500.txt", []byte("data"), 5); err != nil {
+	if err := shadow.WriteFull("/400.txt", []byte("data"), 5); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pending.PutWithBaseRev("/500.txt", 4, staging.PendingOverwrite, 5); err != nil {
+	if _, err := pending.PutWithBaseRev("/400.txt", 4, staging.PendingOverwrite, 5); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1540,24 +1539,28 @@ func TestCommitQueueNonConflictErrorUnchanged(t *testing.T) {
 	perf := newEnabledPerfForTests()
 	cq.SetPerfCounters(perf)
 	if err := cq.Enqueue(&CommitEntry{
-		Path:    "/500.txt",
+		Path:    "/400.txt",
 		BaseRev: 5,
 		Size:    4,
 		Kind:    staging.PendingOverwrite,
 	}); err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := cq.WaitIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
 	cq.DrainAll()
 
-	// 500 errors should retry (maxRetries=5), not trigger auto-resolve.
-	if calls != 5 {
-		t.Fatalf("500 error should retry 5 times, got %d calls", calls)
+	if calls != 1 {
+		t.Fatalf("400 should fail immediately, got %d calls", calls)
 	}
 	// Terminal failure: staging.PendingConflict marker.
-	if !pending.HasPending("/500.txt") {
-		t.Fatal("pending entry should be preserved after 500 terminal failure")
+	if !pending.HasPending("/400.txt") {
+		t.Fatal("pending entry should be preserved after 400 terminal failure")
 	}
-	meta, ok := pending.GetMeta("/500.txt")
+	meta, ok := pending.GetMeta("/400.txt")
 	if !ok || meta.Kind != staging.PendingConflict {
 		t.Fatalf("pending entry should be staging.PendingConflict, got kind=%v ok=%v", meta.Kind, ok)
 	}
@@ -1566,21 +1569,19 @@ func TestCommitQueueNonConflictErrorUnchanged(t *testing.T) {
 	for _, want := range []string{
 		"drive9: error",
 		"event=commit_terminal_failure",
-		"path=/500.txt",
+		"path=/400.txt",
 	} {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("terminal failure log missing %q:\n%s", want, logged)
 		}
 	}
-	if strings.Count(logged, "drive9: error event=commit_terminal_failure path=/500.txt reason=upload_failure") != 1 {
-		t.Fatalf("want exactly one alertable upload_failure line for /500.txt, got:\n%s", logged)
-	}
-	for _, line := range strings.Split(logged, "\n") {
-		if strings.Contains(line, "upload attempt") && strings.Contains(line, "drive9: error") {
-			t.Fatalf("retry attempts must not be logged as drive9: error: %s", line)
-		}
+	if strings.Count(logged, "drive9: error event=commit_terminal_failure path=/400.txt reason=upload_failure") != 1 {
+		t.Fatalf("want exactly one alertable upload_failure line for /400.txt, got:\n%s", logged)
 	}
 	snap := perf.snapshot()
+	if got := snap.Counters["commit_retry"]; got != 0 {
+		t.Fatalf("commit_retry = %d, want 0", got)
+	}
 	if got := snap.Counters["commit_terminal_failure"]; got != 1 {
 		t.Fatalf("commit_terminal_failure = %d, want 1", got)
 	}

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/tagutil"
@@ -156,6 +157,71 @@ func (e *StatusError) Error() string {
 
 func (e *StatusError) Is(target error) bool {
 	return target == ErrConflict && e.StatusCode == http.StatusConflict
+}
+
+// IsTransientHTTPStatus reports responses for which a write can be retried
+// after backoff. In particular, storage quota failures (507) are permanent.
+func IsTransientHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTransientWriteError recognizes retryable API, metadata and object-store
+// failures. Callers must check their own lifetime before retrying an RPC timeout.
+func IsTransientWriteError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrConflict) {
+		return false
+	}
+	var status *StatusError
+	if errors.As(err, &status) {
+		return IsTransientHTTPStatus(status.StatusCode)
+	}
+	var meta *V2MetaError
+	if errors.As(err, &meta) {
+		return IsTransientHTTPStatus(meta.StatusCode) || meta.Code == V2MetaErrCodeTimeout
+	}
+	var put *presignedPutStatusError
+	if errors.As(err, &put) {
+		return IsTransientHTTPStatus(put.Status)
+	}
+	// *url.Error implements net.Error even when wrapping local body-read or
+	// scheme/TLS errors; classify its underlying error instead.
+	var uerr *url.Error
+	if errors.As(err, &uerr) && uerr.Err != nil {
+		return IsTransientWriteError(uerr.Err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.ECONNREFUSED, syscall.ECONNRESET, syscall.ECONNABORTED, syscall.EPIPE,
+			syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.ETIMEDOUT:
+			return true
+		default:
+			return false
+		}
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
 }
 
 // IsNotFound reports whether err is an HTTP 404 StatusError.

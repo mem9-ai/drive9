@@ -10,9 +10,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
-
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
 
 const (
@@ -323,26 +322,30 @@ func (cq *CommitQueue) landedCommit(path string) pathCommitLandmark {
 // so the payload base now predates the landed revision. In both cases the
 // bytes are newer than the watermark, so CAS should overwrite that revision
 // instead of being fenced as a stale #876 checkpoint snapshot.
-func (cq *CommitQueue) maybeRebaseGrownPayloadOntoWatermark(ctx context.Context, entry *CommitEntry, watermark int64) bool {
+func (cq *CommitQueue) maybeRebaseGrownPayloadOntoWatermark(ctx context.Context, entry *CommitEntry, watermark int64) (bool, error) {
 	if cq == nil || entry == nil || watermark <= 0 {
-		return false
+		return false, nil
 	}
 	payloadBase := entry.payloadBaseRevision
 	if payloadBase() >= watermark {
-		return false
+		return false, nil
 	}
 	landed := cq.landedCommit(entry.Path)
 	if landed.rev != watermark {
-		return false
+		return false, nil
 	}
 	if !entryCanRebaseOntoLandedParent(entry, landed) {
-		return false
+		return false, nil
 	}
 	rev, size, body, err := cq.readRemoteSnapshot(ctx, entry.Path)
-	if err != nil {
-		return false
+	// A failed RPC cannot disprove that the remote image is our parent.
+	if client.IsTransientWriteError(err) {
+		return false, err
 	}
-	return cq.maybeRebaseGrownPayloadAgainstRemote(entry, rev, size, body)
+	if err != nil {
+		return false, nil
+	}
+	return cq.maybeRebaseGrownPayloadAgainstRemote(entry, rev, size, body), nil
 }
 
 func (cq *CommitQueue) readRemoteSnapshot(parent context.Context, path string) (rev, size int64, body []byte, err error) {
@@ -581,5 +584,7 @@ func (cq *CommitQueue) finishResolveFailure(ctx context.Context, entry *CommitEn
 		cq.removeFromQueue(entry)
 		return
 	}
-	cq.onCommitTerminalFailure(entry, err)
+	if !cq.retryCommit(entry, err) {
+		cq.onCommitTerminalFailure(entry, err)
+	}
 }

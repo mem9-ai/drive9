@@ -5,16 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
-
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 	"github.com/mem9-ai/drive9/pkg/mountpath"
 )
 
@@ -108,7 +107,9 @@ type CommitEntry struct {
 	liveLineageProof             bool
 	liveAncestors                []string // immutable, process-local snapshot ancestry
 	dispatched                   bool
-	settled                      bool // under cq.mu, upload and post-upload metadata landed
+	retryDelay                   time.Duration
+	modeRetryRev                 *int64 // data landed, resume at chmod without replaying the PUT
+	settled                      bool   // under cq.mu, upload and post-upload metadata landed
 	canceled                     bool
 	cancelCommit                 context.CancelFunc
 	cancelUpload                 context.CancelFunc
@@ -522,22 +523,36 @@ func (cq *CommitQueue) Enqueue(entry *CommitEntry) error {
 	cq.queue = append(cq.queue, entry)
 	cq.addQueuedLocked(entry)
 	cq.coalesceDirectParentQueuedLocked(entry)
+	// Recheck a sleeping predecessor's generation now. A replacement must
+	// not sit behind up to 30 seconds of backoff for a stale image.
+	for prior := range cq.queuedByPath[entry.Path] {
+		if prior.dispatched && cq.isDelayedLocked(prior) {
+			cq.dispatchDelayedLocked(prior)
+		}
+	}
 	if cq.perf != nil {
 		cq.perf.commitEnqueue.add(1)
 	}
 
 	if cq.shouldDelayZeroTruncateLocked(entry) {
-		cq.delayZeroTruncateLocked(entry)
+		cq.delayLocked(entry, cq.zeroTruncateDelay)
 		return nil
 	}
-	entry.dispatched = true
-
-	// Send to workers while holding the lock. The channel buffer is always
-	// > maxPending, so this will not block as long as the backpressure
-	// check above holds. Holding the lock prevents DrainAll from closing
-	// workCh between our check and the send.
-	cq.workCh <- entry
+	cq.dispatchLocked(entry)
 	return nil
+}
+
+// Dispatch under mu to serialize with shutdown. Canceled work can still be
+// buffered in workCh after it stops counting toward maxPending. In that case
+// use the existing parked list instead of blocking the workers behind mu.
+func (cq *CommitQueue) dispatchLocked(entry *CommitEntry) {
+	entry.dispatched = true
+	select {
+	case cq.workCh <- entry:
+	default:
+		cq.parked = append(cq.parked, entry)
+		cq.notifyParkedLocked()
+	}
 }
 
 // Pending returns the number of pending commits.
@@ -608,11 +623,12 @@ func (cq *CommitQueue) WaitIdle(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
+	// Wake once per drain. Polling must not defeat subsequent backoff.
+	cq.mu.Lock()
+	cq.forceAllDelayedLocked()
+	cq.mu.Unlock()
 	for {
-		cq.mu.Lock()
-		cq.forceAllDelayedLocked()
-		snap := cq.snapshotLocked()
-		cq.mu.Unlock()
+		snap := cq.Snapshot()
 		if snap.Pending == 0 && snap.InFlight == 0 && snap.Delayed == 0 {
 			return nil
 		}
@@ -684,6 +700,13 @@ func (cq *CommitQueue) DrainAll() {
 		cq.wg.Wait()
 		return
 	}
+	// Stop parked retries without touching the recovery journal. Only
+	// never-dispatched (coalesced truncate) entries still need a first try.
+	for entry := range cq.delayed {
+		if entry.dispatched {
+			cq.removeFromQueueLocked(entry)
+		}
+	}
 	cq.forceAllDelayedLocked()
 	cq.stopped = true
 	// Close workCh under the lock so no concurrent Enqueue can send after close.
@@ -718,16 +741,10 @@ func (cq *CommitQueue) RecoverPending() {
 // completes (including post-commit cleanup). This prevents namespace
 // operations from racing with background commits.
 func (cq *CommitQueue) WaitPath(path string) {
-	for {
-		cq.mu.Lock()
-		cq.forceDelayedPathLocked(path)
-		_, inflight := cq.inFlight[path]
-		queued := cq.hasQueuedPathLocked(path)
-		immediate := cq.hasImmediatePathLocked(path)
-		cq.mu.Unlock()
-		if !inflight && !queued && !immediate {
-			return
-		}
+	cq.mu.Lock()
+	cq.forceDelayedPathLocked(path, true)
+	cq.mu.Unlock()
+	for cq.HasPath(path) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
@@ -737,7 +754,9 @@ func (cq *CommitQueue) WaitPath(path string) {
 // Callers should use this in a loop with their own deadline to bound wait time.
 func (cq *CommitQueue) WaitPathTimeout(path string, pollInterval time.Duration) bool {
 	cq.mu.Lock()
-	cq.forceDelayedPathLocked(path)
+	// Repeated polling must not bypass retry backoff. Only flush an
+	// initial coalesced truncate here.
+	cq.forceDelayedPathLocked(path, false)
 	_, inflight := cq.inFlight[path]
 	queued := cq.hasQueuedPathLocked(path)
 	immediate := cq.hasImmediatePathLocked(path)
@@ -763,7 +782,10 @@ func (cq *CommitQueue) WaitPathDeadline(path string, timeout time.Duration) bool
 // timeout, and returns false if path remains busy when either expires.
 func (cq *CommitQueue) WaitPathContext(ctx context.Context, path string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
-	for !cq.WaitPathTimeout(path, 0) {
+	cq.mu.Lock()
+	cq.forceDelayedPathLocked(path, true)
+	cq.mu.Unlock()
+	for cq.HasPath(path) {
 		if !time.Now().Before(deadline) || (ctx != nil && ctx.Err() != nil) {
 			return false
 		}
@@ -903,9 +925,11 @@ func (cq *CommitQueue) HasUncanceledPath(path string) bool {
 // WaitPrefix blocks until all in-flight or queued commits under the given
 // prefix complete. Used by Rename to wait for descendant commits.
 func (cq *CommitQueue) WaitPrefix(prefix string) {
+	cq.mu.Lock()
+	cq.forceDelayedPrefixLocked(prefix)
+	cq.mu.Unlock()
 	for {
 		cq.mu.Lock()
-		cq.forceDelayedPrefixLocked(prefix)
 		found := false
 		for p := range cq.inFlight {
 			if strings.HasPrefix(p, prefix) {
@@ -938,9 +962,11 @@ func (cq *CommitQueue) WaitPrefix(prefix string) {
 // indefinitely if the commit queue is stuck or slow.
 func (cq *CommitQueue) WaitPrefixTimeout(prefix string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
+	cq.mu.Lock()
+	cq.forceDelayedPrefixLocked(prefix)
+	cq.mu.Unlock()
 	for {
 		cq.mu.Lock()
-		cq.forceDelayedPrefixLocked(prefix)
 		found := false
 		for p := range cq.inFlight {
 			if strings.HasPrefix(p, prefix) {
@@ -1101,7 +1127,7 @@ func (cq *CommitQueue) CancelEntryInFlight(entry *CommitEntry) {
 	cq.mu.Lock()
 	entry.canceled = true
 	cancel := entry.cancelCommit
-	if cancel == nil {
+	if cancel == nil || cq.isDelayedLocked(entry) {
 		// Not picked up by a worker yet: retire it from EVERY waitable
 		// set — the queue slice, the immediate set, and the queuedByPath
 		// index (WaitPath/WaitPathDeadline consult the index; leaving the
@@ -1539,17 +1565,6 @@ func batchWriteResultError(result client.BatchWriteResult) error {
 	return &client.StatusError{StatusCode: result.Status, Message: result.Error}
 }
 
-func sleepWithCancel(ctx context.Context, delay time.Duration) bool {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
 func committedRevisionForExpectedRevision(expectedRevision, committedRev int64) int64 {
 	if committedRev > 0 {
 		return committedRev
@@ -1602,31 +1617,28 @@ func (cq *CommitQueue) isDelayedLocked(entry *CommitEntry) bool {
 	return cq.delayed[entry] != nil
 }
 
-func (cq *CommitQueue) delayZeroTruncateLocked(entry *CommitEntry) {
+func (cq *CommitQueue) delayLocked(entry *CommitEntry, delay time.Duration) {
 	if cq.delayed == nil {
 		cq.delayed = make(map[*CommitEntry]*time.Timer)
 	}
-	delay := cq.zeroTruncateDelay
-	cq.delayed[entry] = time.AfterFunc(delay, func() {
-		cq.dispatchDelayed(entry)
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		cq.mu.Lock()
+		defer cq.mu.Unlock()
+		// Stop can race a callback already waiting for mu. Never dispatch a
+		// later retry for the same entry on the old timer's behalf.
+		if cq.delayed[entry] == timer {
+			cq.dispatchDelayedLocked(entry)
+		}
 	})
+	cq.delayed[entry] = timer
 }
 
-func (cq *CommitQueue) dispatchDelayed(entry *CommitEntry) {
-	if cq == nil || entry == nil {
-		return
+func (cq *CommitQueue) dispatchDelayedLocked(entry *CommitEntry) {
+	cq.stopDelayedLocked(entry)
+	if !cq.stopped && !entry.canceled {
+		cq.dispatchLocked(entry)
 	}
-	cq.mu.Lock()
-	defer cq.mu.Unlock()
-	if cq.delayed == nil || cq.delayed[entry] == nil {
-		return
-	}
-	delete(cq.delayed, entry)
-	if cq.stopped || entry.canceled {
-		return
-	}
-	entry.dispatched = true
-	cq.workCh <- entry
 }
 
 func (cq *CommitQueue) stopDelayedLocked(entry *CommitEntry) {
@@ -1639,51 +1651,25 @@ func (cq *CommitQueue) stopDelayedLocked(entry *CommitEntry) {
 	}
 }
 
-func (cq *CommitQueue) forceDelayedPathLocked(path string) {
-	if cq == nil || path == "" || len(cq.delayed) == 0 {
-		return
-	}
-	for entry, timer := range cq.delayed {
-		if entry == nil || entry.Path != path {
-			continue
-		}
-		timer.Stop()
-		delete(cq.delayed, entry)
-		if !cq.stopped && !entry.canceled {
-			entry.dispatched = true
-			cq.workCh <- entry
+func (cq *CommitQueue) forceDelayedPathLocked(path string, includeRetries bool) {
+	for entry := range cq.delayed {
+		if entry.Path == path && (includeRetries || !entry.dispatched) {
+			cq.dispatchDelayedLocked(entry)
 		}
 	}
 }
 
 func (cq *CommitQueue) forceDelayedPrefixLocked(prefix string) {
-	if cq == nil || prefix == "" || len(cq.delayed) == 0 {
-		return
-	}
-	for entry, timer := range cq.delayed {
-		if entry == nil || !strings.HasPrefix(entry.Path, prefix) {
-			continue
-		}
-		timer.Stop()
-		delete(cq.delayed, entry)
-		if !cq.stopped && !entry.canceled {
-			entry.dispatched = true
-			cq.workCh <- entry
+	for entry := range cq.delayed {
+		if strings.HasPrefix(entry.Path, prefix) {
+			cq.dispatchDelayedLocked(entry)
 		}
 	}
 }
 
 func (cq *CommitQueue) forceAllDelayedLocked() {
-	if cq == nil || len(cq.delayed) == 0 {
-		return
-	}
-	for entry, timer := range cq.delayed {
-		timer.Stop()
-		delete(cq.delayed, entry)
-		if !cq.stopped && entry != nil && !entry.canceled {
-			entry.dispatched = true
-			cq.workCh <- entry
-		}
+	for entry := range cq.delayed {
+		cq.dispatchDelayedLocked(entry)
 	}
 }
 
@@ -2329,6 +2315,10 @@ func (cq *CommitQueue) endInFlight(entry *CommitEntry) {
 	}
 	cq.mu.Lock()
 	if cq.inFlight[entry.Path] == entry {
+		// Release cancellation hooks with the claim. A batch's other
+		// members can still be running when this entry retries.
+		entry.cancelCommit = nil
+		entry.cancelUpload = nil
 		delete(cq.inFlight, entry.Path)
 	}
 	cq.pruneLandedLocked()
@@ -2336,164 +2326,120 @@ func (cq *CommitQueue) endInFlight(entry *CommitEntry) {
 	cq.mu.Unlock()
 }
 
-// commitOne uploads a single entry to the server with exponential backoff.
-func (cq *CommitQueue) commitOne(entry *CommitEntry) {
-	const maxRetries = 5
-	const baseDelay = 200 * time.Millisecond
-	const maxDelay = 30 * time.Second
-
-	entryCtx, entryCancel := context.WithCancel(context.Background())
-	cq.mu.Lock()
-	if entry.canceled {
-		cq.mu.Unlock()
-		entryCancel()
-		cq.removeFromQueue(entry)
-		safeLogPrintf("commit queue: entry for %s was canceled before retry loop", entry.Path)
-		return
+// retryCommit leaves the original entry in queue and queuedByPath, preserving
+// path/inode order and pending accounting while the worker returns to the pool.
+func (cq *CommitQueue) retryCommit(entry *CommitEntry, err error) bool {
+	delay := writebackRetryDelay(err, entry.retryDelay)
+	if delay == 0 {
+		return false
 	}
+	cq.mu.Lock()
+	defer cq.mu.Unlock()
+	if cq.abandoned || cq.inFlight[entry.Path] != entry {
+		return false
+	}
+	if cq.stopped || entry.canceled {
+		// No terminal marker: the staged image remains replayable.
+		cq.removeFromQueueLocked(entry)
+		return true
+	}
+	entry.retryDelay = delay
+	cq.delayLocked(entry, delay)
+	if cq.perf != nil {
+		cq.perf.commitRetry.add(1)
+	}
+	return true
+}
+
+// commitOne performs one attempt. Backoff never holds a worker or path lock.
+func (cq *CommitQueue) commitOne(entry *CommitEntry) {
+	entryCtx, entryCancel := context.WithCancel(context.Background())
+	defer entryCancel()
+	cq.mu.Lock()
 	entry.cancelCommit = entryCancel
 	cq.mu.Unlock()
-	defer func() {
-		cq.mu.Lock()
-		entry.cancelCommit = nil
-		entry.cancelUpload = nil
-		cq.mu.Unlock()
-		entryCancel()
-	}()
 
-	var lastErr error
-	for attempt := 0; attempt < maxRetries; attempt++ {
-		// Re-check cancelation between retries.
-		if cq.isEntryCanceled(entry) {
-			cq.removeFromQueue(entry)
-			safeLogPrintf("commit queue: entry for %s was canceled during retry", entry.Path)
-			return
-		}
-
-		if attempt > 0 {
-			if cq.perf != nil {
-				cq.perf.commitRetry.add(1)
-			}
-			delay := time.Duration(float64(baseDelay) * math.Pow(2, float64(attempt-1)))
-			if delay > maxDelay {
-				delay = maxDelay
-			}
-			if !sleepWithCancel(entryCtx, delay) {
-				cq.removeFromQueue(entry)
-				safeLogPrintf("commit queue: entry for %s was canceled during retry backoff", entry.Path)
-				return
-			}
-		}
-
-		if err := cq.rejectAbandonedLayer(); err != nil {
-			cq.onCommitTerminalFailure(entry, err)
-			return
-		}
-		timeout := releaseTimeout(entry.Size)
-		ctx, cancel := context.WithTimeout(entryCtx, timeout)
-		cq.mu.Lock()
-		if entry.canceled {
-			cq.mu.Unlock()
-			cancel()
-			cq.removeFromQueue(entry)
-			safeLogPrintf("commit queue: entry for %s was canceled before upload", entry.Path)
-			return
-		}
-		entry.cancelUpload = cancel
-		cq.mu.Unlock()
-
-		unlockPath := cq.lockPath(entry.Path)
-		if cq.discardSupersededEntry(entry) || cq.discardLandedAncestor(entryCtx, entry) {
-			unlockPath()
-			return
-		}
-		committedRev, err := cq.uploadEntry(ctx, entry)
-		cq.mu.Lock()
-		entry.cancelUpload = nil
-		cq.mu.Unlock()
-		cancel()
-
-		if err == nil {
-			// Check if the entry was canceled while the upload was in flight.
-			// If canceled, skip onCommitSuccess entirely — its path-scoped
-			// cleanup (shadowStore.Remove() + pendingIndex.Remove()) would delete
-			// a newer writer's staged data. The upload already succeeded on the
-			// backend, so we just clean up the queue entry without touching
-			// local shadow/pending state.
-			if cq.isEntryCanceled(entry) {
-				unlockPath()
-				cq.removeFromQueue(entry)
-				safeLogPrintf("commit queue: entry for %s was canceled after upload succeeded, skipping cleanup to preserve newer staged data", entry.Path)
-				return
-			}
-			if err := cq.onCommitSuccess(entry, entry.BaseRev, committedRev); err == nil {
-				unlockPath()
-				return
-			} else {
-				unlockPath()
-				safeLogPrintf("commit queue: post-upload attempt %d/%d failed for %s: %v", attempt+1, maxRetries, entry.Path, err)
-				cq.onCommitPostUploadFailure(entry, err)
-				return
-			}
-		}
-		if cq.isEntryCanceled(entry) {
-			unlockPath()
-			cq.removeFromQueue(entry)
-			safeLogPrintf("commit queue: entry for %s was canceled during upload", entry.Path)
-			return
-		}
-		if errors.Is(err, errCommitPayloadStale) {
-			// The resolver holds the path lock (taken above and kept through
-			// this point), so a synchronous same-path writer cannot commit
-			// newer bytes between its equality proof and its bookkeeping.
-			if resolved, _ := cq.resolveStalePayloadAsIdempotent(entryCtx, entry); resolved {
-				unlockPath()
-				return
-			}
-			safeLogPrintf("commit queue: stale payload rejected for %s: %v", entry.Path, err)
-			cq.onCommitTerminalFailure(entry, err)
-			unlockPath()
-			return
-		}
-		if fenceErr := cq.rejectAbandonedLayer(); fenceErr != nil {
-			cq.onCommitTerminalFailure(entry, fenceErr)
-			unlockPath()
-			return
-		}
-		if errors.Is(err, client.ErrConflict) {
-			if entry.DisableAutoResolveLWW {
-				safeLogPrintf("commit queue: fenced conflict for %s at base revision %d, keeping terminal", entry.Path, entry.BaseRev)
-				cq.onCommitTerminalFailure(entry, err)
-				unlockPath()
-				return
-			}
-			if err := cq.validateEntryPayloadFreshCtx(entryCtx, entry); err != nil {
-				if cq.isEntryCanceled(entry) {
-					cq.removeFromQueue(entry)
-					unlockPath()
-					return
-				}
-				safeLogPrintf("commit queue: conflict auto-resolve rejected stale payload for %s: %v", entry.Path, err)
-				cq.onCommitTerminalFailure(entry, err)
-				unlockPath()
-				return
-			}
-			safeLogPrintf("commit queue: conflict committing %s at base revision %d, attempting auto-resolve", entry.Path, entry.BaseRev)
-			cq.tryAutoResolveConflict(entryCtx, entry)
-			unlockPath()
-			return
-		}
-		unlockPath()
-		lastErr = err
-		safeLogPrintf("commit queue: upload attempt %d/%d failed for %s: %v", attempt+1, maxRetries, entry.Path, err)
-	}
-
-	safeLogPrintf("commit queue: giving up on %s after %d retries: %v", entry.Path, maxRetries, lastErr)
-	if errors.Is(lastErr, errCommitPostUpload) {
-		cq.onCommitPostUploadFailure(entry, lastErr)
+	unlockPath := cq.lockPath(entry.Path)
+	defer unlockPath()
+	if cq.isEntryCanceled(entry) {
+		cq.removeFromQueue(entry)
 		return
 	}
-	cq.onCommitTerminalFailure(entry, lastErr)
+	if err := cq.rejectAbandonedLayer(); err != nil {
+		cq.onCommitTerminalFailure(entry, err)
+		return
+	}
+	if cq.discardSupersededEntry(entry) {
+		return
+	}
+	// A retry can outlive the staged payload before uploadEntry runs.
+	// Check ShadowGen rather than PendingIndexGen when available so an
+	// in-place PendingIndex.UpdateMode during backoff does not drop the upload.
+	if entry.retryDelay != 0 {
+		if entry.ShadowGen != 0 && cq.shadows != nil && cq.shadows.ActiveGeneration(entry.Path) != entry.ShadowGen {
+			cq.removeFromQueue(entry)
+			return
+		}
+		if entry.PendingIndexGen != 0 && cq.index != nil {
+			curGen := cq.index.Generation(entry.Path)
+			if curGen == 0 || (entry.ShadowGen == 0 && curGen != entry.PendingIndexGen) {
+				cq.removeFromQueue(entry)
+				return
+			}
+		}
+	}
+	if entry.modeRetryRev != nil {
+		if err := cq.finishCommit(entry, *entry.modeRetryRev, false); err != nil {
+			cq.onCommitPostUploadFailure(entry, err)
+		}
+		return
+	}
+	if cq.discardLandedAncestor(entryCtx, entry) {
+		return
+	}
+	ctx, cancel, ok := cq.entryUploadContext(entryCtx, entry, releaseTimeout(entry.Size))
+	if !ok {
+		cq.removeFromQueue(entry)
+		return
+	}
+	committedRev, err := cq.uploadEntry(ctx, entry)
+	cancel()
+	// An unlink may have canceled the entry even if the upload succeeded.
+	// Its replacement owns the path-scoped staging and cleanup.
+	if cq.isEntryCanceled(entry) {
+		cq.removeFromQueue(entry)
+		return
+	}
+	if err == nil {
+		if err := cq.onCommitSuccess(entry, entry.BaseRev, committedRev); err != nil {
+			cq.onCommitPostUploadFailure(entry, err)
+		}
+		return
+	}
+	if errors.Is(err, errCommitPayloadStale) {
+		// Keep the path lock across both the equality proof and bookkeeping.
+		if resolved, _ := cq.resolveStalePayloadAsIdempotent(entryCtx, entry); resolved {
+			return
+		}
+		cq.onCommitTerminalFailure(entry, err)
+		return
+	}
+	if fenceErr := cq.rejectAbandonedLayer(); fenceErr != nil {
+		cq.onCommitTerminalFailure(entry, fenceErr)
+		return
+	}
+	if errors.Is(err, client.ErrConflict) && !entry.DisableAutoResolveLWW {
+		if err := cq.validateEntryPayloadFreshCtx(entryCtx, entry); err != nil {
+			cq.finishResolveFailure(entryCtx, entry, err)
+			return
+		}
+		safeLogPrintf("commit queue: conflict committing %s at base revision %d, attempting auto-resolve", entry.Path, entry.BaseRev)
+		cq.tryAutoResolveConflict(entryCtx, entry)
+		return
+	}
+	if !cq.retryCommit(entry, err) {
+		cq.onCommitTerminalFailure(entry, err)
+	}
 }
 
 func (cq *CommitQueue) batchConfigSnapshot() commitBatchConfig {
@@ -2569,7 +2515,7 @@ func (cq *CommitQueue) canAddToBatch(entry *CommitEntry, seenPaths map[string]st
 }
 
 func (cq *CommitQueue) batchWriteEligible(entry *CommitEntry) bool {
-	if cq == nil || entry == nil || entry.canceled || entry.ShadowSpill || cq.shadows == nil || cq.client == nil {
+	if cq == nil || entry == nil || cq.isEntryCanceled(entry) || entry.retryDelay != 0 || entry.ShadowSpill || cq.shadows == nil || cq.client == nil {
 		return false
 	}
 	if entry.Kind == staging.PendingOverwrite && entry.BaseRev <= 0 {
@@ -2590,15 +2536,7 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 		entry.cancelCommit = entryCancel
 	}
 	cq.mu.Unlock()
-	defer func() {
-		cq.mu.Lock()
-		for _, entry := range allEntries {
-			entry.cancelCommit = nil
-			entry.cancelUpload = nil
-		}
-		cq.mu.Unlock()
-		entryCancel()
-	}()
+	defer entryCancel()
 
 	var maxSize int64
 	for _, entry := range entries {
@@ -2834,7 +2772,9 @@ func (cq *CommitQueue) validateEntryPayloadFreshCtx(ctx context.Context, entry *
 				return fmt.Errorf("%w: %s direct-child rebase was authorized at rev %d but durable watermark is rev %d",
 					errCommitPayloadStale, entry.Path, entry.growthRebaseRev, watermark)
 			}
-		} else if cq.maybeRebaseGrownPayloadOntoWatermark(ctx, entry, watermark) {
+		} else if rebased, err := cq.maybeRebaseGrownPayloadOntoWatermark(ctx, entry, watermark); err != nil {
+			return err
+		} else if rebased {
 			// Keep going: this is a later growth of the same path, not a
 			// stale sibling snapshot. Authorization is recorded on entry so
 			// nested payload reads do not repeat the remote identity proof.
@@ -2886,6 +2826,15 @@ func (cq *CommitQueue) readEntryPayloadCtx(ctx context.Context, entry *CommitEnt
 	return cq.readEntryPayloadRaw(entry)
 }
 
+// A short local read is corrupt staging, even though the same EOF from
+// the HTTP transport would be retryable.
+func shadowReadError(path string, err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("incomplete shadow for %s: %v", path, err)
+	}
+	return err
+}
+
 // readEntryPayloadRaw reads the staged payload without running the generation
 // and watermark preflight, so callers decide for themselves whether the bytes
 // are still the ones the entry is responsible for. It exists for the one case
@@ -2904,7 +2853,7 @@ func (cq *CommitQueue) readEntryPayloadRaw(entry *CommitEntry) ([]byte, error) {
 	}
 	data, err := cq.shadows.ReadAllIfGeneration(entry.Path, entry.ShadowGen)
 	if err != nil {
-		return nil, err
+		return nil, shadowReadError(entry.Path, err)
 	}
 	return entry.bindPayload(data), nil
 }
@@ -3164,6 +3113,10 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 func (cq *CommitQueue) removeFromQueue(entry *CommitEntry) {
 	cq.mu.Lock()
 	defer cq.mu.Unlock()
+	cq.removeFromQueueLocked(entry)
+}
+
+func (cq *CommitQueue) removeFromQueueLocked(entry *CommitEntry) {
 	cq.stopDelayedLocked(entry)
 	for i, e := range cq.queue {
 		if e == entry {
@@ -3240,6 +3193,11 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 		cq.OnUploaded(entry, committedRev)
 	}
 
+	return cq.finishCommit(entry, committedRev, remoteModeAlreadyApplied)
+}
+
+// finishCommit resumes post-upload work without repeating publication callbacks.
+func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, remoteModeAlreadyApplied bool) error {
 	// The live pending meta carries the newest journaled mode (v1
 	// setPendingMetadataMode): prefer it over the entry's enqueue-time
 	// snapshot, which a newer chmod on an open handle (killpriv) has since
@@ -3283,6 +3241,7 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 				// commit cycle. Content is already durable, so drop the mode and proceed.
 				safeLogPrintf("commit queue: post-upload chmod denied for %s (token may not chmod); proceeding without mode update", entry.Path)
 			} else {
+				entry.modeRetryRev = &committedRev
 				return fmt.Errorf("%w: chmod %s to %o: %w", errCommitPostUpload, entry.Path, mode, err)
 			}
 		}
@@ -3767,7 +3726,7 @@ func (cq *CommitQueue) tryResolveShadowSpillIdempotent(entryCtx context.Context,
 				return
 			}
 			safeLogPrintf("commit queue: ShadowSpill auto-resolve failed for %s: read shadow @%d: n=%d err=%v", entry.Path, off, ln, err)
-			cq.finishResolveFailure(entryCtx, entry, err)
+			cq.finishResolveFailure(entryCtx, entry, shadowReadError(entry.Path, err))
 			return
 		}
 		if int64(len(serverChunk)) != n || !bytes.Equal(serverChunk, buf[:n]) {
@@ -3810,6 +3769,9 @@ func (cq *CommitQueue) currentClassicEpoch() uint64 {
 }
 
 func (cq *CommitQueue) onCommitPostUploadFailure(entry *CommitEntry, err error) {
+	if entry.modeRetryRev != nil && cq.retryCommit(entry, err) {
+		return
+	}
 	if cq.perf != nil {
 		cq.perf.commitFailure.add(1)
 	}
@@ -3820,10 +3782,10 @@ func (cq *CommitQueue) onCommitPostUploadFailure(entry *CommitEntry, err error) 
 	// The record is the same terminal-failure channel the data-failure path
 	// uses — both mean "this path did not reach the requested state" — and it
 	// is retired by the next successful commit of the path.
+	cq.mu.Lock()
 	if cq.terminalFailures == nil {
 		cq.terminalFailures = make(map[string]pathCommitFailure)
 	}
-	cq.mu.Lock()
 	if err == nil {
 		err = errCommitPostUploadUnknown
 	}
@@ -4580,6 +4542,9 @@ func (cq *CommitQueue) reclaimEmptyOccupant(ctx context.Context, entry *CommitEn
 		if client.IsNotFound(err) {
 			// The path is already gone: the create can proceed on its own.
 			return 0, true, nil
+		}
+		if client.IsTransientWriteError(err) {
+			return 0, false, err
 		}
 		return 0, false, nil
 	}
