@@ -5377,10 +5377,10 @@ func TestCacheRenamePreservesDentryAndExclusiveAttr(t *testing.T) {
 		}
 	})
 
-	t.Run("non_exclusive_and_dir_rename_preserve_dentry_only_invalidate_attr", func(t *testing.T) {
+	t.Run("shared_mount_invalidates_destination_and_exclusive_dir_preserves_dentry_only", func(t *testing.T) {
 		ctx := context.Background()
 		backend := newCountingFS()
-		cfs := New(backend, Config{
+		clientA := New(backend, Config{
 			Exclusive:                false,
 			AttrTTL:                  time.Hour,
 			EntryTTL:                 time.Hour,
@@ -5389,30 +5389,48 @@ func TestCacheRenamePreservesDentryAndExclusiveAttr(t *testing.T) {
 			DisableLookupDirPrefetch: true,
 			ReadaheadBlocks:          -1,
 		})
-		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+		t.Cleanup(func() { _ = clientA.Stop(ctx) })
 
-		fAttr, fh, err := cfs.Create(ctx, inofs.RootIno, "shared.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		// Two-client sequence on a shared mount (Exclusive: false):
+		// 1. Client A creates and caches "src" -> inoA.
+		srcA, fhA, err := clientA.Create(ctx, inofs.RootIno, "src", 0o644, uint32(os.O_RDWR|os.O_CREATE))
 		if err != nil {
-			t.Fatalf("Create: %v", err)
+			t.Fatalf("Client A Create src: %v", err)
 		}
-		_ = fh.Release(ctx)
+		_ = fhA.Release(ctx)
 
-		if err := cfs.Rename(ctx, inofs.RootIno, "shared.txt", inofs.RootIno, "shared.ren", 0); err != nil {
-			t.Fatalf("Rename file: %v", err)
+		// 2. Client B (acting directly on shared backend) renames "src" -> "kept"
+		//    and creates a new "src" -> inoB before Client A's TTL expires.
+		if err := backend.mem.Rename(ctx, inofs.RootIno, "src", inofs.RootIno, "kept", 0); err != nil {
+			t.Fatalf("Client B Rename src->kept: %v", err)
+		}
+		srcB, fhB, err := backend.mem.Create(ctx, inofs.RootIno, "src", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Client B Create src: %v", err)
+		}
+		_ = fhB.Release(ctx)
+		if srcB.Ino == srcA.Ino {
+			t.Fatalf("expected distinct replacement inode, both = %d", srcA.Ino)
 		}
 
-		// Positive dentry is preserved (0 backend Lookups), but attr is invalidated (1 GetAttr).
+		// 3. Client A renames "src" -> "dest". Backend moves srcB -> dest,
+		//    while srcA remains live at "kept". Client A must NOT seed a
+		//    positive dentry dest -> srcA; Lookup("dest") must query backend
+		//    and return srcB.Ino.
+		if err := clientA.Rename(ctx, inofs.RootIno, "src", inofs.RootIno, "dest", 0); err != nil {
+			t.Fatalf("Client A Rename src->dest: %v", err)
+		}
+		if cachedIno, res := clientA.meta.getDentry(inofs.RootIno, "dest", time.Now()); res == lookupHitPositive {
+			t.Fatalf("shared-mount Rename unexpectedly seeded positive dentry dest -> %d", cachedIno)
+		}
 		lookupsBefore := backend.lookups.Load()
-		getAttrsBefore := backend.getAttrs.Load()
-		got, err := cfs.Lookup(ctx, inofs.RootIno, "shared.ren")
-		if err != nil || got.Ino != fAttr.Ino {
-			t.Fatalf("Lookup(shared.ren) = (%+v, %v), want ino=%d", got, err, fAttr.Ino)
+		got, err := clientA.Lookup(ctx, inofs.RootIno, "dest")
+		if err != nil || got.Ino != srcB.Ino {
+			t.Fatalf("Client A Lookup(dest) = (ino=%d, err=%v), want srcB=%d (stale srcA=%d)",
+				got.Ino, err, srcB.Ino, srcA.Ino)
 		}
-		if backend.lookups.Load() != lookupsBefore {
-			t.Fatalf("expected 0 backend Lookup calls after non-exclusive Rename, got %d", backend.lookups.Load()-lookupsBefore)
-		}
-		if backend.getAttrs.Load() != getAttrsBefore+1 {
-			t.Fatalf("expected 1 backend GetAttr call after non-exclusive Rename, got %d", backend.getAttrs.Load()-getAttrsBefore)
+		if backend.lookups.Load() != lookupsBefore+1 {
+			t.Fatalf("expected 1 backend Lookup after shared-mount Rename, got %d", backend.lookups.Load()-lookupsBefore)
 		}
 
 		// Exclusive mode directory rename: preserves dentry, invalidates dir attr.
@@ -5434,7 +5452,7 @@ func TestCacheRenamePreservesDentryAndExclusiveAttr(t *testing.T) {
 			t.Fatalf("Rename dir: %v", err)
 		}
 		lookupsBefore = exclBackend.lookups.Load()
-		getAttrsBefore = exclBackend.getAttrs.Load()
+		getAttrsBefore := exclBackend.getAttrs.Load()
 		gotDir, err := excl.Lookup(ctx, inofs.RootIno, "sub2")
 		if err != nil || gotDir.Ino != dirAttr.Ino {
 			t.Fatalf("Lookup(sub2) = (%+v, %v), want ino=%d", gotDir, err, dirAttr.Ino)
