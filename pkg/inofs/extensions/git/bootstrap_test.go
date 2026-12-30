@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -179,6 +180,74 @@ func TestBootstrapPartialWorkspaceIsolation(t *testing.T) {
 			}
 			if mock.listCalls.Load() != 1 || g.bootstrapState.Load() != bootstrapReady {
 				t.Fatalf("recovery lists=%d state=%d", mock.listCalls.Load(), g.bootstrapState.Load())
+			}
+		})
+	}
+}
+
+func TestBootstrapWaiterCancellation(t *testing.T) {
+	for _, stage := range []string{"index", "partial"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx := t.Context()
+			mock, _ := newMockGitServer(t)
+			mock.addWorkspace(client.GitWorkspace{WorkspaceID: "ws", RootPath: "/repo"})
+			blocked := make(chan struct{})
+			release := make(chan struct{})
+			var calls atomic.Int32
+			g := newDeferredGitFS(t, inofs.NewMemFS(), func(w http.ResponseWriter, r *http.Request) {
+				index := r.URL.Path == "/v1/fs"+client.GitWorkspaceIndexPath && r.Method == http.MethodHead
+				overlay := r.URL.Path == "/v1/git-workspaces/ws/overlay"
+				if (stage == "index" && index) || (stage == "partial" && overlay) {
+					n := calls.Add(1)
+					if stage == "partial" && n == 1 {
+						http.Error(w, "overlay unavailable", http.StatusForbidden)
+						return
+					}
+					select {
+					case blocked <- struct{}{}:
+						<-release
+					case <-release:
+					}
+				}
+				mock.ServeHTTP(w, r)
+			})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			lookup := func(ctx context.Context) error {
+				_, err := g.Lookup(ctx, inofs.RootIno, "repo")
+				return err
+			}
+			if stage == "partial" {
+				if err := lookup(ctx); !errors.Is(err, inofs.ErrAgain) {
+					t.Fatalf("initial lookup = %v, want EAGAIN", err)
+				}
+			}
+			owner := make(chan error, 1)
+			go func() { owner <- lookup(ctx) }()
+			select {
+			case <-blocked:
+			case err := <-owner:
+				t.Fatalf("owner returned before probe: %v", err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("owner did not reach probe")
+			}
+
+			// The owner still holds the discovery lock when the waiter expires.
+			waiterCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer cancel()
+			waiter := make(chan error, 1)
+			go func() { waiter <- lookup(waiterCtx) }()
+			select {
+			case err := <-waiter:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("waiter returned %v, want deadline exceeded", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("expired lookup waited for the owner to release discovery")
+			}
+			unblock()
+			if err := <-owner; err != nil {
+				t.Fatalf("owner lookup after cancellation: %v", err)
 			}
 		})
 	}

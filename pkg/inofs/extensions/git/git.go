@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/debounce"
@@ -534,7 +535,7 @@ type FS struct {
 	unsubMu sync.Mutex
 	unsub   func()
 
-	ensureMu sync.Mutex
+	ensureMu *semaphore.Weighted
 	ckptMu   sync.Mutex
 
 	mu               sync.RWMutex
@@ -621,6 +622,7 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 	cfg = cfg.withDefaults()
 	g := &FS{
 		BaseFS:        inofs.BaseFS{Inner: inner},
+		ensureMu:      semaphore.NewWeighted(1),
 		cfg:           cfg,
 		cl:            cfg.Client,
 		localRoot:     cfg.LocalRoot,
@@ -952,6 +954,19 @@ func (g *FS) Reload(ctx context.Context) {
 	g.refreshWorkspaces(ctx, true)
 }
 
+// Discovery and refresh share a single lock across remote calls. A canceled
+// waiter must be able to leave without waiting for the current owner's I/O.
+func (g *FS) lockDiscovery(ctx context.Context) error {
+	if err := g.ensureMu.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		g.ensureMu.Release(1)
+		return err
+	}
+	return nil
+}
+
 func (g *FS) ensureLoaded(ctx context.Context) {
 	g.mu.RLock()
 	loaded := g.loaded
@@ -960,13 +975,15 @@ func (g *FS) ensureLoaded(ctx context.Context) {
 	if loaded || !armed {
 		return
 	}
-	g.ensureMu.Lock()
+	if err := g.lockDiscovery(ctx); err != nil {
+		return
+	}
 	g.mu.RLock()
 	loaded = g.loaded
 	armed = g.armed
 	g.mu.RUnlock()
 	if loaded || !armed {
-		g.ensureMu.Unlock()
+		g.ensureMu.Release(1)
 		return
 	}
 	g.refreshWorkspacesLocked(ctx, false)
@@ -1026,11 +1043,13 @@ func (g *FS) resolveBootstrapIndex(ctx context.Context) error {
 	return g.runForeground(ctx, func(ctx context.Context) error {
 		probeCtx, cancel := context.WithTimeout(ctx, defaultStartProbeTimeout)
 		defer cancel()
-		g.ensureMu.Lock()
+		if err := g.lockDiscovery(probeCtx); err != nil {
+			return err
+		}
 		if g.bootstrapState.Load() == bootstrapDiscover && g.maybeArmFromIndex(probeCtx) {
 			g.refreshWorkspacesLocked(probeCtx, false) // releases ensureMu
 		} else {
-			g.ensureMu.Unlock()
+			g.ensureMu.Release(1)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1091,14 +1110,16 @@ func (g *FS) resolveBootstrapPath(ctx context.Context, parent uint64, name strin
 		return inofs.ErrAgain
 	}
 	return g.runForeground(ctx, func(ctx context.Context) error {
-		g.ensureMu.Lock()
-		defer g.ensureMu.Unlock()
+		probeCtx, cancel := context.WithTimeout(ctx, defaultStartProbeTimeout)
+		defer cancel()
+		if err := g.lockDiscovery(probeCtx); err != nil {
+			return err
+		}
+		defer g.ensureMu.Release(1)
 		w, _, found := g.workspaceFor(p)
 		if !found || w.bootstrapReady() {
 			return nil
 		}
-		probeCtx, cancel := context.WithTimeout(ctx, defaultStartProbeTimeout)
-		defer cancel()
 		w.mu.RLock()
 		needOverlay := !w.remoteOverlayLoaded
 		w.mu.RUnlock()
@@ -1385,7 +1406,9 @@ func (g *FS) bindAndCollectWorkspaceInvalidations(w *workspace) []inofs.CacheEve
 }
 
 func (g *FS) refreshWorkspaces(ctx context.Context, forced bool) {
-	g.ensureMu.Lock()
+	if err := g.lockDiscovery(ctx); err != nil {
+		return
+	}
 	g.refreshWorkspacesLocked(ctx, forced)
 }
 
@@ -1400,7 +1423,7 @@ func (g *FS) refreshWorkspacesLocked(ctx context.Context, forced bool) {
 	list, err := g.cl.ListGitWorkspaces(ctx)
 	if err != nil {
 		g.cfg.Logger.Debug("list git workspaces failed", zap.Error(err))
-		g.ensureMu.Unlock()
+		g.ensureMu.Release(1)
 		if g.cfg.OnWorkspaceRefresh != nil {
 			g.cfg.OnWorkspaceRefresh(forced)
 		}
@@ -1490,7 +1513,7 @@ func (g *FS) refreshWorkspacesLocked(ctx context.Context, forced bool) {
 
 	g.hasWorkspaces.Store(len(ws) > 0)
 	g.updateBootstrapState()
-	g.ensureMu.Unlock()
+	g.ensureMu.Release(1)
 
 	for _, ev := range invalidations {
 		g.emitEvent(ev)
