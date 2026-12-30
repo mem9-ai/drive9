@@ -17,6 +17,7 @@ type parsedPlusDirEntry struct {
 	name      string
 	direntIno uint64
 	nodeID    uint64
+	entryOut  gofuse.EntryOut
 	off       uint64
 }
 
@@ -40,7 +41,8 @@ func parseFuseDirPlusEntries(buf []byte) []parsedPlusDirEntry {
 	entryOutSize := int(unsafe.Sizeof(gofuse.EntryOut{}))
 	var out []parsedPlusDirEntry
 	for pos := 0; pos+entryOutSize+direntSize <= len(buf); {
-		nodeID := binary.LittleEndian.Uint64(buf[pos : pos+8])
+		var eo gofuse.EntryOut
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(&eo)), entryOutSize), buf[pos:pos+entryOutSize])
 		dp := pos + entryOutSize
 		ino := binary.LittleEndian.Uint64(buf[dp : dp+8])
 		off := binary.LittleEndian.Uint64(buf[dp+8 : dp+16])
@@ -49,7 +51,13 @@ func parseFuseDirPlusEntries(buf []byte) []parsedPlusDirEntry {
 			break
 		}
 		name := string(buf[dp+direntSize : dp+direntSize+nameLen])
-		out = append(out, parsedPlusDirEntry{name: name, direntIno: ino, nodeID: nodeID, off: off})
+		out = append(out, parsedPlusDirEntry{
+			name:      name,
+			direntIno: ino,
+			nodeID:    eo.NodeId,
+			entryOut:  eo,
+			off:       off,
+		})
 		padding := (8 - (nameLen & 7)) & 7
 		pos = dp + direntSize + nameLen + padding
 	}

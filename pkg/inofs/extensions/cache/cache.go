@@ -18,7 +18,8 @@ import (
 
 const (
 	maxTrackedExtInvGens = 65_536
-	maxRecentDirRenames  = 256
+	maxRecentDirRenames  = 1024
+	maxDirRenameRetries  = 16
 	cacheDirCursorPrefix = "cache-idx:"
 )
 
@@ -49,17 +50,22 @@ type FS struct {
 	dirRenameNextID      uint64
 	dirRenameSeq         uint64
 	dirRenameEvictedSeq  uint64
-	dirParentEpoch       uint64
+	dirParentResetEpoch  uint64
+	dirParentDelSeq      uint64
+	dirParentDelInoSeq   map[uint64]uint64
 	dirRenameActive      map[uint64]activeDirRename
 	dirRenameRecent      []completedDirRename
 	dirParent            map[uint64]uint64
 	dirRenameWaitTimeout time.Duration
 
-	inoMutMu       sync.Mutex
-	inoExtGen      map[uint64]uint64
-	inoActiveWrite map[uint64]int
-	inoWriteSeq    map[uint64]uint64
-	extResetGen    atomic.Uint64
+	inoMutMu           sync.Mutex
+	inoExtGen          map[uint64]uint64
+	inoActiveWrite     map[uint64]int
+	inoWriteSeq        map[uint64]uint64
+	activeTruncCreates int
+	truncCreateSeq     uint64
+	activeWrites       atomic.Int64
+	extResetGen        atomic.Uint64
 
 	bgMu         sync.Mutex
 	bgStopped    bool
@@ -96,6 +102,8 @@ func New(inner inofs.Filesystem, cfg Config) *FS {
 		meta:                 newMetaCache(cfg),
 		data:                 newDataCache(cfg, resolver),
 		pinner:               pinner,
+		dirParentResetEpoch:  1,
+		dirParentDelInoSeq:   make(map[uint64]uint64),
 		dirRenameActive:      make(map[uint64]activeDirRename),
 		dirParent:            make(map[uint64]uint64),
 		dirRenameWaitTimeout: 5 * time.Second,
@@ -186,10 +194,21 @@ func (c *FS) spawnBGLocked(sem chan struct{}, fn func(context.Context), finish f
 }
 
 type inodeWriteToken struct {
-	extGen     uint64
-	resetGen   uint64
-	seq        uint64
-	overlapped bool
+	extGen         uint64
+	resetGen       uint64
+	seq            uint64
+	truncCreateSeq uint64
+	overlapped     bool
+}
+
+type inodeReadFence struct {
+	extGen         uint64
+	writeSeq       uint64
+	extResetGen    uint64
+	truncCreateSeq uint64
+	readInoGen     uint64
+	readResetGen   uint64
+	maxRev         int64
 }
 
 func (c *FS) bumpInodeExtGen(ino uint64) {
@@ -197,11 +216,90 @@ func (c *FS) bumpInodeExtGen(ino uint64) {
 		return
 	}
 	c.inoMutMu.Lock()
-	if len(c.inoExtGen) >= maxTrackedExtInvGens {
+	if _, exists := c.inoExtGen[ino]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
 		c.extResetGen.Add(1)
 		clear(c.inoExtGen)
 	}
 	c.inoExtGen[ino]++
+	c.inoMutMu.Unlock()
+}
+
+func (c *FS) beginInodeExtWrite(ino uint64) {
+	if ino == 0 {
+		return
+	}
+	c.inoMutMu.Lock()
+	if _, exists := c.inoExtGen[ino]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
+		c.extResetGen.Add(1)
+		clear(c.inoExtGen)
+	}
+	c.inoExtGen[ino]++
+	c.inoActiveWrite[ino]++
+	c.activeWrites.Add(1)
+	c.inoMutMu.Unlock()
+}
+
+func (c *FS) endInodeExtWrite(ino uint64) {
+	if ino == 0 {
+		return
+	}
+	c.inoMutMu.Lock()
+	if c.inoActiveWrite[ino] > 1 {
+		c.inoActiveWrite[ino]--
+	} else {
+		delete(c.inoActiveWrite, ino)
+	}
+	c.activeWrites.Add(-1)
+	if _, exists := c.inoExtGen[ino]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
+		c.extResetGen.Add(1)
+		clear(c.inoExtGen)
+	}
+	c.inoExtGen[ino]++
+	c.inoMutMu.Unlock()
+}
+
+func (c *FS) beginTruncCreate(existingIno uint64) {
+	c.inoMutMu.Lock()
+	c.activeTruncCreates++
+	c.truncCreateSeq++
+	if existingIno != 0 {
+		if _, exists := c.inoExtGen[existingIno]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
+			c.extResetGen.Add(1)
+			clear(c.inoExtGen)
+		}
+		c.inoExtGen[existingIno]++
+		c.inoActiveWrite[existingIno]++
+	}
+	c.activeWrites.Add(1)
+	c.inoMutMu.Unlock()
+}
+
+func (c *FS) endTruncCreate(existingIno, createdIno uint64) {
+	c.inoMutMu.Lock()
+	if c.activeTruncCreates > 0 {
+		c.activeTruncCreates--
+	}
+	c.truncCreateSeq++
+	if existingIno != 0 {
+		if c.inoActiveWrite[existingIno] > 1 {
+			c.inoActiveWrite[existingIno]--
+		} else {
+			delete(c.inoActiveWrite, existingIno)
+		}
+		if _, exists := c.inoExtGen[existingIno]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
+			c.extResetGen.Add(1)
+			clear(c.inoExtGen)
+		}
+		c.inoExtGen[existingIno]++
+	}
+	if createdIno != 0 && createdIno != existingIno {
+		if _, exists := c.inoExtGen[createdIno]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
+			c.extResetGen.Add(1)
+			clear(c.inoExtGen)
+		}
+		c.inoExtGen[createdIno]++
+	}
+	c.activeWrites.Add(-1)
 	c.inoMutMu.Unlock()
 }
 
@@ -221,12 +319,82 @@ func (c *FS) beginInodeWrite(ino uint64) inodeWriteToken {
 	c.inoWriteSeq[ino]++
 	seq := c.inoWriteSeq[ino]
 	c.inoActiveWrite[ino]++
+	c.activeWrites.Add(1)
 	return inodeWriteToken{
-		extGen:     c.inoExtGen[ino],
-		resetGen:   c.extResetGen.Load(),
-		seq:        seq,
-		overlapped: c.inoActiveWrite[ino] > 1,
+		extGen:         c.inoExtGen[ino],
+		resetGen:       c.extResetGen.Load(),
+		seq:            seq,
+		truncCreateSeq: c.truncCreateSeq,
+		overlapped:     c.inoActiveWrite[ino] > 1 || c.activeTruncCreates > 0,
 	}
+}
+
+func (c *FS) snapshotInodeReadFence(ino uint64) (inodeReadFence, bool) {
+	c.inoMutMu.Lock()
+	if c.inoActiveWrite[ino] > 0 || c.activeTruncCreates > 0 {
+		c.inoMutMu.Unlock()
+		return inodeReadFence{}, true
+	}
+	fence := inodeReadFence{
+		extGen:         c.inoExtGen[ino],
+		writeSeq:       c.inoWriteSeq[ino],
+		extResetGen:    c.extResetGen.Load(),
+		truncCreateSeq: c.truncCreateSeq,
+	}
+	c.inoMutMu.Unlock()
+
+	fence.readInoGen, fence.readResetGen = c.data.readEpoch(ino)
+	fence.maxRev = c.meta.maxRev(ino)
+	return fence, false
+}
+
+func (c *FS) isInodeReadFenceValid(ino uint64, fence inodeReadFence) bool {
+	c.inoMutMu.Lock()
+	valid := c.inoActiveWrite[ino] == 0 &&
+		c.activeTruncCreates == 0 &&
+		c.inoExtGen[ino] == fence.extGen &&
+		c.inoWriteSeq[ino] == fence.writeSeq &&
+		c.extResetGen.Load() == fence.extResetGen &&
+		c.truncCreateSeq == fence.truncCreateSeq
+	c.inoMutMu.Unlock()
+	if !valid {
+		return false
+	}
+	if !c.data.isReadEpochCurrent(ino, fence.readInoGen, fence.readResetGen) {
+		return false
+	}
+	return c.meta.maxRev(ino) == fence.maxRev
+}
+
+func (c *FS) isWriteActive(ino uint64) bool {
+	if c.activeWrites.Load() == 0 {
+		return false
+	}
+	c.inoMutMu.Lock()
+	active := c.activeTruncCreates > 0 || c.inoActiveWrite[ino] > 0
+	c.inoMutMu.Unlock()
+	return active
+}
+
+func (c *FS) snapshotActiveWrites() map[uint64]struct{} {
+	if c.activeWrites.Load() == 0 {
+		return nil
+	}
+	c.inoMutMu.Lock()
+	defer c.inoMutMu.Unlock()
+	if len(c.inoActiveWrite) == 0 && c.activeTruncCreates == 0 {
+		return nil
+	}
+	out := make(map[uint64]struct{}, len(c.inoActiveWrite)+1)
+	if c.activeTruncCreates > 0 {
+		out[0] = struct{}{}
+	}
+	for ino, n := range c.inoActiveWrite {
+		if n > 0 {
+			out[ino] = struct{}{}
+		}
+	}
+	return out
 }
 
 func (c *FS) endInodeWriteError(ino uint64) {
@@ -236,7 +404,8 @@ func (c *FS) endInodeWriteError(ino uint64) {
 	} else {
 		delete(c.inoActiveWrite, ino)
 	}
-	if len(c.inoExtGen) >= maxTrackedExtInvGens {
+	c.activeWrites.Add(-1)
+	if _, exists := c.inoExtGen[ino]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
 		c.extResetGen.Add(1)
 		clear(c.inoExtGen)
 	}
@@ -246,7 +415,10 @@ func (c *FS) endInodeWriteError(ino uint64) {
 
 func (c *FS) isInodeClean(ino uint64, tok inodeWriteToken) bool {
 	c.inoMutMu.Lock()
-	clean := c.inoExtGen[ino] == tok.extGen && c.extResetGen.Load() == tok.resetGen
+	clean := c.inoExtGen[ino] == tok.extGen &&
+		c.extResetGen.Load() == tok.resetGen &&
+		c.activeTruncCreates == 0 &&
+		c.truncCreateSeq == tok.truncCreateSeq
 	c.inoMutMu.Unlock()
 	return clean
 }
@@ -272,16 +444,26 @@ func (c *FS) commitWriteThrough(
 	var concurrentExt bool
 
 	c.inoMutMu.Lock()
-	if c.inoActiveWrite[ino] > 1 {
-		c.inoActiveWrite[ino]--
-	} else {
-		delete(c.inoActiveWrite, ino)
+	releaseActiveWrite := func() {
+		if c.inoActiveWrite[ino] > 1 {
+			c.inoActiveWrite[ino]--
+		} else {
+			delete(c.inoActiveWrite, ino)
+		}
+		c.activeWrites.Add(-1)
 	}
-	concurrentLocal := tok.overlapped || c.inoWriteSeq[ino] != tok.seq || c.inoActiveWrite[ino] > 0
-	concurrentExt = c.inoExtGen[ino] != tok.extGen || c.extResetGen.Load() != tok.resetGen
+	concurrentLocal := tok.overlapped || c.inoWriteSeq[ino] != tok.seq || c.inoActiveWrite[ino] > 1
+	concurrentExt = c.inoExtGen[ino] != tok.extGen ||
+		c.extResetGen.Load() != tok.resetGen ||
+		c.activeTruncCreates > 0 ||
+		c.truncCreateSeq != tok.truncCreateSeq
+
+	if attr.Revision > 0 {
+		c.meta.observeRev(ino, attr.Revision)
+	}
 
 	switch {
-	case concurrentExt:
+	case concurrentExt || concurrentLocal:
 		c.meta.invalidateAttr(ino)
 		c.data.invalidateInodeL1(ino)
 		invalidateL2 = true
@@ -291,6 +473,7 @@ func (c *FS) commitWriteThrough(
 		c.meta.putAttrIfNewer(attr, now)
 	default:
 		if curAttr, ok := c.meta.getAttr(ino, now); ok && curAttr.Revision > attr.Revision {
+			releaseActiveWrite()
 			c.inoMutMu.Unlock()
 			return
 		}
@@ -298,7 +481,7 @@ func (c *FS) commitWriteThrough(
 		if hasPrevAttr {
 			prevRev = prevAttr.Revision
 		}
-		if len(normalized) == 0 && hasPrevAttr && prevAttr.Size == attr.Size && prevRev == attr.Revision && !concurrentLocal {
+		if len(normalized) == 0 && hasPrevAttr && prevAttr.Size == attr.Size && prevRev == attr.Revision {
 			c.meta.putAttrIfNewer(attr, now)
 		} else {
 			hasSizeChange := !hasPrevAttr || prevAttr.Size != attr.Size
@@ -306,13 +489,14 @@ func (c *FS) commitWriteThrough(
 			// reusing untouched cached blocks or patching partial blocks: a CAS
 			// retry after a concurrent client's mutation jumps by >=2 revisions,
 			// so stale prevRev bytes must never be merged with our partial write.
-			contiguous := prevRev > 0 && attr.Revision == prevRev+1 && !concurrentLocal && (len(normalized) > 0 || hasSizeChange)
+			contiguous := prevRev > 0 && attr.Revision == prevRev+1 && (len(normalized) > 0 || hasSizeChange)
 			l2Writes, invalidateL2 = c.data.applyWriteThroughL1(
 				ino, prevRev, attr.Revision, attr.Size, normalized, touched, contiguous, now,
 			)
 			c.meta.putAttrIfNewer(attr, now)
 		}
 	}
+	releaseActiveWrite()
 	c.inoMutMu.Unlock()
 
 	if invalidateL2 {
@@ -362,6 +546,8 @@ func (c *FS) onEvent(ev inofs.CacheEvent) {
 			}
 			c.meta.invalidateDirListingOnly(ev.ParentIno)
 			c.meta.invalidateAttr(ev.ParentIno)
+		} else {
+			c.meta.bumpAllDirMutGens()
 		}
 		if ev.Ino != 0 {
 			c.bumpInodeExtGen(ev.Ino)
@@ -376,6 +562,8 @@ func (c *FS) onEvent(ev inofs.CacheEvent) {
 		if dirIno != 0 {
 			c.meta.invalidateAttr(dirIno)
 			c.meta.invalidateDir(dirIno)
+		} else {
+			c.meta.bumpAllDirMutGens()
 		}
 		c.resetDirParents()
 	case inofs.EventInodeRemoved:
@@ -385,10 +573,13 @@ func (c *FS) onEvent(ev inofs.CacheEvent) {
 			}
 			c.meta.invalidateDirListingOnly(ev.ParentIno)
 			c.meta.invalidateAttr(ev.ParentIno)
+		} else {
+			c.meta.bumpAllDirMutGens()
 		}
 		if ev.Ino != 0 {
 			c.bumpInodeExtGen(ev.Ino)
 			c.meta.invalidateAttr(ev.Ino)
+			c.meta.forgetInoRev(ev.Ino)
 			c.meta.invalidateDir(ev.Ino)
 			c.data.invalidateInode(ev.Ino)
 		}
@@ -440,14 +631,16 @@ func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	case lookupHitNegative:
 		return inofs.Attr{}, inofs.ErrNotFound
 	case lookupHitPositive:
-		if attr, ok := c.meta.getAttr(childIno, now); ok {
-			if c.tryAcquireLookupPin(ctx, attr.Ino) {
-				return attr, nil
+		if !c.isWriteActive(childIno) {
+			if attr, ok := c.meta.getAttr(childIno, now); ok {
+				if c.tryAcquireLookupPin(ctx, attr.Ino) {
+					return attr, nil
+				}
+				c.meta.invalidateDentry(parent, name)
+				c.meta.invalidateAttr(childIno)
+				c.meta.invalidateDirListingOnly(parent)
+				break
 			}
-			c.meta.invalidateDentry(parent, name)
-			c.meta.invalidateAttr(childIno)
-			c.meta.invalidateDirListingOnly(parent)
-			break
 		}
 		if !c.tryAcquireLookupPin(ctx, childIno) {
 			c.meta.invalidateDentry(parent, name)
@@ -472,25 +665,27 @@ func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 		c.meta.invalidateDirListingOnly(parent)
 	}
 
-	startGen := c.cacheGen.Load()
-	parentSeq, parentBusy := c.snapshotDirParentGen()
+	fence := c.meta.dirPrefetchSnapshot(parent)
+	parentSnap := c.snapshotDirParentFor(parent)
 	attr, err := c.Inner.Lookup(ctx, parent, name)
 	if err != nil {
 		if errors.Is(err, inofs.ErrNotFound) {
-			if c.cacheGen.Load() == startGen {
-				c.meta.putDentryNegative(parent, name, time.Now())
-			}
+			c.meta.putDentryNegativeIfUnchanged(parent, name, fence, time.Now())
 			c.noteLookupMiss(parent, name)
 		}
 		return inofs.Attr{}, err
 	}
-	if c.cacheGen.Load() == startGen {
-		ts := time.Now()
-		c.meta.putDentryPositive(parent, name, attr.Ino, ts)
-		c.putAttrIfNewer(attr, ts)
-		if attr.Kind == inofs.KindDir && name != "." && name != ".." {
-			c.recordDirParentIfUnchanged(attr.Ino, parent, parentSeq, parentBusy)
-		}
+	ts := time.Now()
+	allowAttr := !c.isWriteActive(attr.Ino)
+	dirUnchanged, revAdvanced := c.meta.putLookupPositiveIfUnchanged(parent, name, attr, fence, allowAttr, ts)
+	if !allowAttr && c.meta.observeRev(attr.Ino, attr.Revision) {
+		revAdvanced = true
+	}
+	if revAdvanced {
+		c.data.invalidateInode(attr.Ino)
+	}
+	if dirUnchanged && attr.Kind == inofs.KindDir && name != "." && name != ".." {
+		c.recordDirParentIfUnchanged(attr.Ino, parent, parentSnap)
 	}
 	c.noteLookupMiss(parent, name)
 	return attr, nil
@@ -506,13 +701,13 @@ func (c *FS) SeedPublishedRoot(root inofs.Attr, probeStart time.Time) {
 
 func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	bypass := inofs.BypassCacheFrom(ctx)
-	if !bypass {
+	if !bypass && !c.isWriteActive(ino) {
 		now := time.Now()
 		if attr, ok := c.meta.getAttr(ino, now); ok {
 			return attr, nil
 		}
 	}
-	startGen := c.cacheGen.Load()
+	fence := c.meta.snapshotAttrFence(ino)
 	attr, err := c.Inner.GetAttr(ctx, ino)
 	if err != nil {
 		if bypass && errors.Is(err, inofs.ErrNotFound) {
@@ -520,8 +715,12 @@ func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 		}
 		return inofs.Attr{}, err
 	}
-	if c.cacheGen.Load() == startGen {
-		c.putAttrIfNewer(attr, time.Now())
+	if !c.isWriteActive(ino) {
+		if revAdvanced, _ := c.meta.putAttrIfUnchanged(attr, fence, time.Now()); revAdvanced {
+			c.data.invalidateInode(attr.Ino)
+		}
+	} else if c.meta.observeRev(attr.Ino, attr.Revision) {
+		c.data.invalidateInode(attr.Ino)
 	}
 	if c.meta.stalePublishedAttr(attr) {
 		return inofs.Attr{}, inofs.ErrAgain
@@ -531,8 +730,8 @@ func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 
 func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
 	c.cacheGen.Add(1)
-	c.meta.bumpInoAttrMut(ino)
 	if req.Size == nil {
+		c.meta.invalidateAttr(ino)
 		attr, err := c.Inner.SetAttr(ctx, ino, req)
 		if err != nil {
 			c.meta.invalidateAttr(ino)
@@ -540,18 +739,27 @@ func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			return inofs.Attr{}, err
 		}
 		c.meta.bumpInoAttrMut(ino)
-		c.putAttrIfNewer(attr, time.Now())
+		if !c.isWriteActive(ino) {
+			c.putAttrIfNewer(attr, time.Now())
+		} else {
+			c.bumpInodeExtGen(ino)
+			if c.meta.observeRev(attr.Ino, attr.Revision) {
+				c.data.invalidateInode(attr.Ino)
+			}
+			c.meta.invalidateAttr(ino)
+		}
 		c.cacheGen.Add(1)
 		return attr, nil
 	}
 
 	prevAttr, hasPrevAttr := c.meta.getAttr(ino, time.Now())
 	tok := c.beginInodeWrite(ino)
+	c.meta.invalidateAttr(ino)
 	attr, err := c.Inner.SetAttr(ctx, ino, req)
 	if err != nil {
-		c.endInodeWriteError(ino)
 		c.meta.invalidateAttr(ino)
 		c.data.invalidateInode(ino)
+		c.endInodeWriteError(ino)
 		c.cacheGen.Add(1)
 		return inofs.Attr{}, err
 	}
@@ -561,12 +769,48 @@ func (c *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	return attr, nil
 }
 
-func (c *FS) snapshotDirParentGen() (uint64, bool) {
+type dirParentSnap struct {
+	resetEpoch      uint64
+	delSeq          uint64
+	renameSeq       uint64
+	affectingBefore []chan struct{}
+}
+
+func (c *FS) snapshotDirParentFor(dirIno uint64) dirParentSnap {
 	c.dirRenameMu.Lock()
-	epoch := c.dirParentEpoch
-	busy := len(c.dirRenameActive) > 0
+	snap := dirParentSnap{
+		resetEpoch: c.dirParentResetEpoch,
+		delSeq:     c.dirParentDelSeq,
+		renameSeq:  c.dirRenameSeq,
+	}
+	for _, a := range c.dirRenameActive {
+		if c.canDirRenameAffectLocked(dirIno, a.srcIno) {
+			snap.affectingBefore = append(snap.affectingBefore, a.done)
+		}
+	}
 	c.dirRenameMu.Unlock()
-	return epoch, busy
+	return snap
+}
+
+type renamePreSnap struct {
+	resetEpoch uint64
+	delSeq     uint64
+	renameSeq  uint64
+	metaSnap   renameParentsMetaSnap
+}
+
+func (c *FS) snapshotRenamePre(oldParent, newParent uint64) renamePreSnap {
+	c.dirRenameMu.Lock()
+	resetEpoch := c.dirParentResetEpoch
+	delSeq := c.dirParentDelSeq
+	renameSeq := c.dirRenameSeq
+	c.dirRenameMu.Unlock()
+	return renamePreSnap{
+		resetEpoch: resetEpoch,
+		delSeq:     delSeq,
+		renameSeq:  renameSeq,
+		metaSnap:   c.meta.snapshotRenameParents(oldParent, newParent),
+	}
 }
 
 type renameFenceEntry struct {
@@ -576,12 +820,24 @@ type renameFenceEntry struct {
 }
 
 type renameFence struct {
-	fs              *FS
-	ownActive       int
-	identitiesValid bool
-	snapIntervened  bool
-	postRegEpoch    uint64
-	entries         []renameFenceEntry
+	fs                   *FS
+	ownActive            int
+	identitiesValid      bool
+	srcConflictedAtBegin bool
+	dstConflictedAtBegin bool
+	postRegResetEpoch    uint64
+	postRegDelSeq        uint64
+	postRegRenameSeq     uint64
+	entries              []renameFenceEntry
+}
+
+func (f *renameFence) ownsID(id uint64) bool {
+	for _, e := range f.entries {
+		if e.id == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *renameFence) finish() {
@@ -591,10 +847,17 @@ func (f *renameFence) finish() {
 	c := f.fs
 	c.dirRenameMu.Lock()
 	c.dirRenameSeq++
-	c.dirParentEpoch++
 	endSeq := c.dirRenameSeq
 	for _, e := range f.entries {
 		delete(c.dirRenameActive, e.id)
+		// Deduplicate by srcIno so repeated renames of the same sibling directory
+		// never evict unrelated entries or advance dirRenameEvictedSeq.
+		for i := len(c.dirRenameRecent) - 1; i >= 0; i-- {
+			if c.dirRenameRecent[i].srcIno == e.srcIno {
+				c.dirRenameRecent = append(c.dirRenameRecent[:i], c.dirRenameRecent[i+1:]...)
+				break
+			}
+		}
 		c.dirRenameRecent = append(c.dirRenameRecent, completedDirRename{seq: endSeq, srcIno: e.srcIno})
 	}
 	if len(c.dirRenameRecent) > maxRecentDirRenames {
@@ -608,26 +871,58 @@ func (f *renameFence) finish() {
 	}
 }
 
-// beginRenameFence validates that dirParentEpoch did not advance between
-// capturing cached src/dst identities and registering active dir-rename fences.
-// When an intervening event or rename invalidated the pre-read identities, it
-// conservatively registers a wildcard fence (srcIno=0) regardless of the stale
-// kind check and marks identitiesValid=false so applyRenameDirParents will not
-// publish parent links from stale identities.
+// beginRenameFence validates that neither parent directory nor external
+// namespace state changed between capturing cached src/dst identities and
+// registering active dir-rename fences. Unrelated mutations in other
+// directories leave identitiesValid=true so sibling workloads never degrade to
+// mount-wide wildcard fencing. When an intervening event or parent mutation
+// invalidated the pre-read identities, it conservatively registers a wildcard
+// fence (srcIno=0) and marks identitiesValid=false so applyRenameDirParents
+// will not publish parent links from stale identities.
 func (c *FS) beginRenameFence(
-	preEpoch, preCacheGen uint64,
+	pre renamePreSnap,
+	oldParent, newParent uint64,
 	hasSrc, isPotentialDir bool, srcIno uint64,
 	exchange, hasDst, isPotentialDstDir bool, dstIno uint64,
 ) *renameFence {
 	c.dirRenameMu.Lock()
 	defer c.dirRenameMu.Unlock()
-	identitiesValid := c.dirParentEpoch == preEpoch && c.cacheGen.Load() == preCacheGen
-	hadOtherActive := len(c.dirRenameActive) > 0
+
+	identitiesValid := c.dirParentResetEpoch == pre.resetEpoch &&
+		(!hasSrc || c.dirParentDelInoSeq[srcIno] <= pre.delSeq) &&
+		(!exchange || !hasDst || c.dirParentDelInoSeq[dstIno] <= pre.delSeq) &&
+		pre.renameSeq >= c.dirRenameEvictedSeq &&
+		c.meta.renameParentsUnchanged(oldParent, newParent, pre.metaSnap)
+
+	if identitiesValid && (hasSrc || (exchange && hasDst)) {
+		for i := len(c.dirRenameRecent) - 1; i >= 0 && c.dirRenameRecent[i].seq > pre.renameSeq; i-- {
+			r := c.dirRenameRecent[i]
+			if r.srcIno == 0 || (hasSrc && r.srcIno == srcIno) || (exchange && hasDst && r.srcIno == dstIno) {
+				identitiesValid = false
+				break
+			}
+		}
+	}
+
+	var srcConflictedAtBegin, dstConflictedAtBegin bool
+	for _, a := range c.dirRenameActive {
+		if a.srcIno == 0 {
+			srcConflictedAtBegin = true
+			dstConflictedAtBegin = true
+			break
+		}
+		if hasSrc && a.srcIno == srcIno {
+			srcConflictedAtBegin = true
+		}
+		if exchange && hasDst && a.srcIno == dstIno {
+			dstConflictedAtBegin = true
+		}
+	}
+
 	var entries []renameFenceEntry
 	addActive := func(ino uint64) {
 		done := make(chan struct{})
 		c.dirRenameSeq++
-		c.dirParentEpoch++
 		c.dirRenameNextID++
 		id := c.dirRenameNextID
 		if c.dirRenameActive == nil {
@@ -655,13 +950,82 @@ func (c *FS) beginRenameFence(
 		}
 	}
 	return &renameFence{
-		fs:              c,
-		ownActive:       len(entries),
-		identitiesValid: identitiesValid,
-		snapIntervened:  !identitiesValid || hadOtherActive,
-		postRegEpoch:    c.dirParentEpoch,
-		entries:         entries,
+		fs:                   c,
+		ownActive:            len(entries),
+		identitiesValid:      identitiesValid,
+		srcConflictedAtBegin: srcConflictedAtBegin,
+		dstConflictedAtBegin: dstConflictedAtBegin,
+		postRegResetEpoch:    c.dirParentResetEpoch,
+		postRegDelSeq:        c.dirParentDelSeq,
+		postRegRenameSeq:     c.dirRenameSeq,
+		entries:              entries,
 	}
+}
+
+func (c *FS) setDirParentLocked(childIno, parentIno uint64) {
+	if childIno == 0 || childIno == inofs.RootIno || parentIno == 0 || childIno == parentIno {
+		return
+	}
+	if c.dirParent == nil {
+		c.dirParent = make(map[uint64]uint64)
+	} else if _, exists := c.dirParent[childIno]; !exists && len(c.dirParent) >= maxTrackedExtInvGens {
+		c.dirParentResetEpoch++
+		clear(c.dirParent)
+	}
+	c.dirParent[childIno] = parentIno
+}
+
+func (c *FS) recordDirParentDeleteLocked(dirIno uint64) {
+	if dirIno == 0 || dirIno == inofs.RootIno {
+		return
+	}
+	delete(c.dirParent, dirIno)
+	if c.dirParentDelInoSeq == nil {
+		c.dirParentDelInoSeq = make(map[uint64]uint64)
+	} else if _, exists := c.dirParentDelInoSeq[dirIno]; !exists && len(c.dirParentDelInoSeq) >= maxTrackedExtInvGens {
+		c.dirParentResetEpoch++
+		clear(c.dirParentDelInoSeq)
+	}
+	c.dirParentDelSeq++
+	c.dirParentDelInoSeq[dirIno] = c.dirParentDelSeq
+}
+
+func (c *FS) deleteDirParentChildrenLocked(parentIno uint64) {
+	for child, p := range c.dirParent {
+		if p == parentIno {
+			c.recordDirParentDeleteLocked(child)
+		}
+	}
+}
+
+func (c *FS) isRenameTargetCleanLocked(targetIno uint64, conflictedAtBegin bool, fence *renameFence) bool {
+	if !fence.identitiesValid || conflictedAtBegin {
+		return false
+	}
+	if c.dirParentResetEpoch != fence.postRegResetEpoch {
+		return false
+	}
+	if c.dirParentDelInoSeq[targetIno] > fence.postRegDelSeq {
+		return false
+	}
+	if fence.postRegRenameSeq < c.dirRenameEvictedSeq {
+		return false
+	}
+	for id, a := range c.dirRenameActive {
+		if fence.ownsID(id) {
+			continue
+		}
+		if a.srcIno == 0 || a.srcIno == targetIno {
+			return false
+		}
+	}
+	for i := len(c.dirRenameRecent) - 1; i >= 0 && c.dirRenameRecent[i].seq > fence.postRegRenameSeq; i-- {
+		r := c.dirRenameRecent[i]
+		if r.srcIno == 0 || r.srcIno == targetIno {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *FS) applyRenameDirParents(
@@ -676,105 +1040,133 @@ func (c *FS) applyRenameDirParents(
 	c.dirRenameMu.Lock()
 	defer c.dirRenameMu.Unlock()
 	if !fence.identitiesValid {
-		// Cached src/dst identities raced with an intervening namespace mutation;
-		// never publish links from stale identities and drop cached ancestry.
-		c.dirParentEpoch++
-		clear(c.dirParent)
+		// Cached src/dst identities raced with an intervening mutation; never
+		// publish links from stale identities and drop cached ancestry for the
+		// potentially affected entries without wiping unrelated subtrees.
+		if hasSrc {
+			c.recordDirParentDeleteLocked(srcIno)
+		}
+		if hasInvSrc {
+			c.recordDirParentDeleteLocked(invSrcIno)
+		}
+		if hasDst {
+			c.recordDirParentDeleteLocked(dstIno)
+		}
+		if hasInvDst {
+			c.recordDirParentDeleteLocked(invDstIno)
+		}
+		if oldParent != newParent {
+			if oldParent != 0 {
+				c.deleteDirParentChildrenLocked(oldParent)
+			}
+			if exchange && newParent != 0 {
+				c.deleteDirParentChildrenLocked(newParent)
+			}
+		}
 		return
 	}
-	clean := !fence.snapIntervened && c.dirParentEpoch == fence.postRegEpoch && len(c.dirRenameActive) == fence.ownActive
 	if isPotentialDir {
 		if hasSrc {
-			if clean && srcIno != 0 && srcIno != inofs.RootIno && newParent != 0 && srcIno != newParent {
-				if c.dirParent == nil {
-					c.dirParent = make(map[uint64]uint64)
-				} else if len(c.dirParent) >= maxTrackedExtInvGens {
-					clear(c.dirParent)
-				}
-				c.dirParent[srcIno] = newParent
+			srcClean := c.isRenameTargetCleanLocked(srcIno, fence.srcConflictedAtBegin, fence)
+			if srcClean && srcIno != 0 && srcIno != inofs.RootIno && newParent != 0 && srcIno != newParent {
+				c.setDirParentLocked(srcIno, newParent)
 			} else if srcIno != 0 && srcIno != inofs.RootIno {
-				// Another rename or remote event intervened: drop any cached parent edge
-				// so future listings fall back to conservative fencing instead of a stale chain.
-				delete(c.dirParent, srcIno)
-				c.dirParentEpoch++
+				// Another rename on srcIno or remote event intervened: drop any cached
+				// parent edge so future listings fall back to conservative fencing.
+				c.recordDirParentDeleteLocked(srcIno)
 			}
 		} else {
 			// Source identity was cold or expired: never publish a link for an
 			// expired entry, drop any stale link for invSrcIno, and drop cached
 			// parent links under oldParent when moving across parents.
-			if hasInvSrc && invSrcIno != 0 && invSrcIno != inofs.RootIno {
-				delete(c.dirParent, invSrcIno)
-				c.dirParentEpoch++
+			if hasInvSrc {
+				c.recordDirParentDeleteLocked(invSrcIno)
 			}
 			if oldParent != newParent && oldParent != 0 {
-				c.dirParentEpoch++
-				for child, p := range c.dirParent {
-					if p == oldParent {
-						delete(c.dirParent, child)
-					}
-				}
+				c.deleteDirParentChildrenLocked(oldParent)
 			}
 		}
 	}
 	if exchange {
 		if isPotentialDstDir {
 			if hasDst {
-				if clean && dstIno != 0 && dstIno != inofs.RootIno && oldParent != 0 && dstIno != oldParent {
-					if c.dirParent == nil {
-						c.dirParent = make(map[uint64]uint64)
-					} else if len(c.dirParent) >= maxTrackedExtInvGens {
-						clear(c.dirParent)
-					}
-					c.dirParent[dstIno] = oldParent
+				dstClean := c.isRenameTargetCleanLocked(dstIno, fence.dstConflictedAtBegin, fence)
+				if dstClean && dstIno != 0 && dstIno != inofs.RootIno && oldParent != 0 && dstIno != oldParent {
+					c.setDirParentLocked(dstIno, oldParent)
 				} else if dstIno != 0 && dstIno != inofs.RootIno {
-					delete(c.dirParent, dstIno)
-					c.dirParentEpoch++
+					c.recordDirParentDeleteLocked(dstIno)
 				}
 			} else {
-				if hasInvDst && invDstIno != 0 && invDstIno != inofs.RootIno {
-					delete(c.dirParent, invDstIno)
-					c.dirParentEpoch++
+				if hasInvDst {
+					c.recordDirParentDeleteLocked(invDstIno)
 				}
 				if oldParent != newParent && newParent != 0 {
-					c.dirParentEpoch++
-					for child, p := range c.dirParent {
-						if p == newParent {
-							delete(c.dirParent, child)
-						}
-					}
+					c.deleteDirParentChildrenLocked(newParent)
 				}
 			}
 		}
 	} else {
-		if hasDst && (!hasSrc || dstIno != srcIno) && dstIno != 0 && dstIno != inofs.RootIno {
-			delete(c.dirParent, dstIno)
-			c.dirParentEpoch++
+		if hasDst && (!hasSrc || dstIno != srcIno) {
+			c.recordDirParentDeleteLocked(dstIno)
 		}
-		if hasInvDst && (!hasSrc || invDstIno != srcIno) && invDstIno != 0 && invDstIno != inofs.RootIno {
-			delete(c.dirParent, invDstIno)
-			c.dirParentEpoch++
+		if hasInvDst && (!hasSrc || invDstIno != srcIno) && (!hasDst || invDstIno != dstIno) {
+			c.recordDirParentDeleteLocked(invDstIno)
 		}
 	}
 }
 
-func (c *FS) recordDirParentIfUnchanged(childIno, parentIno, snapEpoch uint64, snapBusy bool) {
-	if snapBusy || childIno == 0 || childIno == inofs.RootIno || parentIno == 0 || childIno == parentIno {
+func (c *FS) isDirParentSnapshotSafeForParentLocked(parentIno uint64, snap dirParentSnap) bool {
+	if c.dirParentResetEpoch != snap.resetEpoch {
+		return false
+	}
+	if len(snap.affectingBefore) > 0 || snap.renameSeq < c.dirRenameEvictedSeq {
+		return false
+	}
+	for _, a := range c.dirRenameActive {
+		if a.srcIno == 0 || c.canDirRenameAffectLocked(parentIno, a.srcIno) {
+			return false
+		}
+	}
+	for i := len(c.dirRenameRecent) - 1; i >= 0 && c.dirRenameRecent[i].seq > snap.renameSeq; i-- {
+		r := c.dirRenameRecent[i]
+		if r.srcIno == 0 || c.canDirRenameAffectLocked(parentIno, r.srcIno) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *FS) isDirChildUnmovedLocked(childIno uint64, snap dirParentSnap) bool {
+	if c.dirParentDelInoSeq[childIno] > snap.delSeq {
+		return false
+	}
+	for _, a := range c.dirRenameActive {
+		if a.srcIno == 0 || a.srcIno == childIno {
+			return false
+		}
+	}
+	for i := len(c.dirRenameRecent) - 1; i >= 0 && c.dirRenameRecent[i].seq > snap.renameSeq; i-- {
+		r := c.dirRenameRecent[i]
+		if r.srcIno == 0 || r.srcIno == childIno {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *FS) recordDirParentIfUnchanged(childIno, parentIno uint64, snap dirParentSnap) {
+	if childIno == 0 || childIno == inofs.RootIno || parentIno == 0 || childIno == parentIno {
 		return
 	}
 	c.dirRenameMu.Lock()
-	if c.dirParentEpoch == snapEpoch && len(c.dirRenameActive) == 0 {
-		if c.dirParent == nil {
-			c.dirParent = make(map[uint64]uint64)
-		} else if len(c.dirParent) >= maxTrackedExtInvGens {
-			clear(c.dirParent)
-		}
-		c.dirParent[childIno] = parentIno
+	if c.isDirParentSnapshotSafeForParentLocked(parentIno, snap) && c.isDirChildUnmovedLocked(childIno, snap) {
+		c.setDirParentLocked(childIno, parentIno)
 	}
 	c.dirRenameMu.Unlock()
 }
 
-func (c *FS) recordDirChildrenParentsIfUnchanged(parentIno uint64, entries []inofs.DirEntry, snapEpoch uint64, snapBusy bool) {
-	if snapBusy || parentIno == 0 || len(entries) == 0 {
+func (c *FS) recordDirChildrenParentsIfUnchanged(parentIno uint64, entries []inofs.DirEntry, snap dirParentSnap) {
+	if parentIno == 0 || len(entries) == 0 {
 		return
 	}
 	hasDir := false
@@ -789,16 +1181,13 @@ func (c *FS) recordDirChildrenParentsIfUnchanged(parentIno uint64, entries []ino
 		return
 	}
 	c.dirRenameMu.Lock()
-	if c.dirParentEpoch == snapEpoch && len(c.dirRenameActive) == 0 {
-		if c.dirParent == nil {
-			c.dirParent = make(map[uint64]uint64)
-		} else if len(c.dirParent) >= maxTrackedExtInvGens {
-			clear(c.dirParent)
-		}
+	if c.isDirParentSnapshotSafeForParentLocked(parentIno, snap) {
 		for i := range entries {
 			e := entries[i]
 			if e.Kind == inofs.KindDir && e.Name != "." && e.Name != ".." && e.Ino != 0 && e.Ino != inofs.RootIno && e.Ino != parentIno {
-				c.dirParent[e.Ino] = parentIno
+				if c.isDirChildUnmovedLocked(e.Ino, snap) {
+					c.setDirParentLocked(e.Ino, parentIno)
+				}
 			}
 		}
 	}
@@ -810,14 +1199,13 @@ func (c *FS) deleteDirParent(dirIno uint64) {
 		return
 	}
 	c.dirRenameMu.Lock()
-	c.dirParentEpoch++
-	delete(c.dirParent, dirIno)
+	c.recordDirParentDeleteLocked(dirIno)
 	c.dirRenameMu.Unlock()
 }
 
 func (c *FS) resetDirParents() {
 	c.dirRenameMu.Lock()
-	c.dirParentEpoch++
+	c.dirParentResetEpoch++
 	clear(c.dirParent)
 	c.dirRenameMu.Unlock()
 }
@@ -881,8 +1269,8 @@ func (c *FS) checkDirRenameOverlap(dirIno, startSeq uint64, affectingBefore []ch
 		}
 	}
 	if !overlapped {
-		for _, r := range c.dirRenameRecent {
-			if r.seq > startSeq && c.canDirRenameAffectLocked(dirIno, r.srcIno) {
+		for i := len(c.dirRenameRecent) - 1; i >= 0 && c.dirRenameRecent[i].seq > startSeq; i-- {
+			if c.canDirRenameAffectLocked(dirIno, c.dirRenameRecent[i].srcIno) {
 				overlapped = true
 				break
 			}
@@ -892,15 +1280,23 @@ func (c *FS) checkDirRenameOverlap(dirIno, startSeq uint64, affectingBefore []ch
 	return overlapped, waitChans
 }
 
-func (c *FS) waitDirRenames(ctx context.Context, chans []chan struct{}) error {
-	if len(chans) == 0 {
-		return nil
-	}
+func (c *FS) dirRenameDeadline() time.Time {
 	timeout := c.dirRenameWaitTimeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	timer := time.NewTimer(timeout)
+	return time.Now().Add(timeout)
+}
+
+func (c *FS) waitDirRenamesUntil(ctx context.Context, chans []chan struct{}, deadline time.Time) error {
+	if len(chans) == 0 {
+		return nil
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return inofs.ErrAgain
+	}
+	timer := time.NewTimer(remaining)
 	defer timer.Stop()
 	for _, ch := range chans {
 		select {
@@ -959,11 +1355,11 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 		return page.Entries, err
 	}
 
-	const maxDirRenameRetries = 3
+	deadline := c.dirRenameDeadline()
 	var waitChans []chan struct{}
 	for attempt := range maxDirRenameRetries {
 		if attempt > 0 {
-			if err := c.waitDirRenames(ctx, waitChans); err != nil {
+			if err := c.waitDirRenamesUntil(ctx, waitChans, deadline); err != nil {
 				return nil, err
 			}
 			if entries, ok := c.meta.getDir(ino, time.Now()); ok {
@@ -971,26 +1367,35 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 			}
 		}
 		startGen := c.cacheGen.Load()
-		parentSeq, parentBusy := c.snapshotDirParentGen()
-		startRenameSeq, affectingBefore := c.snapshotDirRenameFor(ino)
+		fence := c.meta.dirPrefetchSnapshot(ino)
+		parentSnap := c.snapshotDirParentFor(ino)
 		entries, err := c.Inner.ReadDir(ctx, ino)
 		if err != nil {
 			return nil, err
 		}
-		if overlapped, nextWait := c.checkDirRenameOverlap(ino, startRenameSeq, affectingBefore); overlapped {
+		if overlapped, nextWait := c.checkDirRenameOverlap(ino, parentSnap.renameSeq, parentSnap.affectingBefore); overlapped {
 			waitChans = nextWait
 			if attempt+1 < maxDirRenameRetries {
+				if len(waitChans) == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					if !time.Now().Before(deadline) {
+						return nil, inofs.ErrAgain
+					}
+				}
 				continue
 			}
 			// Never return or cache a potentially torn listing.
 			return nil, inofs.ErrAgain
 		}
-		if c.cacheGen.Load() == startGen {
-			revAdvanced := c.meta.putDir(ino, entries, time.Now())
+		activeWrites := c.snapshotActiveWrites()
+		revAdvanced, installed := c.meta.putDirIfUnchangedWithActiveWrites(ino, entries, fence, activeWrites, time.Now(), true)
+		if installed {
 			for _, changedIno := range revAdvanced {
 				c.data.invalidateInode(changedIno)
 			}
-			c.recordDirChildrenParentsIfUnchanged(ino, entries, parentSeq, parentBusy)
+			c.recordDirChildrenParentsIfUnchanged(ino, entries, parentSnap)
 			c.maybeSpawnReadDirPrefetch(entries, startGen)
 		}
 		return entries, nil
@@ -999,24 +1404,71 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 }
 
 func (c *FS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+	trunc := int(flags)&os.O_TRUNC != 0 && int(flags)&os.O_EXCL == 0
+	var existingIno uint64
 	c.cacheGen.Add(1)
+	if trunc {
+		if ino, res := c.meta.getDentry(parent, name, time.Now()); res == lookupHitPositive {
+			existingIno = ino
+		}
+		c.beginTruncCreate(existingIno)
+		if existingIno != 0 {
+			c.meta.invalidateAttr(existingIno)
+		}
+	}
 	c.meta.bumpDirMutGen(parent)
 	attr, innerFile, err := c.Inner.Create(ctx, parent, name, mode, flags)
 	if err != nil {
 		c.meta.invalidateDentry(parent, name)
 		c.meta.invalidateDirListingOnly(parent)
+		if trunc {
+			if existingIno != 0 {
+				c.meta.invalidateAttr(existingIno)
+				c.data.invalidateInode(existingIno)
+			}
+			// If a truncating Create fails without returning the target inode
+			// (e.g., cold dentry + lost reply after remote SetAttr(size=0)),
+			// we cannot tell which open inode may have been truncated on the
+			// server. Drop cached attrs and L1 blocks before releasing the
+			// active-truncate fence so open handles revalidate against backend.
+			if existingIno == 0 || !c.cfg.Exclusive {
+				c.bumpResetGen()
+				c.meta.invalidateAllAttrs()
+				c.data.resetL1()
+			}
+			c.endTruncCreate(existingIno, 0)
+		}
 		c.cacheGen.Add(1)
 		return inofs.Attr{}, nil, err
 	}
 	now := time.Now()
-	c.bumpInodeExtGen(attr.Ino)
+	if !trunc {
+		c.bumpInodeExtGen(attr.Ino)
+	}
 	c.meta.bumpDirMutGen(parent)
 	c.meta.bumpInoAttrMut(attr.Ino)
 	c.meta.touchParentAttr(parent, 0, now)
 	c.meta.putDentryPositive(parent, name, attr.Ino, now)
 	c.meta.dirAddChild(parent, name, attr, now)
+	if trunc {
+		c.meta.invalidateAttr(attr.Ino)
+	}
 	c.data.invalidateInode(attr.Ino)
-	c.putAttrIfNewer(attr, now)
+	if trunc && existingIno != 0 && existingIno != attr.Ino {
+		c.meta.invalidateAttr(existingIno)
+		c.data.invalidateInode(existingIno)
+	}
+	if trunc {
+		c.endTruncCreate(existingIno, attr.Ino)
+	}
+	if !c.isWriteActive(attr.Ino) {
+		c.putAttrIfNewer(attr, now)
+	} else {
+		if c.meta.observeRev(attr.Ino, attr.Revision) {
+			c.data.invalidateInode(attr.Ino)
+		}
+		c.meta.invalidateAttr(attr.Ino)
+	}
 	c.cacheGen.Add(1)
 	return attr, &cachedFile{
 		fs:         c,
@@ -1031,24 +1483,18 @@ func (c *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 	trunc := int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags)
 	if trunc {
 		c.cacheGen.Add(1)
-		c.bumpInodeExtGen(ino)
-		c.meta.bumpInoAttrMut(ino)
+		c.beginInodeExtWrite(ino)
+		c.meta.invalidateAttr(ino)
 	}
 	innerFile, err := c.Inner.Open(ctx, ino, flags)
-	if err != nil {
-		if trunc {
-			c.bumpInodeExtGen(ino)
-			c.meta.invalidateAttr(ino)
-			c.data.invalidateInode(ino)
-			c.cacheGen.Add(1)
-		}
-		return nil, err
-	}
 	if trunc {
-		c.bumpInodeExtGen(ino)
 		c.meta.invalidateAttr(ino)
 		c.data.invalidateInode(ino)
+		c.endInodeExtWrite(ino)
 		c.cacheGen.Add(1)
+	}
+	if err != nil {
+		return nil, err
 	}
 	f := &cachedFile{
 		fs:         c,
@@ -1070,9 +1516,9 @@ func (c *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 }
 
 func (c *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
-	parentEpoch, parentBusy := c.snapshotDirParentGen()
-	myGen := c.cacheGen.Add(1)
-	c.meta.bumpDirMutGen(parent)
+	parentSnap := c.snapshotDirParentFor(parent)
+	c.cacheGen.Add(1)
+	parentFence := c.meta.bumpAndSnapshotDirMut(parent)
 	attr, err := c.Inner.Mkdir(ctx, parent, name, mode)
 	if err != nil {
 		c.meta.invalidateDentry(parent, name)
@@ -1081,23 +1527,13 @@ func (c *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 		return inofs.Attr{}, err
 	}
 	now := time.Now()
-	c.meta.bumpDirMutGen(parent)
-	c.meta.bumpInoAttrMut(attr.Ino)
-	c.meta.touchParentAttr(parent, 1, now)
-	if c.cacheGen.Load() == myGen {
-		c.meta.putDentryPositive(parent, name, attr.Ino, now)
-		c.meta.dirAddChild(parent, name, attr, now)
-		c.meta.markDirEmpty(attr.Ino, now)
-		c.putAttrIfNewer(attr, now)
-		c.recordDirParentIfUnchanged(attr.Ino, parent, parentEpoch, parentBusy)
+	clean, revAdvanced := c.meta.commitMkdir(parent, name, attr, parentFence, now)
+	if revAdvanced {
+		c.data.invalidateInode(attr.Ino)
+	}
+	if clean {
+		c.recordDirParentIfUnchanged(attr.Ino, parent, parentSnap)
 	} else {
-		// Another local mutation or SSE event raced with Mkdir: do not leave a
-		// stale negative dentry or cached empty parent listing behind, and do
-		// not mark the new dir empty or record a potentially stale dirParent.
-		c.meta.invalidateDentry(parent, name)
-		c.meta.invalidateDirListingOnly(parent)
-		c.meta.invalidateAttr(attr.Ino)
-		c.meta.invalidateDir(attr.Ino)
 		c.deleteDirParent(attr.Ino)
 	}
 	c.cacheGen.Add(1)
@@ -1209,11 +1645,11 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	invSrcIno, hasInvSrc := c.meta.peekChildForInvalidation(oldParent, oldName)
 	invDstIno, hasInvDst := c.meta.peekChildForInvalidation(newParent, newName)
 
-	// Capture dirParentEpoch/cacheGen before reading fresh identities for rename
+	// Capture scoped pre-rename state before reading fresh identities for rename
 	// fencing and dirParent updates so expired or raced dentries fall back to
-	// unknown ancestry (srcIno=0) and never publish stale parent edges.
-	preEpoch, _ := c.snapshotDirParentGen()
-	preCacheGen := c.cacheGen.Load()
+	// unknown ancestry (srcIno=0) and never publish stale parent edges, while
+	// unrelated mutations in other directories never invalidate this rename.
+	pre := c.snapshotRenamePre(oldParent, newParent)
 	now := time.Now()
 	srcIno, hasSrc := c.meta.peekFreshChild(oldParent, oldName, now)
 	dstIno, hasDst := c.meta.peekFreshChild(newParent, newName, now)
@@ -1235,7 +1671,7 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 		}
 	}
 	fence := c.beginRenameFence(
-		preEpoch, preCacheGen,
+		pre, oldParent, newParent,
 		hasSrc, isPotentialDir, srcIno,
 		exchange, hasDst, isPotentialDstDir, dstIno,
 	)
@@ -1377,35 +1813,48 @@ func (c *FS) readAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		return c.Inner.ReadAt(ctx, ino, off, dst)
 	}
 
+	fence, writeActive := c.snapshotInodeReadFence(ino)
+	if writeActive {
+		// While a write/truncate is actively in flight on this inode, bypass
+		// cached L1/L2 blocks and size shortcuts so concurrent readers never
+		// mix pre-write L1 blocks with post-write backend tail blocks or cache
+		// fetched blocks under a mismatched revision.
+		return c.Inner.ReadAt(ctx, ino, off, dst)
+	}
+
 	now := time.Now()
-	var knownRev int64
+	knownRev := fence.maxRev
 	var knownSize int64
 	var hasKnownAttr bool
 	if c.data.published != nil {
 		knownRev, knownSize, hasKnownAttr = file.Revision, file.Size, true
 	} else if attr, ok := c.meta.getAttr(ino, now); ok {
+		if attr.Revision > knownRev {
+			knownRev = attr.Revision
+		}
 		if attr.Kind == inofs.KindRegular && !attr.Virtual && off >= attr.Size {
 			return 0, nil
 		}
 		hasKnownAttr = true
-		knownRev = attr.Revision
 		if !attr.Virtual {
 			knownSize = attr.Size
 		}
 	}
 
 	firstBlock := off / bs
-	lastBlock := (off + int64(len(dst)) - 1) / bs
+	origLastBlock := (off + int64(len(dst)) - 1) / bs
+	lastBlock := origLastBlock
 	if hasKnownAttr && knownSize > 0 {
 		maxBlk := (knownSize - 1) / bs
 		if maxBlk >= firstBlock && lastBlock > maxBlk {
 			lastBlock = maxBlk
 		}
 	}
+	checkFence := origLastBlock > firstBlock
 	// Retain Published blocks until the entire read can be accepted, even
 	// with one worker. Main keeps its streaming sequential path.
 	if c.data.published == nil && (firstBlock == lastBlock || c.cfg.ParallelReadConcurrency <= 1) {
-		return c.readBlocksSequential(ctx, ino, off, dst, firstBlock, lastBlock, bs)
+		return c.readBlocksSequential(ctx, ino, off, dst, firstBlock, lastBlock, bs, fence, checkFence)
 	}
 
 	numBlocks := int(lastBlock - firstBlock + 1)
@@ -1420,14 +1869,15 @@ func (c *FS) readAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		results = make([]blockResult, numBlocks)
 		misses = make([]int, 0, numBlocks)
 	}
-	defer func() {
+	releaseResults := func() {
 		for i := range results {
 			if results[i].buf != nil {
 				results[i].buf.Release()
 				results[i].buf = nil
 			}
 		}
-	}()
+	}
+	defer releaseResults()
 
 	// Fast L1 probe before launching parallel fetches.
 	for i := range numBlocks {
@@ -1435,6 +1885,15 @@ func (c *FS) readAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		buf, hit, stale := c.data.getRef(ino, blkIdx, knownRev, now)
 		if stale {
 			c.data.invalidateInode(ino)
+			if c.data.published == nil {
+				releaseResults()
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
+				// Never reuse an earlier revision's clipped numBlocks after L1
+				// reveals a newer revision; fetch the full requested range cleanly.
+				return c.Inner.ReadAt(ctx, ino, off, dst)
+			}
 			for j := range i {
 				if results[j].buf != nil {
 					results[j].buf.Release()
@@ -1516,6 +1975,15 @@ func (c *FS) readAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		if !c.currentPublished(file, epoch) {
 			return 0, inofs.ErrConflictRevision
 		}
+	} else if !c.isInodeReadFenceValid(ino, fence) {
+		// Re-check the inode fence before assembling multi-block bytes into dst.
+		// A write or invalidation that began after read admission could otherwise
+		// pair a retained pre-write L1 block with a post-write backend miss.
+		releaseResults()
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		return c.Inner.ReadAt(ctx, ino, off, dst)
 	}
 
 	written := 0
@@ -1562,14 +2030,64 @@ func (c *FS) readAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	return written, nil
 }
 
-func (c *FS) readBlocksSequential(ctx context.Context, ino uint64, off int64, dst []byte, firstBlock, lastBlock, bs int64) (int, error) {
+func (c *FS) readBlocksSequential(
+	ctx context.Context,
+	ino uint64,
+	off int64,
+	dst []byte,
+	firstBlock, lastBlock, bs int64,
+	fence inodeReadFence,
+	checkFence bool,
+) (int, error) {
 	written := 0
 	actualLast := firstBlock
 	var actualLastLen int64
 
 	for blkIdx := firstBlock; blkIdx <= lastBlock; blkIdx++ {
-		blk, err := c.fetchBlock(ctx, ino, blkIdx, true)
+		now := time.Now()
+		writeActive := c.isWriteActive(ino)
+		knownRev := c.meta.maxRev(ino)
+		if attr, ok := c.meta.getAttr(ino, now); ok && attr.Revision > knownRev {
+			knownRev = attr.Revision
+		}
+		var blk *blockBuf
+		var err error
+		buf, hit, stale := c.data.getRef(ino, blkIdx, knownRev, now)
+		if stale {
+			c.data.invalidateInode(ino)
+			if checkFence {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return 0, ctxErr
+				}
+				// Never reuse an earlier revision's clipped lastBlock or mix
+				// pre-invalidation blocks after L1 reveals a newer revision.
+				return c.Inner.ReadAt(ctx, ino, off, dst)
+			}
+		} else if hit {
+			if !writeActive {
+				c.recordCacheHit("read", true)
+				blk = buf
+			} else {
+				buf.Release()
+				if checkFence {
+					return c.Inner.ReadAt(ctx, ino, off, dst)
+				}
+			}
+		}
+		if blk == nil {
+			if checkFence && writeActive {
+				return c.Inner.ReadAt(ctx, ino, off, dst)
+			}
+			c.recordCacheHit("read", false)
+			blk, err = c.fetchBlockUncached(ctx, ino, blkIdx)
+		}
 		if err != nil {
+			if checkFence && !c.isInodeReadFenceValid(ino, fence) {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return 0, ctxErr
+				}
+				return c.Inner.ReadAt(ctx, ino, off, dst)
+			}
 			if written > 0 {
 				return written, nil
 			}
@@ -1592,6 +2110,13 @@ func (c *FS) readBlocksSequential(ctx context.Context, ino uint64, off int64, ds
 		if written >= len(dst) || actualLastLen < bs {
 			break
 		}
+	}
+
+	if checkFence && !c.isInodeReadFenceValid(ino, fence) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		return c.Inner.ReadAt(ctx, ino, off, dst)
 	}
 
 	if written > 0 {
@@ -1618,16 +2143,16 @@ func (c *FS) WriteAt(ctx context.Context, ino uint64, off int64, data []byte) (i
 		}
 	}
 	c.cacheGen.Add(1)
-	c.bumpInodeExtGen(ino)
-	c.meta.bumpInoAttrMut(ino)
+	c.beginInodeExtWrite(ino)
+	c.meta.invalidateAttr(ino)
 	n, err := c.Inner.WriteAt(ctx, ino, off, data)
-	c.bumpInodeExtGen(ino)
 	c.meta.invalidateAttr(ino)
 	if strictCAS || err != nil || n == 0 {
 		c.data.invalidateInode(ino)
 	} else {
 		c.data.invalidateRange(ino, off, off+int64(n))
 	}
+	c.endInodeExtWrite(ino)
 	c.cacheGen.Add(1)
 	return n, err
 }
@@ -1712,24 +2237,24 @@ func (c *FS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.Wri
 		// to an earlier committed revision while remote state has already moved
 		// ahead. Never write-through segments or historical attrs into L1/L2.
 		c.cacheGen.Add(1)
-		c.bumpInodeExtGen(ino)
-		c.meta.bumpInoAttrMut(ino)
+		c.beginInodeExtWrite(ino)
+		c.meta.invalidateAttr(ino)
 		attr, err := inofs.ForwardWriteSegments(ctx, c.Inner, ino, segments, expectedSize)
-		c.bumpInodeExtGen(ino)
 		c.meta.invalidateAttr(ino)
 		c.data.invalidateInode(ino)
+		c.endInodeExtWrite(ino)
 		c.cacheGen.Add(1)
 		return attr, err
 	}
 	c.cacheGen.Add(1)
-	c.meta.bumpInoAttrMut(ino)
 	prevAttr, hasPrevAttr := c.meta.getAttr(ino, time.Now())
 	tok := c.beginInodeWrite(ino)
+	c.meta.invalidateAttr(ino)
 	attr, err := inofs.ForwardWriteSegments(ctx, c.Inner, ino, segments, expectedSize)
 	if err != nil {
-		c.endInodeWriteError(ino)
 		c.meta.invalidateAttr(ino)
 		c.data.invalidateInode(ino)
+		c.endInodeWriteError(ino)
 		c.cacheGen.Add(1)
 		return inofs.Attr{}, err
 	}
@@ -1762,12 +2287,12 @@ func (c *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, e
 
 func (c *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode uint32) error {
 	c.cacheGen.Add(1)
-	c.bumpInodeExtGen(ino)
-	c.meta.bumpInoAttrMut(ino)
+	c.beginInodeExtWrite(ino)
+	c.meta.invalidateAttr(ino)
 	err := inofs.ForwardFallocate(ctx, c.Inner, ino, off, length, mode)
-	c.bumpInodeExtGen(ino)
 	c.meta.invalidateAttr(ino)
 	c.data.invalidateInode(ino)
+	c.endInodeExtWrite(ino)
 	c.cacheGen.Add(1)
 	return err
 }
@@ -1986,11 +2511,11 @@ func (c *FS) readDirPage(ctx context.Context, ino uint64, cursor string, limit i
 			}
 			return accept()
 		}
-		const maxDirRenameRetries = 3
+		deadline := c.dirRenameDeadline()
 		var waitChans []chan struct{}
 		for attempt := range maxDirRenameRetries {
 			if attempt > 0 {
-				if werr := c.waitDirRenames(ctx, waitChans); werr != nil {
+				if werr := c.waitDirRenamesUntil(ctx, waitChans, deadline); werr != nil {
 					return inofs.DirPage{}, werr
 				}
 				if isCacheCursor {
@@ -2000,30 +2525,42 @@ func (c *FS) readDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				}
 			}
 			startGen := c.cacheGen.Load()
-			parentSeq, parentBusy := c.snapshotDirParentGen()
-			startRenameSeq, affectingBefore := c.snapshotDirRenameFor(ino)
+			fence := c.meta.dirPrefetchSnapshot(ino)
+			parentSnap := c.snapshotDirParentFor(ino)
 			page, derr := ds.ReadDirPage(ctx, ino, cursor, limit)
 			if derr != nil {
 				return inofs.DirPage{}, derr
 			}
-			if overlapped, nextWait := c.checkDirRenameOverlap(ino, startRenameSeq, affectingBefore); overlapped {
+			if overlapped, nextWait := c.checkDirRenameOverlap(ino, parentSnap.renameSeq, parentSnap.affectingBefore); overlapped {
 				waitChans = nextWait
 				if attempt+1 < maxDirRenameRetries {
+					if len(waitChans) == 0 {
+						if err := ctx.Err(); err != nil {
+							return inofs.DirPage{}, err
+						}
+						if !time.Now().Before(deadline) {
+							return inofs.DirPage{}, inofs.ErrAgain
+						}
+					}
 					continue
 				}
 				// Never return or cache a potentially torn page.
 				return inofs.DirPage{}, inofs.ErrAgain
 			}
-			if c.cacheGen.Load() == startGen {
-				ts := time.Now()
-				var revAdvanced []uint64
-				if cursor == "" && page.NextCursor == "" {
-					revAdvanced = c.meta.putDir(ino, page.Entries, ts)
+			activeWrites := c.snapshotActiveWrites()
+			ts := time.Now()
+			var revAdvanced []uint64
+			var installed bool
+			if cursor == "" && page.NextCursor == "" {
+				revAdvanced, installed = c.meta.putDirIfUnchangedWithActiveWrites(ino, page.Entries, fence, activeWrites, ts, true)
+				if installed {
 					c.maybeSpawnReadDirPrefetch(page.Entries, startGen)
-				} else {
-					revAdvanced = c.meta.warmDirEntries(ino, page.Entries, ts)
 				}
-				c.recordDirChildrenParentsIfUnchanged(ino, page.Entries, parentSeq, parentBusy)
+			} else {
+				revAdvanced, installed = c.meta.warmDirEntriesIfUnchanged(ino, page.Entries, fence, activeWrites, ts)
+			}
+			if installed {
+				c.recordDirChildrenParentsIfUnchanged(ino, page.Entries, parentSnap)
 				for _, changedIno := range revAdvanced {
 					c.data.invalidateInode(changedIno)
 				}
@@ -2091,14 +2628,14 @@ func (c *FS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dst
 		return 0, nil
 	}
 	c.cacheGen.Add(1)
-	c.bumpInodeExtGen(dstIno)
-	c.meta.bumpInoAttrMut(dstIno)
+	c.beginInodeExtWrite(dstIno)
+	c.meta.invalidateAttr(dstIno)
 	copied, err := inofs.ForwardCopyFileRange(ctx, c.Inner, srcIno, srcOff, dstIno, dstOff, length)
 	if copied > 0 || err != nil {
-		c.bumpInodeExtGen(dstIno)
 		c.meta.invalidateAttr(dstIno)
 		c.data.invalidateInode(dstIno)
 	}
+	c.endInodeExtWrite(dstIno)
 	c.cacheGen.Add(1)
 	return copied, err
 }
@@ -2151,16 +2688,16 @@ func (f *cachedFile) WriteAt(ctx context.Context, off int64, data []byte) (int, 
 	casOpts, hasCAS := inofs.WriteCASFrom(ctx)
 	strictCAS := hasCAS && casOpts.Strict
 	f.fs.cacheGen.Add(1)
-	f.fs.bumpInodeExtGen(f.ino)
-	f.fs.meta.bumpInoAttrMut(f.ino)
+	f.fs.beginInodeExtWrite(f.ino)
+	f.fs.meta.invalidateAttr(f.ino)
 	n, err := f.inner.WriteAt(ctx, off, data)
-	f.fs.bumpInodeExtGen(f.ino)
 	f.fs.meta.invalidateAttr(f.ino)
 	if strictCAS || err != nil || n == 0 || f.appendMode {
 		f.fs.data.invalidateInode(f.ino)
 	} else {
 		f.fs.data.invalidateRange(f.ino, off, off+int64(n))
 	}
+	f.fs.endInodeExtWrite(f.ino)
 	f.fs.cacheGen.Add(1)
 	return n, err
 }
