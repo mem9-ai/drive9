@@ -1341,11 +1341,11 @@ func (w *FS) Recover(ctx context.Context) error {
 	}
 
 	w.mu.Lock()
-	w.deleteOpenAttrLocked(0)
+	mutTok := w.beginDirectMutLocked(0)
 	w.mu.Unlock()
 	defer func() {
 		w.mu.Lock()
-		w.deleteOpenAttrLocked(0)
+		w.endDirectMutLocked(0, mutTok, nil)
 		w.mu.Unlock()
 	}()
 

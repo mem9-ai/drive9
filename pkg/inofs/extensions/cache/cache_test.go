@@ -3215,7 +3215,7 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 				t.Fatalf("Create other/noise: %v", err)
 			}
 			_ = ofh.Release(ctx)
-			unrelatedFence := c.beginRenameFence(preUnrelated, aAttr.Ino, bAttr.Ino, true, false, fAttr.Ino, false, false, false, 0)
+			unrelatedFence := c.beginRenameFence(preUnrelated, false, aAttr.Ino, bAttr.Ino, true, false, fAttr.Ino, false, false, false, 0)
 			if !unrelatedFence.identitiesValid || unrelatedFence.ownActive != 0 {
 				unrelatedFence.finish()
 				t.Fatalf("unrelated Create invalidated rename fence: valid=%v ownActive=%d",
@@ -3231,7 +3231,7 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 			pre := c.snapshotRenamePre(aAttr.Ino, bAttr.Ino)
 			hub.Publish(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: aAttr.Ino, Name: "target", Ino: fAttr.Ino})
 
-			fence := c.beginRenameFence(pre, aAttr.Ino, bAttr.Ino, true, false, fAttr.Ino, false, false, false, 0)
+			fence := c.beginRenameFence(pre, false, aAttr.Ino, bAttr.Ino, true, false, fAttr.Ino, false, false, false, 0)
 			if fence.identitiesValid {
 				fence.finish()
 				t.Fatal("expected identitiesValid=false after intervening EventEntryChanged")
@@ -5534,11 +5534,17 @@ func TestCacheRenamePreservesDentryAndExclusiveAttr(t *testing.T) {
 			})
 			t.Cleanup(func() { _ = cfs.Stop(ctx) })
 
-			_, fh, err := cfs.Create(ctx, inofs.RootIno, "src", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			srcAttr, fh, err := cfs.Create(ctx, inofs.RootIno, "src", 0o644, uint32(os.O_RDWR|os.O_CREATE))
 			if err != nil {
 				t.Fatalf("Create src: %v", err)
 			}
 			_ = fh.Release(ctx)
+			// Retain another hard link so a resurrected stale positive dentry for
+			// "dst" -> srcAttr.Ino would remain resolvable by Lookup instead of
+			// self-repairing via ErrNotFound on GetAttr.
+			if _, err := cfs.Link(ctx, srcAttr.Ino, inofs.RootIno, "src-keep"); err != nil {
+				t.Fatalf("Link src-keep: %v", err)
+			}
 
 			done := make(chan error, 1)
 			go func() {
@@ -5556,6 +5562,10 @@ func TestCacheRenamePreservesDentryAndExclusiveAttr(t *testing.T) {
 				t.Fatalf("Rename: %v", err)
 			}
 
+			// Inspect cached dentry directly before Lookup can repair/evict it.
+			if cachedIno, res := cfs.meta.getDentry(inofs.RootIno, "dst", time.Now()); res == lookupHitPositive {
+				t.Fatalf("Rename resurrected stale positive dentry dst -> %d after concurrent Unlink", cachedIno)
+			}
 			// Lookup("dst") MUST return ErrNotFound, never the stale resurrected positive dentry!
 			if got, err := cfs.Lookup(ctx, inofs.RootIno, "dst"); !errors.Is(err, inofs.ErrNotFound) {
 				t.Fatalf("Lookup(dst) after concurrent Unlink = (%+v, %v), want ErrNotFound", got, err)
@@ -5616,5 +5626,155 @@ func TestCacheRenamePreservesDentryAndExclusiveAttr(t *testing.T) {
 				t.Fatalf("Lookup(chmod-dst) after concurrent SetAttr(Mode) = (mode=%#o, err=%v), want 0600", got.Mode&0o777, err)
 			}
 		})
+
+		// Subcase 3: Overlapping regular-file renames in the same directory must NOT
+		// allow the second rename to capture a stale cached source inode and install
+		// it for its destination name.
+		t.Run("overlapping_regular_file_renames_do_not_cache_wrong_inode", func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			var enterOnce, relOnce sync.Once
+			unblock := func() { relOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+
+			backend := &stagedRenameFS{
+				countingFS: newCountingFS(),
+				onAfterRename: func(_ context.Context, _ uint64, oldName string, _ uint64, _ string, _ uint32) {
+					if oldName == "c" {
+						enterOnce.Do(func() { close(entered); <-release })
+					}
+				},
+			}
+			cfs := New(backend, Config{
+				Exclusive:                true,
+				AttrTTL:                  time.Hour,
+				EntryTTL:                 time.Hour,
+				NegativeTTL:              time.Hour,
+				DirTTL:                   time.Hour,
+				DisableLookupDirPrefetch: true,
+				ReadaheadBlocks:          -1,
+			})
+			t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+			attrA, fa, err := cfs.Create(ctx, inofs.RootIno, "a", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create a: %v", err)
+			}
+			_ = fa.Release(ctx)
+			// Keep A alive via another hard link so a stale cached dentry b -> A
+			// would remain resolvable by Lookup.
+			if _, err := cfs.Link(ctx, attrA.Ino, inofs.RootIno, "a-keep"); err != nil {
+				t.Fatalf("Link a-keep: %v", err)
+			}
+			attrC, fc, err := cfs.Create(ctx, inofs.RootIno, "c", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create c: %v", err)
+			}
+			_ = fc.Release(ctx)
+
+			// 1. Start Rename(c -> a) and pause after backend rename (before cache commit).
+			//    Backend now has a -> C while cache still holds a -> A.
+			done1 := make(chan error, 1)
+			go func() {
+				done1 <- cfs.Rename(ctx, inofs.RootIno, "c", inofs.RootIno, "a", 0)
+			}()
+			<-entered
+
+			// 2. Run Rename(a -> b) to completion while Rename(c -> a) is paused.
+			//    Backend moves C to b; cache must NOT install stale b -> A.
+			if err := cfs.Rename(ctx, inofs.RootIno, "a", inofs.RootIno, "b", 0); err != nil {
+				unblock()
+				t.Fatalf("overlapping Rename(a -> b): %v", err)
+			}
+
+			// 3. Finish Rename(c -> a).
+			unblock()
+			if err := <-done1; err != nil {
+				t.Fatalf("Rename(c -> a): %v", err)
+			}
+
+			if cachedIno, res := cfs.meta.getDentry(inofs.RootIno, "b", time.Now()); res == lookupHitPositive && cachedIno != attrC.Ino {
+				t.Fatalf("overlapping Rename cached wrong dentry b -> %d, want miss or %d (A=%d)",
+					cachedIno, attrC.Ino, attrA.Ino)
+			}
+			gotB, err := cfs.Lookup(ctx, inofs.RootIno, "b")
+			if err != nil || gotB.Ino != attrC.Ino {
+				t.Fatalf("Lookup(b) after overlapping renames = (ino=%d, err=%v), want ino=%d (A=%d)",
+					gotB.Ino, err, attrC.Ino, attrA.Ino)
+			}
+		})
+	})
+
+	t.Run("noop_renames_keep_ctime_unchanged", func(t *testing.T) {
+		ctx := context.Background()
+		backend := newCountingFS()
+		cfs := New(backend, Config{
+			Exclusive:                true,
+			AttrTTL:                  time.Hour,
+			EntryTTL:                 time.Hour,
+			NegativeTTL:              time.Hour,
+			DirTTL:                   time.Hour,
+			DisableLookupDirPrefetch: true,
+			ReadaheadBlocks:          -1,
+		})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		a, fh, err := cfs.Create(ctx, inofs.RootIno, "noop.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		if _, err := cfs.Link(ctx, a.Ino, inofs.RootIno, "noop-link.txt"); err != nil {
+			t.Fatalf("Link: %v", err)
+		}
+		beforeAttr, err := cfs.GetAttr(ctx, a.Ino)
+		if err != nil {
+			t.Fatalf("GetAttr before: %v", err)
+		}
+
+		// Ensure wall clock advances past beforeAttr.Ctime so any accidental
+		// Ctime = now overwrite is detected reliably.
+		time.Sleep(2 * time.Millisecond)
+
+		// 1. Same-path rename is a no-op; Ctime must remain identical to backend.
+		if err := cfs.Rename(ctx, inofs.RootIno, "noop.txt", inofs.RootIno, "noop.txt", 0); err != nil {
+			t.Fatalf("same-path Rename: %v", err)
+		}
+		afterSamePath, err := cfs.GetAttr(ctx, a.Ino)
+		if err != nil {
+			t.Fatalf("GetAttr after same-path Rename: %v", err)
+		}
+		if !afterSamePath.Ctime.Equal(beforeAttr.Ctime) {
+			t.Fatalf("same-path Rename changed Ctime: got %v, want %v", afterSamePath.Ctime, beforeAttr.Ctime)
+		}
+
+		// 2. Hardlink same-inode rename with warm dst dentry is a no-op; Ctime must remain unchanged.
+		time.Sleep(2 * time.Millisecond)
+		if err := cfs.Rename(ctx, inofs.RootIno, "noop.txt", inofs.RootIno, "noop-link.txt", 0); err != nil {
+			t.Fatalf("warm same-inode Rename: %v", err)
+		}
+		afterWarmLink, err := cfs.GetAttr(ctx, a.Ino)
+		if err != nil {
+			t.Fatalf("GetAttr after warm same-inode Rename: %v", err)
+		}
+		if !afterWarmLink.Ctime.Equal(beforeAttr.Ctime) {
+			t.Fatalf("warm same-inode Rename changed Ctime: got %v, want %v", afterWarmLink.Ctime, beforeAttr.Ctime)
+		}
+
+		// 3. Hardlink same-inode rename with cold dst dentry must also preserve backend Ctime and oldName.
+		cfs.meta.invalidateDentry(inofs.RootIno, "noop-link.txt")
+		time.Sleep(2 * time.Millisecond)
+		if err := cfs.Rename(ctx, inofs.RootIno, "noop.txt", inofs.RootIno, "noop-link.txt", 0); err != nil {
+			t.Fatalf("cold same-inode Rename: %v", err)
+		}
+		afterColdLink, err := cfs.GetAttr(ctx, a.Ino)
+		if err != nil {
+			t.Fatalf("GetAttr after cold same-inode Rename: %v", err)
+		}
+		if !afterColdLink.Ctime.Equal(beforeAttr.Ctime) {
+			t.Fatalf("cold same-inode Rename changed Ctime: got %v, want %v", afterColdLink.Ctime, beforeAttr.Ctime)
+		}
+		if stillThere, err := cfs.Lookup(ctx, inofs.RootIno, "noop.txt"); err != nil || stillThere.Ino != a.Ino {
+			t.Fatalf("Lookup(noop.txt) after cold same-inode Rename = (%+v, %v), want ino=%d", stillThere, err, a.Ino)
+		}
 	})
 }

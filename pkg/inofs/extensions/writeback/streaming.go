@@ -291,7 +291,7 @@ func (w *FS) streamFlushInode(ctx context.Context, ino uint64, buf *inodeBuf) bo
 // It waits out any concurrent foreground persistStageLockedBuf so no stale WAL
 // can race ahead of a streaming commit or revision advance, and returns nil
 // immediately with zero disk I/O if buf has no WAL staged on disk.
-func (w *FS) refreshStagedWALLockedFlush(realIno uint64, buf *inodeBuf, syncNow bool) error {
+func (w *FS) refreshStagedWALLockedFlush(ctx context.Context, realIno uint64, buf *inodeBuf, syncNow bool) error {
 	if w.stage == nil {
 		return nil
 	}
@@ -312,7 +312,7 @@ func (w *FS) refreshStagedWALLockedFlush(realIno uint64, buf *inodeBuf, syncNow 
 	buf.stagedDirtyGen = 0
 	w.mu.Unlock()
 
-	_, _, err := w.persistStageWithStageMuLocked(resolver, realIno, buf, syncNow, false, true)
+	_, _, err := w.persistStageWithStageMuLocked(ctx, resolver, realIno, buf, syncNow, false, true)
 	return err
 }
 
@@ -351,6 +351,7 @@ func (w *FS) streamFlushBatch(
 			buf.inFlightHasPendingSize = true
 			buf.inFlightPendingSize = floor
 		}
+		truncMutSnap := w.snapshotDirectMutLocked(realIno)
 		w.mu.Unlock()
 
 		w.inFlightOps.Add(1)
@@ -367,6 +368,9 @@ func (w *FS) streamFlushBatch(
 			w.deleteOpenAttrLocked(realIno)
 			if w.inodes[realIno] == buf {
 				buf.restoreInFlightTruncateLocked(false)
+				if w.directMutIntervenedLocked(realIno, truncMutSnap) && buf.baseRevMutGen <= truncMutSnap.gen {
+					clearBufBaseAttrLocked(buf)
+				}
 			}
 			w.mu.Unlock()
 			w.recordStreamFailure(buf, true, err)
@@ -380,6 +384,7 @@ func (w *FS) streamFlushBatch(
 			w.mu.Unlock()
 			return false
 		}
+		staleTruncReply := w.directMutIntervenedLocked(realIno, truncMutSnap)
 		buf.inFlightHasTruncate = false
 		buf.inFlightTruncateFloor = 0
 		if detachPending {
@@ -387,18 +392,26 @@ func (w *FS) streamFlushBatch(
 			buf.inFlightPendingSize = 0
 		}
 		buf.flushGen++
+		w.flushDoneSeq++
 		w.recordInodeFlushCommitLocked(realIno)
 		var (
 			needTruncRefresh bool
 			truncSyncNow     bool
 		)
-		updateBufCommittedAttrLocked(buf, tAttr)
-		if tAttr.Kind == inofs.KindRegular {
-			w.setOpenAttrLocked(realIno, tAttr)
-		} else {
+		if staleTruncReply {
 			w.deleteOpenAttrLocked(realIno)
+			if buf.baseRevMutGen <= truncMutSnap.gen {
+				clearBufBaseAttrLocked(buf)
+			}
+		} else {
+			updateBufCommittedAttrLocked(buf, tAttr, w.directMutGen)
+			if tAttr.Kind == inofs.KindRegular {
+				w.setOpenAttrLocked(realIno, tAttr)
+			} else {
+				w.deleteOpenAttrLocked(realIno)
+			}
 		}
-		if tAttr.Revision > 0 {
+		if tAttr.Revision > 0 || staleTruncReply {
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
 				buf.stagedDirtyGen = 0
@@ -411,7 +424,7 @@ func (w *FS) streamFlushBatch(
 		}
 		w.mu.Unlock()
 		if needTruncRefresh {
-			if rerr := w.refreshStagedWALLockedFlush(realIno, buf, truncSyncNow); rerr != nil {
+			if rerr := w.refreshStagedWALLockedFlush(ctx, realIno, buf, truncSyncNow); rerr != nil {
 				w.recordStreamFailure(buf, false, rerr)
 				return false
 			}
@@ -497,6 +510,7 @@ func (w *FS) streamFlushBatch(
 	w.syncBufAccountingLocked(buf)
 	needPreRefresh := w.stage != nil
 	stagedSynced := buf.stagedSynced
+	streamMutSnap := w.snapshotDirectMutLocked(realIno)
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -509,7 +523,7 @@ func (w *FS) streamFlushBatch(
 	defer releaseRefs()
 
 	if needPreRefresh {
-		if rerr := w.refreshStagedWALLockedFlush(realIno, buf, stagedSynced); rerr != nil {
+		if rerr := w.refreshStagedWALLockedFlush(ctx, realIno, buf, stagedSynced); rerr != nil {
 			w.mu.Lock()
 			buf.clearInFlightMetaLocked()
 			buf.intervals.restoreUnder(&buf.inFlight)
@@ -566,15 +580,20 @@ func (w *FS) streamFlushBatch(
 			errSyncNow     bool
 		)
 		w.mu.Lock()
+		staleReply := w.directMutIntervenedLocked(realIno, streamMutSnap)
 		w.deleteOpenAttrLocked(realIno)
 		buf.clearInFlightMetaLocked()
 		buf.intervals.restoreUnder(&buf.inFlight)
 		buf.intervalGen++
-		if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr)
+		if staleReply {
+			if buf.baseRevMutGen <= streamMutSnap.gen {
+				clearBufBaseAttrLocked(buf)
+			}
+		} else if hasCommittedAttr {
+			updateBufCommittedAttrLocked(buf, committedAttr, w.directMutGen)
 		}
 		w.recordInodeFlushCommitLocked(realIno)
-		if committedAttr.Revision > 0 {
+		if committedAttr.Revision > 0 || staleReply {
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
 				buf.stagedDirtyGen = 0
@@ -594,7 +613,7 @@ func (w *FS) streamFlushBatch(
 		w.mu.Unlock()
 		releaseRefs()
 		if needErrRefresh {
-			_ = w.refreshStagedWALLockedFlush(realIno, buf, errSyncNow)
+			_ = w.refreshStagedWALLockedFlush(ctx, realIno, buf, errSyncNow)
 		}
 		return false
 	}
@@ -606,6 +625,7 @@ func (w *FS) streamFlushBatch(
 		postSyncNow     bool
 	)
 	w.mu.Lock()
+	staleReply := w.directMutIntervenedLocked(realIno, streamMutSnap)
 	buf.inFlight.clear()
 	buf.clearInFlightMetaLocked()
 	buf.streamFailCount = 0
@@ -625,14 +645,19 @@ func (w *FS) streamFlushBatch(
 			delete(w.inodes, realIno)
 			w.syncInoPinLocked(realIno)
 		}
-		if hasCommittedAttr && committedAttr.Kind == inofs.KindRegular {
+		if !staleReply && hasCommittedAttr && committedAttr.Kind == inofs.KindRegular {
 			w.setOpenAttrLocked(realIno, committedAttr)
 		} else {
 			w.deleteOpenAttrLocked(realIno)
 		}
 	} else {
-		if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr)
+		if staleReply {
+			w.deleteOpenAttrLocked(realIno)
+			if buf.baseRevMutGen <= streamMutSnap.gen {
+				clearBufBaseAttrLocked(buf)
+			}
+		} else if hasCommittedAttr {
+			updateBufCommittedAttrLocked(buf, committedAttr, w.directMutGen)
 			if committedAttr.Kind == inofs.KindRegular {
 				w.setOpenAttrLocked(realIno, committedAttr)
 			} else {
@@ -657,7 +682,7 @@ func (w *FS) streamFlushBatch(
 
 	var postRefreshErr error
 	if needPostRefresh {
-		postRefreshErr = w.refreshStagedWALLockedFlush(realIno, buf, postSyncNow)
+		postRefreshErr = w.refreshStagedWALLockedFlush(ctx, realIno, buf, postSyncNow)
 	}
 
 	w.streamingFlushes.Add(1)

@@ -3285,17 +3285,34 @@ func TestAdapterGetAttrAndLookupZeroAttrTimeoutOnOverlappingMutation(t *testing.
 }
 
 func TestAdapterOpenOutFlagsParallelDirectWrites(t *testing.T) {
-	if got := openOutFlagsForOS("linux", true); got != gofuse.FOPEN_KEEP_CACHE|gofuse.FOPEN_PARALLEL_DIRECT_WRITES {
-		t.Fatalf("openOutFlagsForOS(linux, true) = %#x, want %#x", got, gofuse.FOPEN_KEEP_CACHE|gofuse.FOPEN_PARALLEL_DIRECT_WRITES)
+	// Ordinary buffered opens preserve existing keepCache behavior and never set
+	// FOPEN_DIRECT_IO or FOPEN_PARALLEL_DIRECT_WRITES.
+	if got := openOutFlagsFor("linux", true, false, true); got != gofuse.FOPEN_KEEP_CACHE {
+		t.Fatalf("openOutFlagsFor(linux, keepCache=true, direct=false, writable=true) = %#x, want %#x", got, gofuse.FOPEN_KEEP_CACHE)
 	}
-	if got := openOutFlagsForOS("linux", false); got != gofuse.FOPEN_PARALLEL_DIRECT_WRITES {
-		t.Fatalf("openOutFlagsForOS(linux, false) = %#x, want %#x", got, gofuse.FOPEN_PARALLEL_DIRECT_WRITES)
+	if got := openOutFlagsFor("linux", false, false, true); got != 0 {
+		t.Fatalf("openOutFlagsFor(linux, keepCache=false, direct=false, writable=true) = %#x, want 0", got)
 	}
-	if got := openOutFlagsForOS("darwin", true); got != gofuse.FOPEN_KEEP_CACHE {
-		t.Fatalf("openOutFlagsForOS(darwin, true) = %#x, want %#x", got, gofuse.FOPEN_KEEP_CACHE)
+	// Linux O_DIRECT opens require FOPEN_DIRECT_IO alongside
+	// FOPEN_PARALLEL_DIRECT_WRITES so Linux >= 6.12 retains the flag.
+	wantLinuxDirectRW := uint32(gofuse.FOPEN_DIRECT_IO | gofuse.FOPEN_PARALLEL_DIRECT_WRITES)
+	if got := openOutFlagsFor("linux", true, true, true); got != wantLinuxDirectRW {
+		t.Fatalf("openOutFlagsFor(linux, keepCache=true, direct=true, writable=true) = %#x, want %#x", got, wantLinuxDirectRW)
 	}
-	if got := openOutFlagsForOS("darwin", false); got != 0 {
-		t.Fatalf("openOutFlagsForOS(darwin, false) = %#x, want 0", got)
+	if got := openOutFlagsFor("linux", false, true, true); got != wantLinuxDirectRW {
+		t.Fatalf("openOutFlagsFor(linux, keepCache=false, direct=true, writable=true) = %#x, want %#x", got, wantLinuxDirectRW)
+	}
+	// Read-only O_DIRECT open sets FOPEN_DIRECT_IO (avoiding FUSE_I_CACHE_IO_MODE)
+	// without FOPEN_PARALLEL_DIRECT_WRITES.
+	if got := openOutFlagsFor("linux", true, true, false); got != gofuse.FOPEN_DIRECT_IO {
+		t.Fatalf("openOutFlagsFor(linux, keepCache=true, direct=true, writable=false) = %#x, want %#x", got, gofuse.FOPEN_DIRECT_IO)
+	}
+	// Darwin never sets Linux FOPEN_DIRECT_IO / FOPEN_PARALLEL_DIRECT_WRITES.
+	if got := openOutFlagsFor("darwin", true, true, true); got != gofuse.FOPEN_KEEP_CACHE {
+		t.Fatalf("openOutFlagsFor(darwin, keepCache=true, direct=true, writable=true) = %#x, want %#x", got, gofuse.FOPEN_KEEP_CACHE)
+	}
+	if got := openOutFlagsFor("darwin", false, true, true); got != 0 {
+		t.Fatalf("openOutFlagsFor(darwin, keepCache=false, direct=true, writable=true) = %#x, want 0", got)
 	}
 
 	ctx := context.Background()
@@ -3317,7 +3334,7 @@ func TestAdapterOpenOutFlagsParallelDirectWrites(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = a.Stop(ctx) })
 
-		wantFileFlags := openOutFlagsForOS(runtime.GOOS, keepCache)
+		wantBufferedFlags := openOutFlagsFor(runtime.GOOS, keepCache, false, true)
 
 		var cOut gofuse.CreateOut
 		if st := a.Create(nil, &gofuse.CreateIn{
@@ -3327,8 +3344,8 @@ func TestAdapterOpenOutFlagsParallelDirectWrites(t *testing.T) {
 		}, "parallel.bin", &cOut); st != gofuse.OK {
 			t.Fatalf("Create: %v", st)
 		}
-		if cOut.OpenFlags != wantFileFlags {
-			t.Fatalf("Create OpenFlags(keepCache=%v) = %#x, want %#x", keepCache, cOut.OpenFlags, wantFileFlags)
+		if cOut.OpenFlags != wantBufferedFlags {
+			t.Fatalf("buffered Create OpenFlags(keepCache=%v) = %#x, want %#x", keepCache, cOut.OpenFlags, wantBufferedFlags)
 		}
 
 		var oOut gofuse.OpenOut
@@ -3338,19 +3355,61 @@ func TestAdapterOpenOutFlagsParallelDirectWrites(t *testing.T) {
 		}, &oOut); st != gofuse.OK {
 			t.Fatalf("Open: %v", st)
 		}
-		if oOut.OpenFlags != wantFileFlags {
-			t.Fatalf("Open OpenFlags(keepCache=%v) = %#x, want %#x", keepCache, oOut.OpenFlags, wantFileFlags)
+		if oOut.OpenFlags != wantBufferedFlags {
+			t.Fatalf("buffered Open OpenFlags(keepCache=%v) = %#x, want %#x", keepCache, oOut.OpenFlags, wantBufferedFlags)
 		}
 
-		// OpenDir must never set FOPEN_PARALLEL_DIRECT_WRITES.
+		if directOpenFlag != 0 {
+			wantDirectRW := openOutFlagsFor(runtime.GOOS, keepCache, true, true)
+			wantDirectRO := openOutFlagsFor(runtime.GOOS, keepCache, true, false)
+
+			var dcOut gofuse.CreateOut
+			if st := a.Create(nil, &gofuse.CreateIn{
+				InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+				Flags:    uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL) | directOpenFlag,
+				Mode:     0o644,
+			}, "direct-create.bin", &dcOut); st != gofuse.OK {
+				t.Fatalf("direct Create: %v", st)
+			}
+			if dcOut.OpenFlags != wantDirectRW {
+				t.Fatalf("direct Create OpenFlags(keepCache=%v) = %#x, want %#x", keepCache, dcOut.OpenFlags, wantDirectRW)
+			}
+			a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: dcOut.NodeId}, Fh: dcOut.Fh})
+
+			var doOut gofuse.OpenOut
+			if st := a.Open(nil, &gofuse.OpenIn{
+				InHeader: gofuse.InHeader{NodeId: cOut.NodeId},
+				Flags:    uint32(os.O_RDWR) | directOpenFlag,
+			}, &doOut); st != gofuse.OK {
+				t.Fatalf("direct Open RW: %v", st)
+			}
+			if doOut.OpenFlags != wantDirectRW {
+				t.Fatalf("direct Open RW OpenFlags(keepCache=%v) = %#x, want %#x", keepCache, doOut.OpenFlags, wantDirectRW)
+			}
+			a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: cOut.NodeId}, Fh: doOut.Fh})
+
+			var droOut gofuse.OpenOut
+			if st := a.Open(nil, &gofuse.OpenIn{
+				InHeader: gofuse.InHeader{NodeId: cOut.NodeId},
+				Flags:    uint32(os.O_RDONLY) | directOpenFlag,
+			}, &droOut); st != gofuse.OK {
+				t.Fatalf("direct Open RO: %v", st)
+			}
+			if droOut.OpenFlags != wantDirectRO {
+				t.Fatalf("direct Open RO OpenFlags(keepCache=%v) = %#x, want %#x", keepCache, droOut.OpenFlags, wantDirectRO)
+			}
+			a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: cOut.NodeId}, Fh: droOut.Fh})
+		}
+
+		// OpenDir must never set FOPEN_PARALLEL_DIRECT_WRITES or FOPEN_DIRECT_IO.
 		var dOut gofuse.OpenOut
 		if st := a.OpenDir(nil, &gofuse.OpenIn{
 			InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
 		}, &dOut); st != gofuse.OK {
 			t.Fatalf("OpenDir: %v", st)
 		}
-		if dOut.OpenFlags&gofuse.FOPEN_PARALLEL_DIRECT_WRITES != 0 {
-			t.Fatalf("OpenDir unexpectedly set FOPEN_PARALLEL_DIRECT_WRITES: %#x", dOut.OpenFlags)
+		if dOut.OpenFlags&(gofuse.FOPEN_PARALLEL_DIRECT_WRITES|gofuse.FOPEN_DIRECT_IO) != 0 {
+			t.Fatalf("OpenDir unexpectedly set direct flags: %#x", dOut.OpenFlags)
 		}
 		a.ReleaseDir(&gofuse.ReleaseIn{Fh: dOut.Fh})
 

@@ -2765,4 +2765,674 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 			t.Fatalf("GetAttr after CloseSync Unlink = (%+v, %v), want Nlink=1", ga, err)
 		}
 	})
+
+	t.Run("delayed_getattr_cannot_repopulate_after_link_unlink_or_rename", func(t *testing.T) {
+		ctx := context.Background()
+		hook := newToctouHookFS()
+		wb := newTOCTOUTestWB(t, hook)
+
+		attr0, f, err := wb.Create(ctx, inofs.RootIno, "race-ns.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		t.Cleanup(func() { _ = f.Release(ctx) })
+		if _, err := f.WriteAt(ctx, 0, []byte("hello")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := f.Fsync(ctx, false); err != nil {
+			t.Fatalf("fsync: %v", err)
+		}
+		realIno := resolveBackendIno(wb, attr0.Ino)
+
+		// Helper: start a bypass GetAttr that captures the pre-mutation Attr from
+		// backend, pauses before returning, runs mutate() to completion, then
+		// releases the delayed GetAttr reply.
+		runDelayedGetAttrAcross := func(label string, mutate func()) {
+			t.Helper()
+			captured := make(chan struct{})
+			release := make(chan struct{})
+			var capOnce, relOnce sync.Once
+			unblock := func() { relOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+
+			hook.mu.Lock()
+			hook.onGetAttr = func(_ context.Context, ino uint64, _ int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+				a, gerr := base()
+				if ino == realIno && gerr == nil {
+					capOnce.Do(func() {
+						close(captured)
+						<-release
+					})
+				}
+				return a, gerr
+			}
+			hook.mu.Unlock()
+
+			done := make(chan error, 1)
+			go func() {
+				_, gerr := wb.GetAttr(inofs.WithBypassCache(ctx), attr0.Ino)
+				done <- gerr
+			}()
+			<-captured
+
+			hook.mu.Lock()
+			hook.onGetAttr = nil
+			hook.mu.Unlock()
+
+			mutate()
+			unblock()
+			if gerr := <-done; gerr != nil {
+				t.Fatalf("%s: delayed bypass GetAttr err=%v", label, gerr)
+			}
+		}
+
+		// 1. Link completes while bypass GetAttr holds pre-link Nlink=1 reply.
+		runDelayedGetAttrAcross("link", func() {
+			if _, err := wb.Link(ctx, attr0.Ino, inofs.RootIno, "race-ns-link.bin"); err != nil {
+				t.Fatalf("Link: %v", err)
+			}
+		})
+		ga, err := wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Nlink != 2 {
+			t.Fatalf("GetAttr after delayed-GetAttr + Link = (Nlink=%d, err=%v), want Nlink=2", ga.Nlink, err)
+		}
+
+		// 2. Direct Unlink (CloseSync) completes while bypass GetAttr holds Nlink=2 reply.
+		runDelayedGetAttrAcross("unlink", func() {
+			if err := wb.Unlink(ctx, inofs.RootIno, "race-ns-link.bin"); err != nil {
+				t.Fatalf("Unlink: %v", err)
+			}
+		})
+		ga, err = wb.GetAttr(ctx, attr0.Ino)
+		if err != nil || ga.Nlink != 1 {
+			t.Fatalf("GetAttr after delayed-GetAttr + Unlink = (Nlink=%d, err=%v), want Nlink=1", ga.Nlink, err)
+		}
+
+		// 3. Overwriting Rename removes the final link while bypass GetAttr holds live reply.
+		_, rf, err := wb.Create(ctx, inofs.RootIno, "race-ns-over.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("create over: %v", err)
+		}
+		if err := rf.Fsync(ctx, false); err != nil {
+			t.Fatalf("fsync over: %v", err)
+		}
+		_ = rf.Release(ctx)
+		runDelayedGetAttrAcross("rename_overwrite", func() {
+			if err := wb.Rename(ctx, inofs.RootIno, "race-ns-over.bin", inofs.RootIno, "race-ns.bin", 0); err != nil {
+				t.Fatalf("Rename overwrite: %v", err)
+			}
+		})
+		if got, err := wb.GetAttr(ctx, attr0.Ino); !errors.Is(err, inofs.ErrNotFound) {
+			t.Fatalf("GetAttr after delayed-GetAttr + overwriting Rename = (%+v, %v), want ErrNotFound", got, err)
+		}
+	})
+
+	t.Run("delayed_flush_reply_cannot_overwrite_after_open_otrunc_or_sync_create", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			viaCreate   bool
+			pendingData bool
+		}{
+			{name: "open_otrunc_clean_branch", viaCreate: false, pendingData: false},
+			{name: "open_otrunc_pending_branch", viaCreate: false, pendingData: true},
+			{name: "sync_create_otrunc_clean_branch", viaCreate: true, pendingData: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				hook := newToctouHookFS()
+				cacheDir := t.TempDir()
+				wb, err := New(hook, Config{
+					Policy:              PolicyWriteBack,
+					SyncMode:            SyncInteractive,
+					Exclusive:           true,
+					FlushInterval:       time.Hour,
+					FlushDebounce:       time.Hour,
+					StreamingChunkBytes: -1,
+					CacheDir:            cacheDir,
+					WriteCacheFreeRatio: -1,
+				})
+				if err != nil {
+					t.Fatalf("new wb: %v", err)
+				}
+				t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+				attr0, f, err := wb.Create(ctx, inofs.RootIno, "stale-flush.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+				if err != nil {
+					t.Fatalf("create: %v", err)
+				}
+				t.Cleanup(func() { _ = f.Release(ctx) })
+				if _, err := f.WriteAt(ctx, 0, []byte("seed")); err != nil {
+					t.Fatalf("seed write: %v", err)
+				}
+				if err := wb.Drain(ctx); err != nil {
+					t.Fatalf("seed drain: %v", err)
+				}
+				realIno := resolveBackendIno(wb, attr0.Ino)
+
+				// Buffer 4 bytes and start a flush whose WriteSegments commits on
+				// backend (rev R, size 4) and then pauses before returning to flushLockedBuf.
+				if _, err := f.WriteAt(ctx, 0, []byte("abcd")); err != nil {
+					t.Fatalf("write abcd: %v", err)
+				}
+				committed := make(chan struct{})
+				release := make(chan struct{})
+				var commitOnce, relOnce sync.Once
+				unblock := func() { relOnce.Do(func() { close(release) }) }
+				t.Cleanup(unblock)
+				var staleRev int64
+				hook.mu.Lock()
+				hook.onWriteSegments = func(_ context.Context, ino uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+					a, werr := base()
+					if ino == realIno && werr == nil {
+						commitOnce.Do(func() {
+							staleRev = a.Revision
+							close(committed)
+							<-release
+						})
+					}
+					return a, werr
+				}
+				hook.mu.Unlock()
+
+				flushDone := make(chan error, 1)
+				go func() {
+					flushDone <- wb.flushInode(ctx, attr0.Ino)
+				}()
+				<-committed
+				hook.mu.Lock()
+				hook.onWriteSegments = nil
+				hook.mu.Unlock()
+
+				// Truncate via Open(O_TRUNC) or sync Create(O_TRUNC|O_SYNC) while the flush
+				// reply is delayed. Backend moves to rev > staleRev, size 0.
+				if tc.viaCreate {
+					_, cf, cerr := wb.Create(ctx, inofs.RootIno, "stale-flush.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_SYNC))
+					if cerr != nil {
+						unblock()
+						t.Fatalf("sync Create(O_TRUNC|O_SYNC): %v", cerr)
+					}
+					_ = cf.Release(ctx)
+				} else {
+					tf, oerr := wb.Open(ctx, attr0.Ino, uint32(os.O_RDWR|os.O_TRUNC))
+					if oerr != nil {
+						unblock()
+						t.Fatalf("Open(O_TRUNC): %v", oerr)
+					}
+					_ = tf.Release(ctx)
+					if !tc.pendingData {
+						// Clear buf.hasTruncate so flushLockedBuf enters its !buf.hasPendingFlush() branch.
+						wb.mu.Lock()
+						if b := wb.inodes[realIno]; b != nil {
+							b.hasTruncate = false
+						}
+						wb.mu.Unlock()
+					}
+				}
+				backendAfterTrunc, err := hook.mem.GetAttr(ctx, realIno)
+				if err != nil {
+					unblock()
+					t.Fatalf("backend GetAttr: %v", err)
+				}
+				if backendAfterTrunc.Size != 0 || backendAfterTrunc.Revision <= staleRev {
+					unblock()
+					t.Fatalf("backend after trunc = (rev=%d, size=%d), want rev>%d size=0",
+						backendAfterTrunc.Revision, backendAfterTrunc.Size, staleRev)
+				}
+
+				// Now release the delayed flush reply (staleRev, size 4).
+				unblock()
+				if err := <-flushDone; err != nil {
+					t.Fatalf("delayed flush: %v", err)
+				}
+
+				// Cached openAttr must NEVER be overwritten with stale (staleRev, size 4).
+				ga, err := wb.GetAttr(ctx, attr0.Ino)
+				if err != nil {
+					t.Fatalf("GetAttr after delayed flush: %v", err)
+				}
+				if ga.Size != 0 || ga.Revision != backendAfterTrunc.Revision {
+					t.Fatalf("GetAttr after delayed flush = (rev=%d, size=%d), want (rev=%d, size=0)",
+						ga.Revision, ga.Size, backendAfterTrunc.Revision)
+				}
+
+				// Next write + WAL stage must record the current post-truncate revision,
+				// never staleRev, so crash recovery succeeds without ErrConflictRevision.
+				if _, err := f.WriteAt(ctx, 0, []byte("xy")); err != nil {
+					t.Fatalf("post-trunc write: %v", err)
+				}
+				if err := f.Fsync(ctx, false); err != nil {
+					t.Fatalf("post-trunc fsync: %v", err)
+				}
+				wb.mu.Lock()
+				buf := wb.inodes[realIno]
+				var stageFile string
+				if buf != nil {
+					stageFile = buf.stageFile
+				}
+				wb.mu.Unlock()
+				if stageFile == "" {
+					t.Fatalf("expected WAL stage file after post-trunc Fsync")
+				}
+				rd, err := wb.stage.verifyAndOpen(stageFile)
+				if err != nil {
+					t.Fatalf("verifyAndOpen: %v", err)
+				}
+				rd.close()
+				if !rd.meta.hasBaseRevision() || rd.meta.BaseRevision != backendAfterTrunc.Revision {
+					t.Fatalf("WAL BaseRevision = %d (has=%v), want %d (staleRev was %d)",
+						rd.meta.BaseRevision, rd.meta.hasBaseRevision(), backendAfterTrunc.Revision, staleRev)
+				}
+
+				// Simulate crash recovery on a fresh writeback instance against the same backend & cacheDir.
+				wb2, err := New(hook.mem, Config{
+					Policy:              PolicyWriteBack,
+					SyncMode:            SyncInteractive,
+					Exclusive:           true,
+					FlushInterval:       time.Hour,
+					FlushDebounce:       time.Hour,
+					StreamingChunkBytes: -1,
+					CacheDir:            cacheDir,
+					WriteCacheFreeRatio: -1,
+				})
+				if err != nil {
+					t.Fatalf("new wb2: %v", err)
+				}
+				t.Cleanup(func() { _ = wb2.Stop(ctx) })
+				if err := wb2.Recover(ctx); err != nil {
+					t.Fatalf("Recover after delayed flush + O_TRUNC failed: %v", err)
+				}
+				gotData := make([]byte, 2)
+				n, rerr := hook.mem.ReadAt(ctx, realIno, 0, gotData)
+				if rerr != nil || n != 2 || string(gotData) != "xy" {
+					t.Fatalf("recovered payload = (%q, %d, %v), want xy", gotData[:n], n, rerr)
+				}
+			})
+		}
+	})
+
+	t.Run("delayed_streaming_publishers_cannot_overwrite_after_open_otrunc", func(t *testing.T) {
+		t.Run("streaming_write_publisher", func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			const chunk = 4096
+			wb, err := New(hook, Config{
+				Policy:                 PolicyWriteBack,
+				SyncMode:               SyncInteractive,
+				Exclusive:              true,
+				FlushInterval:          time.Hour,
+				FlushDebounce:          time.Hour,
+				StreamingChunkBytes:    chunk,
+				StreamingMaxBatchBytes: chunk,
+				CacheDir:               t.TempDir(),
+				WriteCacheFreeRatio:    -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			attr0, f, err := wb.Create(ctx, inofs.RootIno, "stream-write.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			t.Cleanup(func() { _ = f.Release(ctx) })
+			if _, err := f.WriteAt(ctx, 0, []byte("init")); err != nil {
+				t.Fatalf("init write: %v", err)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("init drain: %v", err)
+			}
+			realIno := resolveBackendIno(wb, attr0.Ino)
+
+			// Write 1 full chunk + tail so streaming upload runs while dirty tail remains.
+			if _, err := f.WriteAt(ctx, 0, bytes.Repeat([]byte{'S'}, chunk+64)); err != nil {
+				t.Fatalf("chunk write: %v", err)
+			}
+			wb.mu.Lock()
+			buf := wb.inodes[realIno]
+			wb.mu.Unlock()
+			if buf == nil {
+				t.Fatalf("expected active inodeBuf")
+			}
+
+			committed := make(chan struct{})
+			release := make(chan struct{})
+			var commitOnce, relOnce sync.Once
+			unblock := func() { relOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+			var staleRev int64
+			hook.mu.Lock()
+			hook.onWriteSegments = func(_ context.Context, ino uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+				a, werr := base()
+				if ino == realIno && werr == nil {
+					commitOnce.Do(func() {
+						staleRev = a.Revision
+						close(committed)
+						<-release
+					})
+				}
+				return a, werr
+			}
+			hook.mu.Unlock()
+
+			streamDone := make(chan struct{})
+			go func() {
+				defer close(streamDone)
+				if err := buf.flushMu.lock(ctx, 5*time.Second); err != nil {
+					return
+				}
+				defer buf.flushMu.unlock()
+				wb.streamFlushBatch(ctx, realIno, buf, chunk)
+			}()
+			<-committed
+			hook.mu.Lock()
+			hook.onWriteSegments = nil
+			hook.mu.Unlock()
+
+			tf, err := wb.Open(ctx, attr0.Ino, uint32(os.O_RDWR|os.O_TRUNC))
+			if err != nil {
+				unblock()
+				t.Fatalf("Open(O_TRUNC): %v", err)
+			}
+			_ = tf.Release(ctx)
+			backendAfterTrunc, err := hook.mem.GetAttr(ctx, realIno)
+			if err != nil {
+				unblock()
+				t.Fatalf("backend GetAttr: %v", err)
+			}
+
+			unblock()
+			<-streamDone
+
+			ga, err := wb.GetAttr(ctx, attr0.Ino)
+			if err != nil {
+				t.Fatalf("GetAttr after delayed stream write: %v", err)
+			}
+			if ga.Size != 0 || ga.Revision != backendAfterTrunc.Revision || ga.Revision == staleRev {
+				t.Fatalf("GetAttr after delayed stream write = (rev=%d, size=%d), want (rev=%d, size=0)",
+					ga.Revision, ga.Size, backendAfterTrunc.Revision)
+			}
+			wb.mu.Lock()
+			if cur := wb.inodes[realIno]; cur != nil && cur.hasBaseRevision && cur.baseRevision <= staleRev {
+				wb.mu.Unlock()
+				t.Fatalf("buf.baseRevision regressed to stale %d (want > %d)", cur.baseRevision, staleRev)
+			}
+			wb.mu.Unlock()
+		})
+
+		t.Run("streaming_truncate_publisher", func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			const chunk = 4096
+			wb, err := New(hook, Config{
+				Policy:                 PolicyWriteBack,
+				SyncMode:               SyncInteractive,
+				Exclusive:              true,
+				FlushInterval:          time.Hour,
+				FlushDebounce:          time.Hour,
+				StreamingChunkBytes:    chunk,
+				StreamingMaxBatchBytes: chunk,
+				CacheDir:               t.TempDir(),
+				WriteCacheFreeRatio:    -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			attr0, f, err := wb.Create(ctx, inofs.RootIno, "stream-trunc.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			t.Cleanup(func() { _ = f.Release(ctx) })
+			if _, err := f.WriteAt(ctx, 0, bytes.Repeat([]byte{'A'}, 100)); err != nil {
+				t.Fatalf("init write: %v", err)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("init drain: %v", err)
+			}
+			realIno := resolveBackendIno(wb, attr0.Ino)
+
+			// Buffered truncate to 50 sets buf.hasTruncate=true, truncateFloor=50.
+			sz50 := int64(50)
+			if _, err := wb.SetAttr(ctx, attr0.Ino, inofs.SetAttrRequest{Size: &sz50}); err != nil {
+				t.Fatalf("buffered SetAttr(Size=50): %v", err)
+			}
+			wb.mu.Lock()
+			buf := wb.inodes[realIno]
+			wb.mu.Unlock()
+			if buf == nil {
+				t.Fatalf("expected active inodeBuf")
+			}
+
+			committed := make(chan struct{})
+			release := make(chan struct{})
+			var commitOnce, relOnce sync.Once
+			unblock := func() { relOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock)
+			var staleRev int64
+			hook.mu.Lock()
+			hook.onSetAttr = func(_ context.Context, ino uint64, req inofs.SetAttrRequest, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+				a, serr := base()
+				if ino == realIno && serr == nil && req.Size != nil && *req.Size == 50 {
+					commitOnce.Do(func() {
+						staleRev = a.Revision
+						close(committed)
+						<-release
+					})
+				}
+				return a, serr
+			}
+			hook.mu.Unlock()
+
+			streamDone := make(chan struct{})
+			go func() {
+				defer close(streamDone)
+				if err := buf.flushMu.lock(ctx, 5*time.Second); err != nil {
+					return
+				}
+				defer buf.flushMu.unlock()
+				wb.streamFlushBatch(ctx, realIno, buf, chunk)
+			}()
+			<-committed
+			hook.mu.Lock()
+			hook.onSetAttr = nil
+			hook.mu.Unlock()
+
+			// Truncate to 0 via Open(O_TRUNC) while streamFlushBatch's SetAttr(50) reply is delayed.
+			tf, err := wb.Open(ctx, attr0.Ino, uint32(os.O_RDWR|os.O_TRUNC))
+			if err != nil {
+				unblock()
+				t.Fatalf("Open(O_TRUNC): %v", err)
+			}
+			_ = tf.Release(ctx)
+			backendAfterTrunc, err := hook.mem.GetAttr(ctx, realIno)
+			if err != nil {
+				unblock()
+				t.Fatalf("backend GetAttr: %v", err)
+			}
+
+			unblock()
+			<-streamDone
+
+			finalBackend, err := hook.mem.GetAttr(ctx, realIno)
+			if err != nil {
+				t.Fatalf("final backend GetAttr: %v", err)
+			}
+			ga, err := wb.GetAttr(ctx, attr0.Ino)
+			if err != nil {
+				t.Fatalf("GetAttr after delayed stream trunc: %v", err)
+			}
+			if ga.Size != 0 || ga.Revision != finalBackend.Revision || ga.Revision < backendAfterTrunc.Revision || ga.Revision == staleRev {
+				t.Fatalf("GetAttr after delayed stream trunc = (rev=%d, size=%d), want (rev=%d>=%d, size=0, staleRev=%d)",
+					ga.Revision, ga.Size, finalBackend.Revision, backendAfterTrunc.Revision, staleRev)
+			}
+			wb.mu.Lock()
+			if cur := wb.inodes[realIno]; cur != nil && cur.hasBaseRevision && cur.baseRevision <= staleRev {
+				wb.mu.Unlock()
+				t.Fatalf("buf.baseRevision regressed to stale %d (want > %d)", cur.baseRevision, staleRev)
+			}
+			wb.mu.Unlock()
+		})
+	})
+
+	t.Run("out_of_order_concurrent_setattr_replies_do_not_install_superseded_attr", func(t *testing.T) {
+		// Covers both direct SetAttr branches:
+		// 1) non-size direct branch (PolicyCloseSync + ExpectedRevision / non-coalesced SetAttr)
+		// 2) size direct branch (PolicyCloseSync + SetAttr(Size))
+		t.Run("non_size_direct_branch", func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			wb, err := New(hook, Config{
+				Policy:              PolicyCloseSync,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			attr0, f, err := wb.Create(ctx, inofs.RootIno, "ooo-mode.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			t.Cleanup(func() { _ = f.Release(ctx) })
+			if err := f.Flush(ctx); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			realIno := resolveBackendIno(wb, attr0.Ino)
+
+			// Use ExpectedRevision to force both SetAttr calls onto the direct non-size branch
+			// (non-size without ExpectedRevision coalesces in Exclusive mode).
+			modeA := uint32(0o600)
+			modeB := uint32(0o640)
+			aApplied := make(chan struct{})
+			releaseA := make(chan struct{})
+			var aOnce, relOnce sync.Once
+			unblockA := func() { relOnce.Do(func() { close(releaseA) }) }
+			t.Cleanup(unblockA)
+
+			hook.mu.Lock()
+			hook.onSetAttr = func(_ context.Context, ino uint64, req inofs.SetAttrRequest, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+				if ino == realIno && req.Mode != nil && *req.Mode == modeA {
+					// Apply A on backend (strip ExpectedRevision so memfs applies both A then B),
+					// then pause A's reply until B has both applied AND returned!
+					reqNoCAS := req
+					reqNoCAS.ExpectedRevision = 0
+					a, serr := hook.mem.SetAttr(ctx, ino, reqNoCAS)
+					aOnce.Do(func() {
+						close(aApplied)
+						<-releaseA
+					})
+					return a, serr
+				}
+				if ino == realIno && req.Mode != nil && *req.Mode == modeB {
+					reqNoCAS := req
+					reqNoCAS.ExpectedRevision = 0
+					return hook.mem.SetAttr(ctx, ino, reqNoCAS)
+				}
+				return base()
+			}
+			hook.mu.Unlock()
+
+			doneA := make(chan error, 1)
+			go func() {
+				_, serr := wb.SetAttr(ctx, attr0.Ino, inofs.SetAttrRequest{Mode: &modeA, ExpectedRevision: 1})
+				doneA <- serr
+			}()
+			<-aApplied
+
+			// B applies AFTER A and returns BEFORE A returns.
+			if _, err := wb.SetAttr(ctx, attr0.Ino, inofs.SetAttrRequest{Mode: &modeB, ExpectedRevision: 1}); err != nil {
+				unblockA()
+				t.Fatalf("SetAttr B: %v", err)
+			}
+			unblockA()
+			if err := <-doneA; err != nil {
+				t.Fatalf("SetAttr A: %v", err)
+			}
+
+			ga, err := wb.GetAttr(ctx, attr0.Ino)
+			if err != nil {
+				t.Fatalf("GetAttr after out-of-order SetAttr: %v", err)
+			}
+			if ga.Mode&0o777 != modeB {
+				t.Fatalf("GetAttr mode = %#o, want %#o (superseded A=%#o leaked into openAttr)",
+					ga.Mode&0o777, modeB, modeA)
+			}
+		})
+
+		t.Run("size_direct_branch", func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			wb, err := New(hook, Config{
+				Policy:              PolicyCloseSync,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				StreamingChunkBytes: -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			attr0, f, err := wb.Create(ctx, inofs.RootIno, "ooo-size.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			t.Cleanup(func() { _ = f.Release(ctx) })
+			if err := f.Flush(ctx); err != nil {
+				t.Fatalf("flush: %v", err)
+			}
+			realIno := resolveBackendIno(wb, attr0.Ino)
+
+			sizeA := int64(11)
+			sizeB := int64(22)
+			aApplied := make(chan struct{})
+			releaseA := make(chan struct{})
+			var aOnce, relOnce sync.Once
+			unblockA := func() { relOnce.Do(func() { close(releaseA) }) }
+			t.Cleanup(unblockA)
+
+			hook.mu.Lock()
+			hook.onSetAttr = func(_ context.Context, ino uint64, req inofs.SetAttrRequest, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+				a, serr := base()
+				if ino == realIno && serr == nil && req.Size != nil && *req.Size == sizeA {
+					aOnce.Do(func() {
+						close(aApplied)
+						<-releaseA
+					})
+				}
+				return a, serr
+			}
+			hook.mu.Unlock()
+
+			doneA := make(chan error, 1)
+			go func() {
+				_, serr := wb.SetAttr(ctx, attr0.Ino, inofs.SetAttrRequest{Size: &sizeA})
+				doneA <- serr
+			}()
+			<-aApplied
+
+			if _, err := wb.SetAttr(ctx, attr0.Ino, inofs.SetAttrRequest{Size: &sizeB}); err != nil {
+				unblockA()
+				t.Fatalf("SetAttr B: %v", err)
+			}
+			unblockA()
+			if err := <-doneA; err != nil {
+				t.Fatalf("SetAttr A: %v", err)
+			}
+
+			ga, err := wb.GetAttr(ctx, attr0.Ino)
+			if err != nil {
+				t.Fatalf("GetAttr after out-of-order SetAttr(Size): %v", err)
+			}
+			if ga.Size != sizeB {
+				t.Fatalf("GetAttr size = %d, want %d (superseded A=%d leaked into openAttr)",
+					ga.Size, sizeB, sizeA)
+			}
+		})
+	})
 }

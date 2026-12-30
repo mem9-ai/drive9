@@ -1083,6 +1083,7 @@ func (f *renameFence) finish() {
 // will not publish parent links from stale identities.
 func (c *FS) beginRenameFence(
 	pre renamePreSnap,
+	hadConcurrentDirMut bool,
 	oldParent, newParent uint64,
 	hasSrc, isPotentialDir bool, srcIno uint64,
 	exchange, hasDst, isPotentialDstDir bool, dstIno uint64,
@@ -1090,7 +1091,8 @@ func (c *FS) beginRenameFence(
 	c.dirRenameMu.Lock()
 	defer c.dirRenameMu.Unlock()
 
-	identitiesValid := c.dirParentResetEpoch == pre.resetEpoch &&
+	identitiesValid := !hadConcurrentDirMut &&
+		c.dirParentResetEpoch == pre.resetEpoch &&
 		(!hasSrc || c.dirParentDelInoSeq[srcIno] <= pre.delSeq) &&
 		(!exchange || !hasDst || c.dirParentDelInoSeq[dstIno] <= pre.delSeq) &&
 		pre.renameSeq >= c.dirRenameEvictedSeq &&
@@ -1608,6 +1610,8 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 }
 
 func (c *FS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+	c.meta.beginDirMut(parent)
+	defer c.meta.endDirMut(parent)
 	trunc := int(flags)&os.O_TRUNC != 0 && int(flags)&os.O_EXCL == 0
 	var existingIno uint64
 	c.cacheGen.Add(1)
@@ -1720,6 +1724,8 @@ func (c *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 }
 
 func (c *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32) (inofs.Attr, error) {
+	c.meta.beginDirMut(parent)
+	defer c.meta.endDirMut(parent)
 	parentSnap := c.snapshotDirParentFor(parent)
 	c.cacheGen.Add(1)
 	parentFence := c.meta.bumpAndSnapshotDirMut(parent)
@@ -1745,6 +1751,8 @@ func (c *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 }
 
 func (c *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {
+	c.meta.beginDirMut(parent)
+	defer c.meta.endDirMut(parent)
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGen(parent)
 	attr, err := c.Inner.Symlink(ctx, parent, name, target)
@@ -1766,6 +1774,8 @@ func (c *FS) Symlink(ctx context.Context, parent uint64, name, target string) (i
 }
 
 func (c *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (inofs.Attr, error) {
+	c.meta.beginDirMut(newParent)
+	defer c.meta.endDirMut(newParent)
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGen(newParent)
 	c.meta.bumpInoAttrMut(ino)
@@ -1789,6 +1799,8 @@ func (c *FS) Link(ctx context.Context, ino, newParent uint64, newName string) (i
 }
 
 func (c *FS) Unlink(ctx context.Context, parent uint64, name string) error {
+	c.meta.beginDirMut(parent)
+	defer c.meta.endDirMut(parent)
 	childIno, hasChild := c.meta.peekChildForInvalidation(parent, name)
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGen(parent)
@@ -1817,6 +1829,8 @@ func (c *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 }
 
 func (c *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
+	c.meta.beginDirMut(parent)
+	defer c.meta.endDirMut(parent)
 	childIno, hasChild := c.meta.peekChildForInvalidation(parent, name)
 	c.cacheGen.Add(1)
 	c.meta.bumpDirMutGen(parent)
@@ -1845,6 +1859,18 @@ func (c *FS) Rmdir(ctx context.Context, parent uint64, name string) error {
 }
 
 func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	// Track active namespace mutations on both parents BEFORE capturing cached
+	// source/destination identities so overlapping regular-file renames (or
+	// concurrent unlink/create/link) in the same directory suppress dentry and
+	// attribute preservation instead of publishing a stale source inode.
+	hadConcurrentDirMut := c.meta.beginDirMut(oldParent, newParent)
+	dirMutEnded := false
+	defer func() {
+		if !dirMutEnded {
+			c.meta.endDirMut(oldParent, newParent)
+		}
+	}()
+
 	// Keep TTL-ignoring peekChildForInvalidation strictly for cache invalidation.
 	invSrcIno, hasInvSrc := c.meta.peekChildForInvalidation(oldParent, oldName)
 	invDstIno, hasInvDst := c.meta.peekChildForInvalidation(newParent, newName)
@@ -1856,7 +1882,9 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	pre := c.snapshotRenamePre(oldParent, newParent)
 	now := time.Now()
 	srcIno, hasSrc := c.meta.peekFreshChild(oldParent, oldName, now)
-	dstIno, hasDst := c.meta.peekFreshChild(newParent, newName, now)
+	dstIno, dstRes := c.meta.peekFreshDentry(newParent, newName, now)
+	hasDst := dstRes == lookupHitPositive
+	dstKnownAbsent := c.cfg.Exclusive && dstRes == lookupHitNegative
 
 	isPotentialDir := !hasSrc
 	if hasSrc {
@@ -1875,7 +1903,7 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 		}
 	}
 	fence := c.beginRenameFence(
-		pre, oldParent, newParent,
+		pre, hadConcurrentDirMut, oldParent, newParent,
 		hasSrc, isPotentialDir, srcIno,
 		exchange, hasDst, isPotentialDstDir, dstIno,
 	)
@@ -1909,6 +1937,7 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 	invDstMaybeDir := isPotentialDstDir || !hasDst || invDstIno != dstIno
 	preCommit := c.meta.prepareRename(
 		pre.metaSnap,
+		hadConcurrentDirMut,
 		oldParent, newParent,
 		hasInvSrc, invSrcIno, invSrcMaybeDir || !fence.identitiesValid,
 		hasSrc, srcIno, isPotentialDir || !fence.identitiesValid,
@@ -1934,8 +1963,9 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 			err, exchange, fence.identitiesValid,
 			hasInvSrc, invSrcIno, invSrcMaybeDir,
 			hasSrc, srcIno, isPotentialDir,
-			sameInoDst, preCommit, srcInoClean, afterNow,
+			hasDst, sameInoDst, dstKnownAbsent, preCommit, srcInoClean, afterNow,
 		)
+		dirMutEnded = true
 		c.inoMutMu.Unlock()
 	} else {
 		c.meta.commitRename(
@@ -1943,8 +1973,9 @@ func (c *FS) Rename(ctx context.Context, oldParent uint64, oldName string, newPa
 			err, exchange, fence.identitiesValid,
 			hasInvSrc, invSrcIno, invSrcMaybeDir,
 			hasSrc, srcIno, isPotentialDir,
-			sameInoDst, preCommit, false, afterNow,
+			hasDst, sameInoDst, dstKnownAbsent, preCommit, false, afterNow,
 		)
+		dirMutEnded = true
 	}
 	invalidateDst := func(ino uint64, maybeDir bool) {
 		if exchange {
@@ -2536,6 +2567,8 @@ func (c *FS) Stop(ctx context.Context) error {
 /* Optional Interface Pass-Through With Coherent Cache Maintenance */
 
 func (c *FS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
+	mutParents := c.meta.beginBatchDirMut(items)
+	defer c.meta.endDirMut(mutParents...)
 	c.cacheGen.Add(1)
 	c.meta.bumpBatchParentMutGens(items)
 	results, err := inofs.ForwardBatchCreate(ctx, c.Inner, items)

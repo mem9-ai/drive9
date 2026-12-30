@@ -303,9 +303,10 @@ func (w *FS) materializeTempInoInternal(ctx context.Context, tempIno uint64, wai
 		doneCh := make(chan struct{})
 		w.inFlightCreates[tempIno] = doneCh
 		prep := w.prepareCreateItemLocked(tn, allowInline)
+		batchMutSnap := w.snapshotDirectMutLocked(0)
 		w.mu.Unlock()
 
-		return w.commitTempBatch(ctx, []preparedCreate{prep}, []chan struct{}{doneCh})
+		return w.commitTempBatch(ctx, []preparedCreate{prep}, []chan struct{}{doneCh}, batchMutSnap)
 	}
 }
 
@@ -380,10 +381,11 @@ func (w *FS) materializeDirTempCreates(ctx context.Context, dirIno uint64, waitT
 				}
 			}
 		}
+		batchMutSnap := w.snapshotDirectMutLocked(0)
 		w.mu.Unlock()
 
 		if len(preps) > 0 {
-			if err := w.commitTempBatch(ctx, preps, doneChans); err != nil {
+			if err := w.commitTempBatch(ctx, preps, doneChans, batchMutSnap); err != nil {
 				return err
 			}
 			continue
@@ -453,12 +455,13 @@ func (w *FS) flushTempBatchCount(ctx context.Context, limit int, respectDebounce
 		doneChans = append(doneChans, doneCh)
 	}
 	w.tempOrder = compacted
+	batchMutSnap := w.snapshotDirectMutLocked(0)
 	w.mu.Unlock()
 
 	if len(preps) == 0 {
 		return 0, nil
 	}
-	return len(preps), w.commitTempBatch(ctx, preps, doneChans)
+	return len(preps), w.commitTempBatch(ctx, preps, doneChans, batchMutSnap)
 }
 
 func isTransientCommitErr(err error) bool {
@@ -561,6 +564,7 @@ func (w *FS) commitTempBatch(
 	ctx context.Context,
 	preps []preparedCreate,
 	doneChans []chan struct{},
+	batchMutSnap directMutSnap,
 ) error {
 	items := make([]inofs.BatchCreateItem, len(preps))
 	for i, p := range preps {
@@ -650,6 +654,7 @@ func (w *FS) commitTempBatch(
 			w.externalPins[realIno] += extPins
 			delete(w.externalPins, tn.tempIno)
 		}
+		staleReply := w.directMutIntervenedLocked(realIno, batchMutSnap)
 		deferDone := false
 		if buf != nil {
 			if prep.tookInline {
@@ -673,7 +678,11 @@ func (w *FS) commitTempBatch(
 			delete(w.inodes, tn.tempIno)
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
-				updateBufCommittedAttrLocked(buf, attr)
+				if !staleReply {
+					updateBufCommittedAttrLocked(buf, attr, w.directMutGen)
+				} else if buf.baseRevMutGen <= batchMutSnap.gen {
+					clearBufBaseAttrLocked(buf)
+				}
 				if prep.tookInline || buf.stageOpID == "" {
 					buf.stageOpID = newStageOpID()
 				}
@@ -704,7 +713,7 @@ func (w *FS) commitTempBatch(
 		}
 		w.flushDoneSeq++
 		w.recordInodeFlushCommitLocked(realIno)
-		if attr.Kind == inofs.KindRegular {
+		if !staleReply && attr.Kind == inofs.KindRegular {
 			w.setOpenAttrLocked(realIno, attr)
 		} else {
 			w.deleteOpenAttrLocked(realIno)
@@ -954,6 +963,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	buf.inFlightTruncateFloor = truncateFloor
 	buf.inFlightHasPendingSize = hasPendingSize
 	buf.inFlightPendingSize = pendingSize
+	flushMutSnap := w.snapshotDirectMutLocked(realIno)
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -1088,6 +1098,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			w.spill.recordFlushError(err, !isTransientCommitErr(err))
 		}
 		w.mu.Lock()
+		staleReply := w.directMutIntervenedLocked(realIno, flushMutSnap)
 		w.deleteOpenAttrLocked(realIno)
 		hadNewMutations := buf.dirtyGen != snapDirtyGen
 		if remoteDataCommitted {
@@ -1109,8 +1120,12 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			w.recordInodeFlushCommitLocked(realIno)
 		}
 		buf.intervalGen++
-		if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr)
+		if staleReply {
+			if buf.baseRevMutGen <= flushMutSnap.gen {
+				clearBufBaseAttrLocked(buf)
+			}
+		} else if hasCommittedAttr {
+			updateBufCommittedAttrLocked(buf, committedAttr, w.directMutGen)
 		}
 		if committedAttr.Revision > 0 {
 			buf.stageOpID = newStageOpID()
@@ -1144,6 +1159,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	w.cfg.Perf.RecordCommitSuccess()
 	var stageToRemove string
 	w.mu.Lock()
+	staleReply := w.directMutIntervenedLocked(realIno, flushMutSnap)
 	buf.inFlight.clear()
 	buf.clearInFlightMetaLocked()
 	if buf.metaGen == snapMetaGen {
@@ -1167,16 +1183,21 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			delete(w.inodes, realIno)
 			w.syncInoPinLocked(realIno)
 		}
-		if hasCommittedAttr && committedAttr.Kind == inofs.KindRegular {
+		if !staleReply && hasCommittedAttr && committedAttr.Kind == inofs.KindRegular {
 			w.setOpenAttrLocked(realIno, committedAttr)
-		} else if anyRemoteCommit {
+		} else if staleReply || anyRemoteCommit {
 			w.deleteOpenAttrLocked(realIno)
 		} else {
 			w.gcOpenAttrLocked(realIno)
 		}
 	} else {
-		if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr)
+		if staleReply {
+			w.deleteOpenAttrLocked(realIno)
+			if buf.baseRevMutGen <= flushMutSnap.gen {
+				clearBufBaseAttrLocked(buf)
+			}
+		} else if hasCommittedAttr {
+			updateBufCommittedAttrLocked(buf, committedAttr, w.directMutGen)
 			if committedAttr.Kind == inofs.KindRegular {
 				w.setOpenAttrLocked(realIno, committedAttr)
 			} else {
@@ -1379,6 +1400,7 @@ func (w *FS) Stop(ctx context.Context) error {
 	clear(w.openAttr)
 	clear(w.inFlightDirectMut)
 	w.inFlightGlobalMut = 0
+	w.recordDirectMutLocked(0)
 	for ino := range w.pinnedInos {
 		delete(w.pinnedInos, ino)
 		if w.pinner != nil {

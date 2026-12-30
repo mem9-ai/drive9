@@ -199,6 +199,7 @@ func (w *FS) discardBufLocked(realIno uint64, buf *inodeBuf) string {
 		w.syncInoPinLocked(realIno)
 	}
 	w.deleteOpenAttrLocked(realIno)
+	w.recordDirectMutLocked(realIno)
 	w.recordInodeFlushCommitLocked(realIno)
 	return stageFile
 }
@@ -287,11 +288,11 @@ func (w *FS) syncUnlink(
 	linkGenBefore uint64,
 ) error {
 	w.mu.Lock()
-	w.beginDirectMutLocked(realIno)
+	mutTok := w.beginDirectMutLocked(realIno)
 	w.mu.Unlock()
 	err := w.Inner.Unlink(ctx, resParent, name)
 	w.mu.Lock()
-	w.endDirectMutLocked(realIno, nil)
+	w.endDirectMutLocked(realIno, mutTok, nil)
 	if err != nil {
 		w.mu.Unlock()
 		return err
@@ -366,11 +367,11 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 		// Hardlink: fall back to synchronous Inner.Unlink so Nlink accounting stays exact
 		// and buffered data on other live hardlinks is never discarded.
 		w.mu.Lock()
-		w.beginDirectMutLocked(attr.Ino)
+		mutTok := w.beginDirectMutLocked(attr.Ino)
 		w.mu.Unlock()
 		err := w.Inner.Unlink(ctx, resParent, name)
 		w.mu.Lock()
-		w.endDirectMutLocked(attr.Ino, nil)
+		w.endDirectMutLocked(attr.Ino, mutTok, nil)
 		if err == nil && attr.Ino != 0 {
 			w.recordInodeFlushCommitLocked(attr.Ino)
 		}
@@ -427,11 +428,11 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 	}
 	if (attr.Ino != 0 && (w.openCounts[attr.Ino] > 0 || w.inFlightOpens[attr.Ino] > 0 || w.inFlightLinks[attr.Ino] > 0)) ||
 		w.linkGen != linkGenBefore {
-		w.beginDirectMutLocked(attr.Ino)
+		mutTok := w.beginDirectMutLocked(attr.Ino)
 		w.mu.Unlock()
 		err := w.Inner.Unlink(ctx, resParent, name)
 		w.mu.Lock()
-		w.endDirectMutLocked(attr.Ino, nil)
+		w.endDirectMutLocked(attr.Ino, mutTok, nil)
 		if err == nil && attr.Ino != 0 {
 			w.recordInodeFlushCommitLocked(attr.Ino)
 		}
@@ -488,12 +489,12 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 		}
 		if (attr.Ino != 0 && (w.openCounts[attr.Ino] > 0 || w.inFlightOpens[attr.Ino] > 0 || w.inFlightLinks[attr.Ino] > 0)) ||
 			w.linkGen != linkGenBefore {
-			w.beginDirectMutLocked(attr.Ino)
+			mutTok := w.beginDirectMutLocked(attr.Ino)
 			w.mu.Unlock()
 			removeStage()
 			err := w.Inner.Unlink(ctx, resParent, name)
 			w.mu.Lock()
-			w.endDirectMutLocked(attr.Ino, nil)
+			w.endDirectMutLocked(attr.Ino, mutTok, nil)
 			if err == nil && attr.Ino != 0 {
 				w.recordInodeFlushCommitLocked(attr.Ino)
 			}
@@ -522,6 +523,7 @@ func (w *FS) enqueueAsyncUnlink(ctx context.Context, resParent uint64, name stri
 	if attr.Ino != 0 {
 		w.unlinkedInos[attr.Ino] = true
 		w.deleteOpenAttrLocked(attr.Ino)
+		w.recordDirectMutLocked(attr.Ino)
 		w.recordInodeFlushCommitLocked(attr.Ino)
 	}
 	w.syncInoPinLocked(resParent)
@@ -664,6 +666,7 @@ func (w *FS) executePendingUnlink(ctx context.Context, u *pendingUnlink, waitTim
 		if u.realIno != 0 {
 			delete(w.unlinkedInos, u.realIno)
 			w.deleteOpenAttrLocked(u.realIno)
+			w.recordDirectMutLocked(u.realIno)
 			w.recordInodeFlushCommitLocked(u.realIno)
 		}
 		w.syncInoPinLocked(u.parentIno)

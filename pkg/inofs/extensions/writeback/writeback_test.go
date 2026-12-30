@@ -2549,20 +2549,20 @@ func TestInteractiveFsyncFollowedByFlushDoesNotWaitOnInFlightCreate(t *testing.T
 		if _, err := f.WriteAt(ctx, 0, []byte("v2-newer")); err != nil {
 			t.Fatalf("write2: %v", err)
 		}
-		flushDone := make(chan error, 1)
-		go func() {
-			flushDone <- f.Flush(ctx)
-		}()
-		select {
-		case ferr := <-flushDone:
+		// Synchronously invoke Flush with a canceled context while BatchCreate
+		// remains blocked: because dirtyGen > stagedDirtyGen, Flush must reach
+		// waitCreate and return context.Canceled instead of taking the stale
+		// fast path and returning nil.
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if ferr := f.Flush(canceledCtx); !errors.Is(ferr, context.Canceled) {
 			unblock()
-			t.Fatalf("Flush after post-fsync write skipped staging while inFlightCreates was active: err=%v", ferr)
-		case <-time.After(30 * time.Millisecond):
+			t.Fatalf("Flush(canceledCtx) after post-fsync write = %v, want context.Canceled", ferr)
 		}
 
 		unblock()
-		if ferr := <-flushDone; ferr != nil {
-			t.Fatalf("Flush failed: %v", ferr)
+		if ferr := f.Flush(ctx); ferr != nil {
+			t.Fatalf("Flush failed after unblocking BatchCreate: %v", ferr)
 		}
 		if err := f.Release(ctx); err != nil {
 			t.Fatalf("release: %v", err)

@@ -566,19 +566,30 @@ func (a *Adapter) fillAttrOut(attr inofs.Attr, out *gofuse.AttrOut) {
 	a.fillAttr(attr, &out.Attr)
 }
 
-func openOutFlagsForOS(goos string, keepCache bool) uint32 {
-	var flags uint32
+func openOutFlagsFor(goos string, keepCache, directOpen, writable bool) uint32 {
+	if goos == "linux" && directOpen {
+		// Linux >= 6.12 clears FOPEN_PARALLEL_DIRECT_WRITES unless
+		// FOPEN_DIRECT_IO is also set in the open reply (fs/fuse/iomode.c).
+		// Keep FOPEN_DIRECT_IO on all O_DIRECT handles (including read-only)
+		// so they do not enter FUSE_I_CACHE_IO_MODE and serialize concurrent
+		// direct writers, and omit FOPEN_KEEP_CACHE so stale page-cache pages
+		// are invalidated on direct open.
+		flags := uint32(gofuse.FOPEN_DIRECT_IO)
+		if writable {
+			flags |= gofuse.FOPEN_PARALLEL_DIRECT_WRITES
+		}
+		return flags
+	}
 	if keepCache {
-		flags |= gofuse.FOPEN_KEEP_CACHE
+		return gofuse.FOPEN_KEEP_CACHE
 	}
-	if goos == "linux" {
-		flags |= gofuse.FOPEN_PARALLEL_DIRECT_WRITES
-	}
-	return flags
+	return 0
 }
 
-func (a *Adapter) openOutFlags() uint32 {
-	return openOutFlagsForOS(runtime.GOOS, *a.cfg.KeepCache)
+func (a *Adapter) openOutFlags(inFlags uint32) uint32 {
+	directOpen := directOpenFlag != 0 && inFlags&directOpenFlag != 0
+	writable := !a.cfg.ReadOnly && inofs.IsWriteFlags(inFlags)
+	return openOutFlagsFor(runtime.GOOS, *a.cfg.KeepCache, directOpen, writable)
 }
 
 func (a *Adapter) openDirOutFlags() uint32 {
@@ -962,7 +973,7 @@ func (a *Adapter) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name st
 	a.fillEntryOut(attr, &out.EntryOut)
 	a.notifyEntryLookupWithReceipt(input.NodeId, attr.Ino, name, receipt)
 	out.Fh = fh
-	out.OpenFlags = a.openOutFlags()
+	out.OpenFlags = a.openOutFlags(input.Flags)
 	a.record("create", start, gofuse.OK, 0)
 	return gofuse.OK
 }
@@ -988,7 +999,7 @@ func (a *Adapter) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse
 	a.filesMu.Unlock()
 
 	out.Fh = fh
-	out.OpenFlags = a.openOutFlags()
+	out.OpenFlags = a.openOutFlags(input.Flags)
 	a.record("open", start, gofuse.OK, 0)
 	return gofuse.OK
 }

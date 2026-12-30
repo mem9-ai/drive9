@@ -96,6 +96,7 @@ type metaCache struct {
 	dirMutResetGen uint64
 	nextDirMutSeq  uint64
 	dirMutGen      map[uint64]uint64
+	activeDirMut   map[uint64]int
 
 	attrResetGen   uint64
 	nextAttrMutSeq uint64
@@ -118,6 +119,7 @@ func newMetaCache(cfg Config) *metaCache {
 		dirGens:        make(map[uint64]uint64),
 		dirMutResetGen: 1,
 		dirMutGen:      make(map[uint64]uint64),
+		activeDirMut:   make(map[uint64]int),
 		attrResetGen:   1,
 		inoAttrMutSeq:  make(map[uint64]uint64),
 		inoMaxRev:      make(map[uint64]int64),
@@ -210,12 +212,98 @@ func (m *metaCache) renameParentsUnchanged(oldParent, newParent uint64, snap ren
 		m.dirMutGen[newParent] == snap.newParentGen
 }
 
+func (m *metaCache) beginDirMut(dirInos ...uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	hadConcurrent := false
+	for i, dirIno := range dirInos {
+		if dirIno == 0 {
+			continue
+		}
+		dup := false
+		for j := range i {
+			if dirInos[j] == dirIno {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if m.activeDirMut[dirIno] > 0 {
+			hadConcurrent = true
+		}
+		m.activeDirMut[dirIno]++
+	}
+	return hadConcurrent
+}
+
+func (m *metaCache) beginBatchDirMut(items []inofs.BatchCreateItem) []uint64 {
+	if len(items) == 0 {
+		return nil
+	}
+	var parents []uint64
+	for i := range items {
+		p := items[i].ParentIno
+		if p == 0 {
+			continue
+		}
+		dup := false
+		for _, prev := range parents {
+			if prev == p {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			parents = append(parents, p)
+		}
+	}
+	if len(parents) > 0 {
+		m.beginDirMut(parents...)
+	}
+	return parents
+}
+
+func (m *metaCache) endDirMutLocked(dirInos ...uint64) {
+	for i, dirIno := range dirInos {
+		if dirIno == 0 {
+			continue
+		}
+		dup := false
+		for j := range i {
+			if dirInos[j] == dirIno {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if c := m.activeDirMut[dirIno]; c <= 1 {
+			delete(m.activeDirMut, dirIno)
+		} else {
+			m.activeDirMut[dirIno] = c - 1
+		}
+	}
+}
+
+func (m *metaCache) endDirMut(dirInos ...uint64) {
+	if len(dirInos) == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.endDirMutLocked(dirInos...)
+	m.mu.Unlock()
+}
+
 // prepareRename atomically captures any fresh srcAttr (when requested), bumps
 // parent dirMutGens and affected inode mutation sequences, and snapshots the
 // post-bump fences used by commitRename to detect concurrent mutations during
 // Inner.Rename.
 func (m *metaCache) prepareRename(
 	preSnap renameParentsMetaSnap,
+	hadConcurrentDirMut bool,
 	oldParent, newParent uint64,
 	hasInvSrc bool, invSrcIno uint64, bumpInvSrcDir bool,
 	hasSrc bool, srcIno uint64, bumpSrcDir bool,
@@ -228,7 +316,11 @@ func (m *metaCache) prepareRename(
 	defer m.mu.Unlock()
 
 	var res renamePreCommitFence
-	res.parentsValidBeforeBump = m.resetGen == preSnap.resetGen &&
+	noOtherActive := !hadConcurrentDirMut &&
+		m.activeDirMut[oldParent] == 1 &&
+		(newParent == oldParent || m.activeDirMut[newParent] == 1)
+	res.parentsValidBeforeBump = noOtherActive &&
+		m.resetGen == preSnap.resetGen &&
 		m.dirMutResetGen == preSnap.dirMutResetGen &&
 		m.dirMutGen[oldParent] == preSnap.oldParentGen &&
 		m.dirMutGen[newParent] == preSnap.newParentGen
@@ -298,22 +390,30 @@ func (m *metaCache) commitRename(
 	renameErr error, exchange, identitiesValid bool,
 	hasInvSrc bool, invSrcIno uint64, invSrcMaybeDir bool,
 	hasSrc bool, srcIno uint64, srcMaybeDir bool,
-	sameInoDst bool,
+	hasDst, sameInoDst, dstKnownAbsent bool,
 	preCommit renamePreCommitFence,
 	allowPreserveSrcAttr bool,
 	now time.Time,
 ) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.endDirMutLocked(oldParent, newParent)
 
-	oldParentClean := m.resetGen == preCommit.parents.resetGen &&
+	oldParentClean := m.activeDirMut[oldParent] == 0 &&
+		m.resetGen == preCommit.parents.resetGen &&
 		m.dirMutResetGen == preCommit.parents.dirMutResetGen &&
 		m.dirMutGen[oldParent] == preCommit.parents.oldParentGen
-	newParentClean := m.resetGen == preCommit.parents.resetGen &&
+	newParentClean := m.activeDirMut[newParent] == 0 &&
+		m.resetGen == preCommit.parents.resetGen &&
 		m.dirMutResetGen == preCommit.parents.dirMutResetGen &&
 		m.dirMutGen[newParent] == preCommit.parents.newParentGen
 	parentsClean := preCommit.parentsValidBeforeBump && oldParentClean && newParentClean
+	samePath := oldParent == newParent && oldName == newName
+	knownNoOp := samePath || sameInoDst
+	maybeSameInoDst := !knownNoOp && !hasDst && !dstKnownAbsent &&
+		(!preCommit.hasSrcAttr || preCommit.srcAttr.Nlink > 1)
 	srcAttrClean := allowPreserveSrcAttr &&
+		!maybeSameInoDst &&
 		parentsClean &&
 		preCommit.hasSrcAttr &&
 		m.resetGen == preCommit.srcAttrFence.resetGen &&
@@ -342,7 +442,7 @@ func (m *metaCache) commitRename(
 		if srcAttrClean {
 			m.bumpInoAttrMutLocked(srcIno)
 			preserved := preCommit.srcAttr
-			if now.After(preserved.Ctime) {
+			if !knownNoOp && now.After(preserved.Ctime) {
 				preserved.Ctime = now
 			}
 			m.putAttrIfNewerLocked(preserved, now)
@@ -355,7 +455,7 @@ func (m *metaCache) commitRename(
 	}
 
 	if renameErr == nil && !exchange {
-		if (oldParent != newParent || oldName != newName) && oldParentClean && !sameInoDst {
+		if !knownNoOp && !maybeSameInoDst && oldParentClean {
 			if m.negEntryEnabled(oldName) && oldName != "." && oldName != ".." {
 				m.putDentryLocked(oldParent, oldName, false, 0, now.Add(m.cfg.NegativeTTL))
 			}
@@ -794,9 +894,9 @@ func (m *metaCache) peekChildForInvalidation(parent uint64, name string) (uint64
 // backed by a non-expired, generation-matching dentry or directory snapshot.
 // Unlike peekChildForInvalidation, expired entries are treated as cold so
 // rename fencing and dirParent tracking never treat stale dentries as live.
-func (m *metaCache) peekFreshChild(parent uint64, name string, now time.Time) (uint64, bool) {
+func (m *metaCache) peekFreshDentry(parent uint64, name string, now time.Time) (uint64, lookupResult) {
 	if name == "." || name == ".." {
-		return 0, false
+		return 0, lookupMiss
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -807,20 +907,29 @@ func (m *metaCache) peekFreshChild(parent uint64, name string, now time.Time) (u
 		item := elem.Value.(*dentryEntry)
 		if item.dirGen == curGen && !now.After(item.expiresAt) {
 			if item.positive && item.childIno != 0 {
-				return item.childIno, true
+				return item.childIno, lookupHitPositive
 			}
-			return 0, false
+			if !item.positive {
+				return 0, lookupHitNegative
+			}
+			return 0, lookupMiss
 		}
 	}
 	if elem, ok := m.dirMap[parent]; ok {
 		dir := elem.Value.(*dirEntryCache)
 		if dir.dirGen == curGen && !now.After(dir.expiresAt) {
 			if child, exists := dir.entries[name]; exists && child.Ino != 0 {
-				return child.Ino, true
+				return child.Ino, lookupHitPositive
 			}
+			return 0, lookupHitNegative
 		}
 	}
-	return 0, false
+	return 0, lookupMiss
+}
+
+func (m *metaCache) peekFreshChild(parent uint64, name string, now time.Time) (uint64, bool) {
+	ino, res := m.peekFreshDentry(parent, name, now)
+	return ino, res == lookupHitPositive
 }
 
 func (m *metaCache) putDentryPositive(parent uint64, name string, childIno uint64, now time.Time) {
