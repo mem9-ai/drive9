@@ -879,18 +879,6 @@ func verifyPublishedCredential(ctx context.Context, cfg MountConfig) publishedCr
 	return checkPublishedCredential(ctx, cfg).scope
 }
 
-func requirePublishedOwnerCredential(ctx context.Context, cfg MountConfig) error {
-	result := checkPublishedCredential(ctx, cfg)
-	if result.scope == publishedScopeOwner {
-		return nil
-	}
-	detail := "published fs binding requires verified whole-drive owner credentials"
-	if result.transient {
-		return ExitStartupTransientErr(detail, result.err)
-	}
-	return ExitStartupPermanentErr(detail, result.err)
-}
-
 // A relative path such as "." can still refer to the underlying directory
 // via the worker's cwd after mounting. Reopen the same absolute target that
 // we pass to go-fuse when tuning the new mount.

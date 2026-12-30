@@ -78,7 +78,7 @@ func installGitHelper(d gitDiscovery, exe string) error {
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	helper := gitHelperCommand(exe, d.Prefix)
-	_, err = fmt.Fprintf(tmp, "[credential %q]\n\tuseHttpPath = true\n\thelper =\n\thelper = %q\n", d.Prefix, helper)
+	_, err = fmt.Fprintf(tmp, "[credential %q]\n\tuseHttpPath = true\n\thelper =\n\tusername = drive9\n\thelper = %q\n", d.Prefix, helper)
 	closeErr := tmp.Close()
 	if err != nil {
 		return err
@@ -177,8 +177,8 @@ func gitHelperCommand(exe, prefix string) string {
 // request, including helpers added by repository config after our reset.
 // Refuse to issue a ticket if we cannot prove our helper ends the chain.
 func checkGitHelperChain(prefix, repo, exe string) error {
-	invalid := errors.New("cannot isolate the Drive9 credential helper; check credential.helper and credential.useHttpPath in this checkout and rerun drive9 git setup")
-	data, err := exec.Command("git", "config", "--includes", "--null", "--get-regexp", `^credential(\..*)?\.(helper|usehttppath)$`).Output()
+	invalid := errors.New("cannot isolate the Drive9 credential helper; check credential.username, credential.helper and credential.useHttpPath in this checkout and rerun drive9 git setup")
+	data, err := exec.Command("git", "config", "--includes", "--null", "--get-regexp", `^credential(\..*)?\.(helper|usehttppath|username)$`).Output()
 	if err != nil {
 		return invalid
 	}
@@ -208,6 +208,12 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 		}
 		// A later reset removes our helper. Disabling path matching
 		// prevents Git from sending the repository to the helper.
+		if strings.HasSuffix(k, ".username") {
+			if v == "drive9" {
+				continue
+			}
+			k = strings.TrimSuffix(k, ".username") + ".helper"
+		}
 		if strings.HasSuffix(k, ".usehttppath") {
 			switch strings.ToLower(v) {
 			case "true", "yes", "on", "1":
@@ -347,8 +353,10 @@ func (g gitAccess) fill(prefix string, r io.Reader, w io.Writer, check func(stri
 	path := fields["path"]
 	base := "git/" + space + "/"
 	repo := strings.TrimSuffix(strings.TrimPrefix(path, base), ".git")
-	name := strings.TrimSuffix(repo, ".wiki")
-	if path != base+repo+".git" || !gitRepoName.MatchString(name) || strings.Contains(name, "..") || strings.HasSuffix(name, ".") || strings.HasSuffix(name, ".git") || strings.HasSuffix(name, ".wiki") {
+	if strings.HasSuffix(repo, ".wiki") {
+		return errors.New("Workspace Git does not support wiki repositories")
+	}
+	if path != base+repo+".git" || !gitRepoName.MatchString(repo) || strings.Contains(repo, "..") || strings.HasSuffix(repo, ".") || strings.HasSuffix(repo, ".git") {
 		return invalid
 	}
 	if err := check(prefix, repo); err != nil {

@@ -67,8 +67,13 @@ func loadPersistedFSBinding(ctx context.Context, scope string, cfg MountConfig) 
 	if binding == nil {
 		return nil, nil
 	}
-	if err := requirePublishedOwnerCredential(ctx, cfg); err != nil {
-		return nil, err
+	update := &mountcontrol.FSBindingUpdate{Path: binding.Path, FSID: binding.FSID}
+	if err := verifyBindingCredential(ctx, cfg, update); err != nil {
+		const detail = "verify persisted published fs binding"
+		if fsBindingErrorKind(err) == "transient" {
+			return nil, ExitStartupTransientErr(detail, err)
+		}
+		return nil, ExitStartupPermanentErr(detail, err)
 	}
 	return &publishedBindingInput{Path: binding.Path, FSID: binding.FSID}, nil
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/mountcontrol"
+	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
 func TestGitDependencyBindingCredential(t *testing.T) {
@@ -39,6 +40,23 @@ func TestGitDependencyBindingCredential(t *testing.T) {
 			err := verifyBindingCredential(t.Context(), MountConfig{Server: srv.URL, APIKey: "d9gitmnt_fixture"}, &mountcontrol.FSBindingUpdate{FSID: "tools", Path: tc.path})
 			if fsBindingErrorKind(err) != tc.kind || (err == nil) != (tc.kind == "") {
 				t.Fatalf("credential check: %v", err)
+			}
+			_, mp := newShortFuseTestEnv(t)
+			cfg := MountConfig{Server: srv.URL, APIKey: "d9gitmnt_fixture", MountPoint: mp}
+			scope := startupBindingScope(t, cfg)
+			if err := mountstate.WriteFSBinding(scope, mountstate.FSBinding{Path: tc.path, FSID: "tools"}); err != nil {
+				t.Fatal(err)
+			}
+			restored, err := loadPersistedFSBinding(t.Context(), scope, cfg)
+			switch tc.kind {
+			case "permanent":
+				requireMountExitCode(t, err, ExitStartupPermanent)
+			case "transient":
+				requireMountExitCode(t, err, ExitStartupTransient)
+			default:
+				if err != nil || restored == nil || restored.Path != tc.path || restored.FSID != "tools" {
+					t.Fatalf("restore: %+v, %v", restored, err)
+				}
 			}
 		})
 	}

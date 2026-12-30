@@ -84,7 +84,7 @@ func TestGitAccessRejectsUnboundRequests(t *testing.T) {
 			t.Error("accepted invalid input")
 		}
 	}
-	for _, repo := range []string{"", "Shop", "a/b", "%2f", "../other", "a..b", "x.git", "x.wiki.wiki", "x.git.wiki", strings.Repeat("a", 64), "x?", "x#", "x.", "a\nhost=bad"} {
+	for _, repo := range []string{"", "Shop", "a/b", "%2f", "../other", "a..b", "x.git", "x.wiki", "x.wiki.wiki", "x.git.wiki", strings.Repeat("a", 64), "x?", "x#", "x.", "a\nhost=bad"} {
 		if err := g.fill(prefix, strings.NewReader(strings.Replace(base, "shop", repo, 1)), &bytes.Buffer{}, fixtureGitChain); err == nil {
 			t.Errorf("accepted %q", repo)
 		}
@@ -157,7 +157,9 @@ func TestGitSetupScopedConfig(t *testing.T) {
 	exe := filepath.Join(home, "agent's cli")
 	err := os.WriteFile(exe, []byte(`#!/bin/sh
 [ "$1 $2 $3 $4" = "git credential https://example.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/ get" ] || exit 1
-grep -qx 'path=git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/shop.git' || exit 1
+input=$(cat)
+printf "%s\n" "$input" | grep -qx 'username=drive9' || exit 1
+printf "%s\n" "$input" | grep -qx 'path=git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/shop.git' || exit 1
 printf 'username=drive9\npassword=fake\n\n'
 `), 0700)
 	if err != nil {
@@ -174,6 +176,7 @@ printf 'username=drive9\npassword=fake\n\n'
 		}
 		return string(data)
 	}
+	run("", "config", "--global", "credential.username", "alice")
 	run("", "config", "--global", "credential.helper", "store")
 	d := gitDiscovery{Space: "gaaaaaaaaaaaaaaaaaaaaaaaaaa", Prefix: "https://example.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/"}
 	for i := 0; i < 2; i++ {
@@ -199,6 +202,11 @@ printf 'username=drive9\npassword=fake\n\n'
 		}
 	}
 	run("", "init", "-q")
+	run("", "config", "--local", "credential.username", "alice")
+	if checkGitHelperChain(d.Prefix, "shop", exe) == nil {
+		t.Fatal("local username override accepted")
+	}
+	run("", "config", "--local", "--unset", "credential.username")
 	if err := checkGitHelperChain(d.Prefix, "shop", exe); err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +335,7 @@ func TestGitAccessWikiAndGrantBinding(t *testing.T) {
 	const space = "gaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	for _, tc := range []struct{ repo, change string }{
 		{strings.Repeat("a", 63), ""},
-		{strings.Repeat("a", 63) + ".wiki", ""},
+
 		{"shop", "space"}, {"shop", "repo"}, {"shop", "expired"}, {"shop", "action"}, {"shop", "token"}, {"shop", "remote"},
 	} {
 		t.Run(tc.repo+"-"+tc.change, func(t *testing.T) {
