@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -1003,6 +1004,13 @@ func ValidateV2MetaPublishedRoot(resp *V2MetaGetAttrResponse, driveID string) er
 	return nil
 }
 
+// CanFallbackPublishedBatch excludes explicit server cancellations and timeouts.
+func CanFallbackPublishedBatch(err error) bool {
+	var pe *PublishedError
+	return errors.As(err, &pe) && pe.Kind == PublishedErrorTransient &&
+		(pe.Errno == syscall.EAGAIN || pe.StatusCode == 0 && pe.Errno == syscall.ETIMEDOUT)
+}
+
 // ClassifyV2MetaPublishedError is the single Published FS error classifier.
 // verified is false while a new target is still probing capabilities/root and
 // true after both probes succeed.
@@ -1190,8 +1198,62 @@ func (c *Client) V2MetaGetAttr(ctx context.Context, req V2MetaGetAttrRequest) (*
 	return &resp, nil
 }
 
+type plainAttr V2MetaAttr
+type publishedWireAttr struct {
+	plainAttr
+	Size     *int64  `json:"size"`
+	Revision *int64  `json:"revision"`
+	Mode     *uint32 `json:"mode"`
+	Nlink    *uint32 `json:"nlink"`
+	Mtime    *int64  `json:"mtime_ms"`
+	Ctime    *int64  `json:"ctime_ms"`
+}
+
+func (a *publishedWireAttr) checked() (*V2MetaAttr, error) {
+	if a == nil {
+		return nil, nil
+	}
+	if a.NodeID == "" || a.Kind == "" || a.Size == nil || a.Revision == nil || a.Mode == nil || a.Nlink == nil || a.Mtime == nil || a.Ctime == nil {
+		return nil, publishedProtocolError("incomplete published attributes")
+	}
+	attr := V2MetaAttr(a.plainAttr)
+	attr.Size, attr.Revision, attr.Mode, attr.Nlink = *a.Size, *a.Revision, *a.Mode, *a.Nlink
+	attr.MtimeMs, attr.CtimeMs, attr.HasMode, attr.HasMtimeMs = *a.Mtime, *a.Ctime, true, true
+	return &attr, nil
+}
+
 // V2MetaReadDir calls POST /v2/meta/readdir.
 func (c *Client) V2MetaReadDir(ctx context.Context, req V2MetaReadDirRequest) (*V2MetaReadDirResponse, error) {
+	if req.View.Kind == V2MetaViewPublished {
+		// A missing cursor must never turn a prefix into proof of absence.
+		var page struct {
+			V2MetaResponseMeta
+			Entries []struct {
+				V2MetaDirEntry
+				Attr *publishedWireAttr `json:"attr"`
+			} `json:"entries"`
+			Next *string `json:"next_cursor"`
+		}
+		if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/readdir", req, &page, true); err != nil {
+			return nil, err
+		}
+		if page.Entries == nil || page.Next == nil {
+			return nil, publishedProtocolError("incomplete published readdir response")
+		}
+		entries := make([]V2MetaDirEntry, len(page.Entries))
+		for i, row := range page.Entries {
+			entries[i] = row.V2MetaDirEntry
+			if row.Name == "" || row.NodeID == "" || row.Kind == "" {
+				return nil, publishedProtocolError("incomplete published directory entry")
+			}
+			attr, err := row.Attr.checked()
+			if err != nil {
+				return nil, err
+			}
+			entries[i].Attr = attr
+		}
+		return &V2MetaReadDirResponse{V2MetaResponseMeta: page.V2MetaResponseMeta, Entries: entries, NextCursor: *page.Next}, nil
+	}
 	var resp V2MetaReadDirResponse
 	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/readdir", req, &resp, true); err != nil {
 		return nil, err
@@ -1217,10 +1279,94 @@ func (c *Client) V2MetaReadPlan(ctx context.Context, req V2MetaReadPlanRequest) 
 	return &resp, nil
 }
 
+type publishedBatchWire struct {
+	V2MetaResponseMeta
+	demand   bool
+	explicit bool
+	driveID  string
+	Items    []struct {
+		V2MetaBatchItem
+		Revision *int64             `json:"revision"`
+		Data     *string            `json:"inline_data_base64"`
+		Attr     *publishedWireAttr `json:"attr"`
+	} `json:"items"`
+}
+
+// A partial success cannot prove a complete directory or a complete batch.
+func decodePublishedReply(resp *http.Response, dst any, driveID string, demand bool) error {
+	if resp.StatusCode != http.StatusOK {
+		return errors.New("unexpected published response status")
+	}
+	if err := ValidateV2MetaPublishedHeader(resp.Header.Values(V2MetaPublishedFSIDHeader), driveID); err != nil {
+		return err
+	}
+	if demand {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, publishedSmallDirMaxBatchResponse+1))
+		if err != nil {
+			return err
+		}
+		if len(data) > publishedSmallDirMaxBatchResponse {
+			return errors.New("oversized published batch response")
+		}
+		return json.Unmarshal(data, dst)
+	}
+	dec := json.NewDecoder(resp.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	_, err := dec.Token()
+	if err == io.EOF {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("trailing published response data")
+}
+
+// V2MetaPublishedBatchRead uses the same endpoint and retry budget for
+// proactive and on-demand reads. Only demand limits the encoded body.
+func (c *Client) V2MetaPublishedBatchRead(ctx context.Context, req V2MetaBatchReadRequest, demand bool) (*V2MetaBatchReadResponse, error) {
+	return c.publishedBatchRead(ctx, req, publishedBatchWire{demand: demand})
+}
+
+func (c *Client) publishedBatchRead(ctx context.Context, req V2MetaBatchReadRequest, wire publishedBatchWire) (*V2MetaBatchReadResponse, error) {
+	if req.View.Kind != V2MetaViewPublished || req.View.DriveID == "" {
+		return nil, publishedProtocolError("expected published batch view")
+	}
+	wire.driveID = req.View.DriveID
+	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/batch-read", req, &wire, true); err != nil {
+		return nil, err
+	}
+	if wire.Items == nil {
+		return nil, publishedProtocolError("missing published batch items")
+	}
+	items := make([]V2MetaBatchItem, len(wire.Items))
+	for i, w := range wire.Items {
+		if w.Revision == nil || *w.Revision < 0 || w.Data == nil || w.NodeID == "" || w.Status == "" {
+			return nil, publishedProtocolError("incomplete published batch item")
+		}
+		// Only the explicit API historically accepted the ID on the item alone.
+		if wire.explicit && w.Attr != nil && w.Attr.NodeID == "" && slices.Contains(req.NodeIDs, w.NodeID) {
+			w.Attr.NodeID = w.NodeID
+		}
+		a, err := w.Attr.checked()
+		if err != nil {
+			return nil, err
+		}
+		items[i] = w.V2MetaBatchItem
+		items[i].Revision, items[i].InlineDataBase64, items[i].Attr = *w.Revision, *w.Data, a
+	}
+	return &V2MetaBatchReadResponse{V2MetaResponseMeta: wire.V2MetaResponseMeta, Items: items}, nil
+}
+
 // V2MetaBatchRead calls POST /v2/meta/batch-read.
 func (c *Client) V2MetaBatchRead(ctx context.Context, req V2MetaBatchReadRequest) (*V2MetaBatchReadResponse, error) {
 	if req.NodeIDs == nil {
 		req.NodeIDs = []string{}
+	}
+	if req.View.Kind == V2MetaViewPublished {
+		return c.publishedBatchRead(ctx, req, publishedBatchWire{explicit: true})
 	}
 	var resp V2MetaBatchReadResponse
 	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/batch-read", req, &resp, true); err != nil {
@@ -1642,7 +1788,14 @@ func (c *Client) doV2Meta(ctx context.Context, method, endpoint string, reqBody,
 		}
 
 		publishedFSID := append([]string(nil), resp.Header.Values(V2MetaPublishedFSIDHeader)...)
-		decErr := json.NewDecoder(resp.Body).Decode(dst)
+		var decErr error
+		if batch, ok := dst.(*publishedBatchWire); ok {
+			decErr = decodePublishedReply(resp, batch, batch.driveID, batch.demand)
+		} else if page, ok := reqBody.(V2MetaReadDirRequest); ok && page.View.Kind == V2MetaViewPublished {
+			decErr = decodePublishedReply(resp, dst, page.View.DriveID, false)
+		} else {
+			decErr = json.NewDecoder(resp.Body).Decode(dst)
+		}
 		_ = resp.Body.Close()
 		if decErr != nil {
 			return &V2MetaProtocolError{Endpoint: endpoint, Err: decErr}

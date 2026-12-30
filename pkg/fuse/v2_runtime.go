@@ -518,6 +518,7 @@ func buildV2MainRuntime(
 
 	// Layer 7: Published FS composite router above the whole Main stack.
 	publishedCacheCfg := inofscache.Config{
+		DemandSlots:             make(chan struct{}, max(1, min(cfg.ReadConcurrency, 4))),
 		AttrTTL:                 attrTTL,
 		EntryTTL:                entryTTL,
 		DirTTL:                  dirTTL,

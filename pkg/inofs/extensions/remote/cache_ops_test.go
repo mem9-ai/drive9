@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -2552,5 +2553,119 @@ func TestRemoteRenameWithEvictedOldParentInvalidatesCacheDirParent(t *testing.T)
 	after, err := cfs.ReadDir(ctx, xAttr.Ino)
 	if err != nil || len(after) != 1 || after[0].Name != "payload.txt" {
 		t.Fatalf("cfs.ReadDir(x) after rename = (%+v, %v), want [payload.txt]", after, err)
+	}
+}
+
+func TestPublishedRejectsCursorCyclesBeforeIntern(t *testing.T) {
+	for _, mode := range []string{"repeat", "cycle", "empty"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newPublishedProbeServer(t)
+			var hits atomic.Int32
+			s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/v2/meta/readdir" {
+					return false
+				}
+				var req client.V2MetaReadDirRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					return false
+				}
+				s.assertView(req.View)
+				next := map[string]string{"": "A", "A": "B", "B": "A"}[req.Cursor]
+				n := hits.Add(1)
+				if mode == "empty" || n > 3 {
+					s.writeReply(w, okPublishedReply(client.V2MetaReadDirResponse{Entries: []client.V2MetaDirEntry{}}))
+					return true
+				}
+				if mode == "repeat" {
+					next = req.Cursor
+				}
+				a := publishedTestAttr("x", client.V2MetaKindFile, 2, 4, 0644)
+				s.writeReply(w, okPublishedReply(client.V2MetaReadDirResponse{NextCursor: next, Entries: []client.V2MetaDirEntry{{Name: fmt.Sprintf("x-%d", n), NodeID: "x", Kind: a.Kind, Attr: &a}}}))
+				return true
+			})
+			fs := s.startVerified(t, nil)
+			var err error
+			if mode == "repeat" {
+				_, err = fs.ReadDirPage(t.Context(), 1, "A", 128)
+			} else {
+				var entries []inofs.DirEntry
+				entries, err = fs.ReadDir(t.Context(), 1)
+				if len(entries) != 0 {
+					t.Errorf("published %d entries", len(entries))
+				}
+			}
+			if mode == "empty" {
+				if err != nil || hits.Load() != 1 {
+					t.Fatalf("empty directory: %v hits=%d", err, hits.Load())
+				}
+				return
+			}
+			var pe *client.PublishedError
+			if !errors.As(err, &pe) || pe.Kind != client.PublishedErrorProtocol || !errors.Is(err, ErrPublishedCursor) {
+				t.Errorf("expected protocol error, got %v", err)
+			}
+			if _, ok := fs.nodes.inoOf("x"); ok {
+				t.Error("rejected directory polluted node table")
+			}
+			if hits.Load() > 3 {
+				t.Error("retried cursor cycle")
+			}
+		})
+	}
+}
+
+func TestPublishedNameOnlyDoesNotSupplyAttributes(t *testing.T) {
+	s := newPublishedProbeServer(t)
+	fs := s.startVerified(t, nil)
+	initial := fs.nodes.intern(publishedTestAttr("x", client.V2MetaKindFile, 7, 100, 0644), 1)
+	s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/v2/meta/readdir" {
+			return false
+		}
+		s.writeReply(w, okPublishedReply(client.V2MetaReadDirResponse{Entries: []client.V2MetaDirEntry{{Name: "x", NodeID: "x", Kind: client.V2MetaKindFile}}}))
+		return true
+	})
+	p, err := fs.ReadDirPage(t.Context(), 1, "", 128)
+	if err != nil || len(p.Entries) != 1 || p.Entries[0].Ino != initial.Ino || p.Entries[0].Attr != nil {
+		t.Errorf("old permissions reused as directory evidence: %+v %v", p, err)
+	}
+	if got, ok := fs.nodes.attrOf(initial.Ino); !ok || got != initial {
+		t.Fatalf("lost node revision %+v", got)
+	}
+}
+
+func TestPublishedInvalidDirectoryEntryBeforeIntern(t *testing.T) {
+	for _, invalid := range []string{"name", "kind", "empty-continuation", "duplicate"} {
+		t.Run(invalid, func(t *testing.T) {
+			s := newPublishedProbeServer(t)
+			s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/v2/meta/readdir" {
+					return false
+				}
+				a := publishedTestAttr("x", client.V2MetaKindFile, 1, 3, 0644)
+				e := client.V2MetaDirEntry{NodeID: "x", Name: "x", Kind: a.Kind, Attr: &a}
+				p := client.V2MetaReadDirResponse{Entries: []client.V2MetaDirEntry{e}}
+				switch invalid {
+				case "name":
+					p.Entries[0].Name = "a/b"
+				case "kind":
+					p.Entries[0].Kind = client.V2MetaKindDir
+				case "empty-continuation":
+					p.Entries = []client.V2MetaDirEntry{}
+					p.NextCursor = "more"
+				case "duplicate":
+					p.Entries = append(p.Entries, e)
+				}
+				s.writeReply(w, okPublishedReply(p))
+				return true
+			})
+			fs := s.startVerified(t, nil)
+			if _, err := fs.ReadDirPage(t.Context(), 1, "", 2); !errors.Is(err, ErrPublishedDirEntry) {
+				t.Fatal(err)
+			}
+			if _, ok := fs.nodes.inoOf("x"); ok {
+				t.Fatal("admitted invalid entry")
+			}
+		})
 	}
 }

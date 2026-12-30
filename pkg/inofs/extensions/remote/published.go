@@ -38,6 +38,9 @@ func (f *FS) mapError(err error) error {
 	if !f.isPublishedView() {
 		return mapError(err)
 	}
+	if err == inofs.ErrStale || err == inofs.ErrConflictRevision {
+		return err
+	}
 	var pe *client.PublishedError
 	if errors.As(err, &pe) {
 		return mapPublishedError(pe)
@@ -176,7 +179,10 @@ func (f *FS) validatePublishedGetAttrResponse(resp *client.V2MetaGetAttrResponse
 	return nil
 }
 
-func (f *FS) validatePublishedReadDirResponse(resp *client.V2MetaReadDirResponse) error {
+// ErrPublishedDirEntry means the listing cannot safely identify a child.
+var ErrPublishedDirEntry = publishedProtocolError("invalid or duplicate published directory entry")
+
+func (f *FS) validatePublishedReadDirResponse(resp *client.V2MetaReadDirResponse, names map[string]bool) error {
 	if !f.isPublishedView() {
 		return nil
 	}
@@ -186,26 +192,54 @@ func (f *FS) validatePublishedReadDirResponse(resp *client.V2MetaReadDirResponse
 	if err := f.validatePublishedProof(resp.PublishedFSID); err != nil {
 		return err
 	}
-	for _, item := range resp.Entries {
-		attr := client.V2MetaAttr{NodeID: item.NodeID, Kind: item.Kind, Virtual: item.Virtual}
+	if len(resp.Entries) == 0 && resp.NextCursor != "" {
+		return ErrPublishedDirEntry
+	}
+	if names == nil {
+		names = make(map[string]bool, len(resp.Entries))
+	}
+	for i := range resp.Entries {
+		item := &resp.Entries[i]
+		if inofs.ValidateName(item.Name) != nil || names[item.Name] || item.Virtual {
+			return ErrPublishedDirEntry
+		}
+		names[item.Name] = true
+		attr := client.V2MetaAttr{NodeID: item.NodeID, Kind: item.Kind}
 		if item.Attr != nil {
-			if item.Attr.NodeID != "" && item.NodeID != "" && item.Attr.NodeID != item.NodeID {
-				return publishedProtocolError("published readdir attr node_id mismatch")
-			}
 			attr = *item.Attr
-			if attr.NodeID == "" {
-				attr.NodeID = item.NodeID
-			}
-			if attr.Kind == "" {
-				attr.Kind = item.Kind
-			}
-			if item.Virtual {
-				attr.Virtual = true
+			if !attr.HasMode || attr.Kind != item.Kind || attr.NodeID != item.NodeID {
+				return ErrPublishedDirEntry
 			}
 		}
 		if err := validatePublishedV2Attr(attr); err != nil {
 			return err
 		}
+	}
+	return checkPublishedAliases(resp.Entries, make(map[string]inofs.Attr, len(resp.Entries)))
+}
+
+func publishedEntryAttr(e client.V2MetaDirEntry) inofs.Attr {
+	a := inofs.Attr{Kind: v2KindToInofs(e.Kind), Size: -1}
+	if v := e.Attr; v != nil {
+		a.Size, a.Revision, a.Mode = v.Size, v.Revision, v.Mode
+		a.StorageType, a.ContentLayout = v.StorageType, v.ContentLayout
+	}
+	return a
+}
+
+// Compare only the identity and read metadata shared by all names of an inode.
+func checkPublishedAliases(entries []client.V2MetaDirEntry, seen map[string]inofs.Attr) error {
+	for _, e := range entries {
+		a := publishedEntryAttr(e)
+		if old, ok := seen[e.NodeID]; ok {
+			if old.Kind != a.Kind || old.Size >= 0 && a.Size >= 0 && old != a {
+				return ErrPublishedDirEntry
+			}
+			if a.Size < 0 {
+				continue
+			}
+		}
+		seen[e.NodeID] = a
 	}
 	return nil
 }
@@ -263,6 +297,9 @@ func (f *FS) validatePublishedBatchReadResponse(resp *client.V2MetaBatchReadResp
 			continue
 		}
 		attr := *item.Attr
+		if !attr.HasMode {
+			return publishedProtocolError("published batch-read attr missing mode")
+		}
 		if attr.NodeID != "" && item.NodeID != "" && attr.NodeID != item.NodeID {
 			return publishedProtocolError("published batch-read attr node_id mismatch")
 		}
