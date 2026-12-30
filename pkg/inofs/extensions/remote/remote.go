@@ -627,12 +627,22 @@ func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			Size:             req.Size,
 			MtimeMs:          mtimePtr,
 		}
+		if req.Size != nil {
+			f.invalidateReadPlans(ino)
+		}
 		start := time.Now()
 		resp, err := f.cfg.Client.V2MetaSetAttr(ctx, wireReq)
 		f.recordOp("mutation", err, start, 0)
 		if err == nil {
 			f.invalidateReadPlans(ino)
 			return f.internObservedMode(resp.Attr, 0, modePtr != nil && *modePtr == 0), nil
+		}
+		if req.Size != nil {
+			// A size-changing SetAttr (including Create/Open O_TRUNC) may have
+			// committed on the server even when the response is lost or fails.
+			// Invalidate cached read plans before returning or retrying so a
+			// subsequent ReadAt before GetAttr never serves stale inline bytes.
+			f.invalidateReadPlans(ino)
 		}
 		lastErr = err
 		if explicitRev == 0 && (f.isRevisionConflict(err) || isExtentTransientRetryable(err)) {

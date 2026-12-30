@@ -661,6 +661,7 @@ func (f *FS) commitSegments(
 				if err == nil {
 					return f.finishCommitAttr(ctx, ino, resp, *expectedSize)
 				}
+				f.invalidateReadPlans(ino)
 				if client.IsV2MetaLayoutConflict(err) {
 					if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
 						return inofs.Attr{}, rerr
@@ -715,6 +716,7 @@ func (f *FS) commitSegments(
 				if err == nil {
 					return f.finishCommitAttr(ctx, ino, resp, max(meta.size, maxEnd))
 				}
+				f.invalidateReadPlans(ino)
 				if client.IsV2MetaLayoutConflict(err) {
 					if rerr := f.refreshMeta(ctx, ino, &meta); rerr != nil {
 						return inofs.Attr{}, rerr
@@ -1010,6 +1012,7 @@ func (f *FS) commitExtentOnce(
 		MtimeMs:          mtimeMs,
 	})
 	if err != nil {
+		f.invalidateReadPlans(ino)
 		if mapped := f.mapError(err); errors.Is(mapped, inofs.ErrNotFound) {
 			return inofs.Attr{}, 0, false, f.disambiguateUploadNotFound(ctx, meta.nodeID, plan.UploadID, mapped)
 		}
@@ -2039,6 +2042,7 @@ func (f *FS) copyFileRangeServer(
 		if client.IsV2MetaCopyRangeFallback(cerr) {
 			return 0, true, nil
 		}
+		f.invalidateReadPlans(dstIno)
 		if client.IsV2MetaRevisionConflict(cerr) && attempt+1 < maxWriteRetries {
 			if rerr := f.refreshMeta(ctx, dstIno, &dstMeta); rerr != nil {
 				f.recordOp("copy_range", rerr, overallStart, 0)

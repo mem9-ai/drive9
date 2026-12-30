@@ -107,6 +107,7 @@ type mockV2Server struct {
 	beforeReadPlan          func(w http.ResponseWriter, req client.V2MetaReadPlanRequest) bool
 	beforeGetAttr           func(w http.ResponseWriter, req client.V2MetaGetAttrRequest) bool
 	onSetAttr               func(req client.V2MetaSetAttrRequest)
+	afterSetAttr            func(w http.ResponseWriter, req client.V2MetaSetAttrRequest) bool
 	onBatchCreate           func(req client.V2MetaBatchCreateRequest)
 	onS3Get                 func(key string, r *http.Request)
 	beforeS3Put             func(w http.ResponseWriter, key string) bool
@@ -608,6 +609,12 @@ func (m *mockV2Server) handleSetAttr(w http.ResponseWriter, r *http.Request) {
 		n.revision++
 	}
 	n.ctimeMs = time.Now().UnixMilli()
+	m.hookMu.RLock()
+	afterHook := m.afterSetAttr
+	m.hookMu.RUnlock()
+	if afterHook != nil && afterHook(w, req) {
+		return
+	}
 	writeJSON(w, http.StatusOK, client.V2MetaAttrResponse{Attr: m.attrLocked(n)})
 }
 
