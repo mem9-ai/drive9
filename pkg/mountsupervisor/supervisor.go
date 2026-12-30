@@ -1705,12 +1705,13 @@ func (s *supervisor) waitAdoptedReady(sigCh <-chan os.Signal) adoptedReadyState 
 		ready := s.probeReady(s.cfg.MountPoint) == nil
 		// An adopted worker never runs the new mount's bootstrap. Recheck
 		// the source using the credentials matched during adoption.
+		migrated := false
 		if ready && (s.cfg.MountKind == "" || s.cfg.MountKind == mountstate.MountKindFUSE) {
 			key, token, _ := requestedCredential(s.cfg)
-			if client.MountSourceMigrated(context.Background(), s.cfg.Server, key, token) {
-				return adoptedReadyMigrated
-			}
+			migrated = client.MountSourceMigrated(context.Background(), s.cfg.Server, key, token)
 		}
+		// Honor a stop received during the status request before deciding
+		// whether migration alone should leave the worker attached.
 		select {
 		case sig := <-sigCh:
 			s.requestStop(fmt.Sprintf("signal %v during adopted ready", sig))
@@ -1722,6 +1723,9 @@ func (s *supervisor) waitAdoptedReady(sigCh <-chan os.Signal) adoptedReadyState 
 			s.requestStop("stop token during adopted ready")
 			s.stopAdoptedWorker()
 			return adoptedReadyStopped
+		}
+		if migrated {
+			return adoptedReadyMigrated
 		}
 		s.mu.Lock()
 		pid, creation := s.state.WorkerPID, s.state.WorkerCreation

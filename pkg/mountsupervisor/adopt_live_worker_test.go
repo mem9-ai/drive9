@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -639,5 +640,53 @@ func TestAdoptMigratedSourcePreservesLiveWorker(t *testing.T) {
 	}
 	if probes != 1 || checks.Load() != 1 {
 		t.Errorf("probes = %d, status requests = %d, want one each", probes, checks.Load())
+	}
+}
+
+func TestAdoptStopDuringMigrationCheck(t *testing.T) {
+	for _, trigger := range []string{"signal", "stop token"} {
+		t.Run(trigger, func(t *testing.T) {
+			mp := t.TempDir()
+			worker := exec.CommandContext(t.Context(), "sleep", "60")
+			if err := worker.Start(); err != nil {
+				t.Fatal(err)
+			}
+			// Reap the worker promptly so the supervisor can observe its exit.
+			exited := make(chan error, 1)
+			go func() { exited <- worker.Wait() }()
+			pid := worker.Process.Pid
+			creation, err := mountstate.ProcessCreationTime(pid)
+			if err != nil || creation == 0 {
+				t.Skip("worker creation metadata unavailable")
+			}
+			writePriorSupervisorState(t, mp, pid, creation)
+			t.Cleanup(func() { _ = mountstate.ClearStopToken(mp) })
+			sigCh := make(chan os.Signal, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if trigger == "signal" {
+					sigCh <- syscall.SIGTERM
+				} else if err := mountstate.WriteStopToken(mp, "test stop"); err != nil {
+					t.Error(err)
+				}
+				_, _ = w.Write([]byte(`{"status":"read_only","migration_state":"migrated"}`))
+			}))
+			defer srv.Close()
+			s := newTestSupervisor(t, mp)
+			s.cfg.Server = srv.URL
+			s.cfg.StopTimeout = 2 * time.Second
+			s.probeReady = func(string) error { return nil }
+			if got := s.waitAdoptedReady(sigCh); got != adoptedReadyStopped || !s.isStopRequested() {
+				t.Fatalf("adopt outcome = %v, want stop before migration rejection", got)
+			}
+			select {
+			case err := <-exited:
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGTERM {
+					t.Fatalf("worker exit = %v, want SIGTERM", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("adopted worker still running")
+			}
+		})
 	}
 }
