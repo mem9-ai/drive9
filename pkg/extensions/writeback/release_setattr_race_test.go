@@ -286,6 +286,155 @@ func TestConcurrentReleaseAndPathnameChmodPreservesModeAndSize(t *testing.T) {
 	}
 }
 
+func TestFchmodDuringStaging(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		queue   bool
+		event   bool
+		sibling bool
+		second  bool
+		retire  bool
+	}{
+		{name: "queue/event", queue: true, event: true},
+		{name: "queue/event-newer", queue: true, event: true, second: true},
+		{name: "queue/before-bind", queue: true},
+		{name: "cache/before-bind"},
+		{name: "cache/retired-before-bind", retire: true},
+		{name: "queue/sibling", queue: true, sibling: true},
+		{name: "cache/sibling", sibling: true},
+		{name: "queue/newer", queue: true, second: true},
+		{name: "cache/newer", second: true},
+		{name: "queue/newer-sibling", queue: true, sibling: true, second: true},
+		{name: "cache/newer-sibling", sibling: true, second: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			const path, payload = "/chmod-stage", "first flush"
+			b := testbackend.NewBackend()
+			bus := fs.NewEventBus()
+			opts := Options{Policy: PolicyWriteBack, Events: bus}
+			if !tc.queue {
+				opts.WriteCacheDir = t.TempDir()
+			}
+			ch, wb := newUploadStack(t, b, opts)
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+			h := createModeFile(t, ch, path, 0o644)
+			target := h
+			if tc.sibling {
+				res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: path, Flags: syscall.O_RDWR})
+				if err != nil {
+					t.Fatal(err)
+				}
+				target = res.Handle
+			}
+			if err := h.Write(ctx, 0, []byte(payload)); err != nil {
+				t.Fatal(err)
+			}
+
+			paused, resume := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			defer unblock()
+			pause := sync.OnceFunc(func() {
+				close(paused)
+				<-resume
+			})
+			installTestGateHook(t, wb, func(gate string) {
+				if gate == "stage:beforeBind" && !tc.event {
+					pause()
+				}
+			})
+			off := bus.On(fs.EventStaged, func(fs.Event) {
+				if tc.event {
+					pause()
+				}
+			})
+			defer off()
+			flushed := make(chan error, 1)
+			go func() { flushed <- h.Flush(ctx) }()
+			select {
+			case <-paused:
+			case err := <-flushed:
+				t.Fatalf("Flush returned before staging: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if meta, track := wb.pendingMetaTrack(path); meta == nil || (track == pendingGenQueue) != tc.queue {
+				t.Fatalf("unexpected staging: %+v, track %d", meta, track)
+			}
+			chmod := func(fd fs.Handle, mode uint32) {
+				t.Helper()
+				if _, err := ch.Dispatch(ctx, &fs.Op{
+					Kind: fs.OpSetAttr, Path: path, Handle: fd, Size: -1, Mode: mode, HasMode: true,
+				}); err != nil {
+					t.Fatalf("fchmod(%04o): %v", mode, err)
+				}
+			}
+			want := uint32(0o600)
+			if tc.second {
+				chmod(h, want)
+				want = 0o444
+			}
+			chmod(target, want)
+			if tc.event {
+				if meta, ok := wb.pendingMeta(path); !ok || !meta.HasMode || meta.Mode != want {
+					t.Fatalf("mode during EventStaged = %+v, want %04o", meta, want)
+				}
+			}
+			var uploaded chan error
+			if tc.retire {
+				// UploadSync can retire the pair, but OnSuccess needs the
+				// path lock still held by Flush to acknowledge the inode.
+				retired := make(chan struct{})
+				ack := wb.uploader.OnSuccess
+				wb.uploader.OnSuccess = func(meta staging.WriteBackMeta, rev int64, gens StagingGens) {
+					close(retired)
+					ack(meta, rev, gens)
+				}
+				uploaded = make(chan error, 1)
+				go func() { uploaded <- wb.uploader.UploadSync(ctx, path) }()
+				select {
+				case <-retired:
+				case err := <-uploaded:
+					t.Fatalf("upload returned before acknowledgement: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			unblock()
+			wait := func(done <-chan error) {
+				t.Helper()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			wait(flushed)
+			if tc.retire {
+				wait(uploaded)
+			}
+			if tc.sibling {
+				if err := target.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := h.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n, ok := b.Node(path); !ok || n.Mode&0o777 != want || string(n.Data) != payload {
+				t.Errorf("remote file = %+v, want mode %04o and data %q", n, want, payload)
+			}
+		})
+	}
+}
+
 func TestChmodAfterStagedModeRetired(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
