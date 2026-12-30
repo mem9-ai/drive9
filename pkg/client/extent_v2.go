@@ -109,6 +109,7 @@ type ExtentReadPlanBlock struct {
 // ExtentReadPlan answers a ranged GET on an extent file.
 type ExtentReadPlan struct {
 	Size         int64                 `json:"size"`
+	ResourceID   string                `json:"-"`
 	Revision     int64                 `json:"revision"`
 	Blocks       []ExtentReadPlanBlock `json:"blocks"`
 	NextOffset   int64                 `json:"next_offset,omitempty"`
@@ -212,6 +213,7 @@ func decodeExtentReadPlan(resp *http.Response, selection readSelection, start, e
 	// that treats "no revision" as "cannot be judged" accepts whatever the
 	// server answered — including a plan from a replica that has not caught up
 	// with a commit this mount already published.
+	plan.ResourceID = resp.Header.Get("X-Dat9-Resource-ID")
 	if plan.Revision <= 0 {
 		if raw := resp.Header.Get("X-Dat9-Revision"); raw != "" {
 			if rev, perr := strconv.ParseInt(raw, 10, 64); perr == nil && rev > 0 {
@@ -257,6 +259,51 @@ func (c *Client) continueExtentReadPlan(ctx context.Context, path string, start,
 	return plan, nil
 }
 
+type extentReadPin struct {
+	resourceID string
+	revision   int64
+	size       int64
+}
+
+func validatePinnedExtentPlan(plan *ExtentReadPlan, pin *extentReadPin) error {
+	if plan.ResourceID != pin.resourceID {
+		return ErrResourceMismatch
+	}
+	if plan.Revision <= 0 || plan.Revision != pin.revision || plan.Size != pin.size {
+		return ErrConflict
+	}
+	return nil
+}
+
+// ReadExtentPinned reads an entire extent file, requiring every plan to
+// match the resource, revision and size observed by HEAD.
+func (c *Client) ReadExtentPinned(ctx context.Context, path, resourceID string, revision, size int64) (io.ReadCloser, error) {
+	// A range starting at zero is unsatisfiable for an empty file.
+	resp, selection, err := c.requestFileRead(ctx, path, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		return nil, readError(resp)
+	}
+	if ContentLayout(resp.Header.Get("X-Dat9-Content-Layout")) != ContentLayoutExtent {
+		return nil, ErrExtentNotServed
+	}
+	plan, err := decodeExtentReadPlan(resp, selection, 0, -1, false)
+	if err != nil {
+		return nil, err
+	}
+	pin := &extentReadPin{resourceID: resourceID, revision: revision, size: size}
+	if err := validatePinnedExtentPlan(plan, pin); err != nil {
+		return nil, err
+	}
+	return &extentPlanReader{
+		ctx: ctx, c: c, path: path, selection: selection, plan: plan, pin: pin,
+		limit: -1, rangeEnd: -1, refreshOffset: -1,
+	}, nil
+}
+
 // extentPlanReader serves an extent file sequentially from a read plan,
 // fetching continuation plans via next_offset as it advances.
 type extentPlanReader struct {
@@ -264,6 +311,7 @@ type extentPlanReader struct {
 	c         *Client
 	path      string
 	selection readSelection
+	pin       *extentReadPin
 
 	mu     sync.Mutex
 	closed bool
@@ -284,6 +332,30 @@ type extentPlanReader struct {
 	rangeEnd      int64
 	refreshOffset int64
 	refreshCount  int
+}
+
+// Both continuations and expired URL refreshes must honor the original pin.
+func (r *extentPlanReader) fetchPlan(start int64) (*ExtentReadPlan, error) {
+	end := r.rangeEnd
+	if r.limit >= 0 {
+		if lim := start + r.limit - 1; end < 0 || lim < end {
+			end = lim
+		}
+	}
+	if r.pin == nil {
+		return r.c.continueExtentReadPlan(r.ctx, r.path, start, end, r.plan.Revision, &r.selection)
+	}
+	plan, err := r.c.getExtentReadPlan(r.ctx, r.path, start, end, &r.selection, false)
+	if IsNotFound(err) {
+		return nil, ErrResourceMismatch
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePinnedExtentPlan(plan, r.pin); err != nil {
+		return nil, err
+	}
+	return plan, nil
 }
 
 func (r *extentPlanReader) Read(p []byte) (int, error) {
@@ -372,13 +444,7 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 				}
 				if r.refreshCount < 1 {
 					r.refreshCount++
-					end := r.rangeEnd
-					if r.limit >= 0 {
-						if lim := blk.FileOffset + r.limit - 1; end < 0 || lim < end {
-							end = lim
-						}
-					}
-					fresh, planErr := r.c.continueExtentReadPlan(r.ctx, r.path, blk.FileOffset, end, r.plan.Revision, &r.selection)
+					fresh, planErr := r.fetchPlan(blk.FileOffset)
 					if planErr != nil {
 						return total, fmt.Errorf("refresh extent read plan: %w", planErr)
 					}
@@ -397,13 +463,7 @@ func (r *extentPlanReader) Read(p []byte) (int, error) {
 		}
 		if r.plan.NextOffset > 0 && r.plan.NextOffset < r.plan.Size {
 			prevNext := r.plan.NextOffset
-			end := r.rangeEnd
-			if r.limit >= 0 {
-				if lim := prevNext + r.limit - 1; end < 0 || lim < end {
-					end = lim
-				}
-			}
-			plan, err := r.c.continueExtentReadPlan(r.ctx, r.path, prevNext, end, r.plan.Revision, &r.selection)
+			plan, err := r.fetchPlan(prevNext)
 			if err != nil {
 				return total, err
 			}

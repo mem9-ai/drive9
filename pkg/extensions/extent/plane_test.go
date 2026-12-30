@@ -86,6 +86,9 @@ type fakeV2 struct {
 	// afterCreate runs (under f.mu) right after a create landed: the window
 	// a replacement can occupy before any follow-up stat.
 	afterCreate func(path string)
+	// planOverride models a replica serving a different snapshot for GET
+	// while HEAD continues to see the current file. Runs under f.mu.
+	planOverride func(path string) (content, id string, rev int64)
 	// partialPlan makes the read plan for a path represent only the first
 	// N bytes of each block (a truncated tail), modeling an object whose
 	// content block is referenced over a shorter range.
@@ -353,18 +356,21 @@ func newFakeV2(t *testing.T) *fakeV2 {
 				_, _ = w.Write([]byte(classic))
 				return
 			}
-			content := f.extent[path]
+			content, id, rev := f.extent[path], f.ids[path], f.rev(path)
+			if f.planOverride != nil {
+				content, id, rev = f.planOverride(path)
+			}
+			shape, partial := f.partialPlan[path]
 			f.mu.Unlock()
 			w.Header().Set("X-Dat9-Content-Layout", "extent")
+			w.Header().Set("X-Dat9-Resource-ID", id)
+			w.Header().Set("X-Dat9-Revision", fmt.Sprint(rev))
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusPartialContent)
 			var blocks []client.ExtentReadPlanBlock
 			// Per-block plan, like the real server: each 4 MiB piece is
 			// keyed by ITS OWN content, so two files sharing a first block
 			// are distinguishable only by the rest of the plan.
-			f.mu.Lock()
-			shape, partial := f.partialPlan[path]
-			f.mu.Unlock()
 			for off := 0; off < len(content); off += int(client.ExtentBlockSize) {
 				end := off + int(client.ExtentBlockSize)
 				if end > len(content) {
@@ -377,7 +383,7 @@ func newFakeV2(t *testing.T) *fakeV2 {
 				}
 				blocks = append(blocks, client.ExtentReadPlanBlock{FileOffset: int64(off), Length: int64(end - off), BlockKey: sum, BlockOffset: 0, URL: f.URL + "/obj/" + sum})
 			}
-			_ = json.NewEncoder(w).Encode(client.ExtentReadPlan{Size: int64(len(content)), Revision: 3, Blocks: blocks})
+			_ = json.NewEncoder(w).Encode(client.ExtentReadPlan{Size: int64(len(content)), Revision: rev, Blocks: blocks})
 		case http.MethodPatch:
 			var body struct {
 				ExpectedRevision int64                     `json:"expected_revision"`
@@ -4444,6 +4450,7 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 		{"lost-floor-edited-prefix", padded, "\x00XX", 3, 2, client.ErrConflict},
 		{"lost-floor-edited-hole", padded, "ada", 3, 2, client.ErrConflict},
 		{"floor-missing-rev-edited", "data", "XX", 4, 2, client.ErrConflict},
+		{"floor-missing-rev-lagging-plan", "data", "XX", 4, 2, client.ErrConflict},
 		{"floor-missing-rev-intact", "data", "da\x00\x00", 4, 3, nil},
 		{"truncate-zero-then-regrow", "data", "\x00\x00\x00\x00", 4, 3, nil},
 		{"transient-before-floor", "data", "\x00\x00\x00\x00", 4, 3, nil},
@@ -4475,6 +4482,8 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			}
 			var read atomic.Bool
 			missingFloorRev := strings.HasPrefix(tc.name, "floor-missing-rev-")
+			laggingPlan := tc.name == "floor-missing-rev-lagging-plan"
+			floorEdited := tc.name == "floor-missing-rev-edited" || laggingPlan
 			f.mu.Lock()
 			delete(f.statFail, "/tmp")
 			f.losePatchReply, f.afterComplete = false, nil
@@ -4486,7 +4495,15 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 						t.Errorf("floor landed %q at rev %d, want da at rev 3", f.extent[path], f.createRev)
 					}
 					read.Store(false) // Require a read-back after the floor PATCH.
-					if tc.name == "floor-missing-rev-edited" {
+					if laggingPlan {
+						// Only GET still sees the floor. Reject its plan before fetching any blocks.
+						content, id, rev := f.extent[path], f.ids[path], f.createRev
+						f.planOverride = func(string) (string, string, int64) {
+							read.Store(true)
+							return content, id, rev
+						}
+					}
+					if floorEdited {
 						f.createRev, f.extent[path] = 4, "XX"
 						f.blocks[sha256Hex([]byte("XX"))] = []byte("XX")
 					}
@@ -4599,7 +4616,7 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) || !read.Load() || b.HasUncommitted(ino) != (tc.wantErr != nil) {
 				t.Fatalf("retry = %v, read = %t, uncommitted = %t", err, read.Load(), b.HasUncommitted(ino))
 			}
-			if tc.name == "edit-after-verification" || tc.name == "floor-missing-rev-edited" {
+			if tc.name == "edit-after-verification" || floorEdited {
 				if err := b.FlushFile(ctx, ino); !errors.Is(err, client.ErrConflict) || !b.HasUncommitted(ino) {
 					t.Fatalf("flush after conflict = %v, uncommitted = %t", err, b.HasUncommitted(ino))
 				}
@@ -4671,10 +4688,22 @@ func TestExtentReservedPatchUnstagedPrefix(t *testing.T) {
 		{"intact", nil},
 		{"edited", client.ErrConflict},
 		{"replaced", client.ErrResourceMismatch},
+		{"plan-without-revision", client.ErrConflict},
+		{"plan-for-other-resource", client.ErrResourceMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeV2(t)
 			f.seedExtent(t, "/tmp", "\x00data\x00")
+			switch tc.name {
+			case "plan-without-revision":
+				f.planOverride = func(path string) (string, string, int64) {
+					return f.extent[path], f.ids[path], 0
+				}
+			case "plan-for-other-resource":
+				f.planOverride = func(path string) (string, string, int64) {
+					return f.extent[path], "other", f.rev(path)
+				}
+			}
 			b := NewBridge(Config{Client: client.New(f.URL, "")})
 			t.Cleanup(func() { _ = b.Shutdown() })
 			r := reservedExtentCreate{
@@ -4760,13 +4789,15 @@ func TestExtentVerifyReservedPatchHonorsCancel(t *testing.T) {
 				case http.MethodGet:
 					w.Header().Set("Content-Type", "application/json")
 					w.Header().Set("X-Dat9-Content-Layout", string(client.ContentLayoutExtent))
+					w.Header().Set("X-Dat9-Resource-ID", "res-sparse")
+					w.Header().Set("X-Dat9-Revision", "2")
 					_ = json.NewEncoder(w).Encode(client.ExtentReadPlan{
 						Size:     largeSize,
 						Revision: 2,
 						Blocks:   []client.ExtentReadPlanBlock{{FileOffset: 0, Length: largeSize, Zero: true}},
 					})
 					reached.Store(true)
-					// Cancel once ReadStream is synthesizing 1 TiB of zeroes.
+					// Cancel once the pinned read is synthesizing 1 TiB of zeroes.
 					time.AfterFunc(50*time.Millisecond, cancel)
 				default:
 					t.Errorf("unexpected request %s %s", r.Method, r.URL)

@@ -1496,7 +1496,10 @@ func (b *Bridge) clipReservedSpan(ctx context.Context, path string, r reservedEx
 		if err != nil {
 			return s, err
 		}
-		if plan.Size != r.base.size || plan.Revision > 0 && plan.Revision != r.created.Revision {
+		if plan.ResourceID != r.created.ResourceID {
+			return s, client.ErrResourceMismatch
+		}
+		if plan.Size != r.base.size || plan.Revision != r.created.Revision {
 			return s, client.ErrConflict
 		}
 		for _, blk := range plan.Blocks {
@@ -1734,13 +1737,18 @@ func (b *Bridge) verifyReservedPatch(ctx context.Context, ino meta.Ino, path str
 	if err := ctx.Err(); err != nil {
 		return nil, reservedExtentCreate{}, err
 	}
-	rc, err := b.client().ReadStream(ctx, path)
-	if err != nil {
-		return nil, reservedExtentCreate{}, err
+	rc, err := b.client().ReadExtentPinned(ctx, path, reserved.created.ResourceID, st.Revision, reserved.sent.size)
+	if err == nil {
+		err = reserved.sent.verify(ctx, rc)
+		_ = rc.Close()
 	}
-	err = reserved.sent.verify(ctx, rc)
-	_ = rc.Close()
 	if err != nil {
+		switch {
+		case client.IsNotFound(err):
+			err = client.ErrResourceMismatch
+		case errors.Is(err, client.ErrExtentNotServed):
+			err = client.ErrConflict
+		}
 		return nil, reservedExtentCreate{}, err
 	}
 	next := reserved.advance(st.Revision, reserved.sent)
