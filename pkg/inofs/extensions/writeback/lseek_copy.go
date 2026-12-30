@@ -201,7 +201,13 @@ func (w *FS) CopyFileRange(
 	}
 
 	if w.cfg.Policy == PolicyWriteSync {
-		return inofs.ForwardCopyFileRange(ctx, w.Inner, srcIno, srcOff, dstIno, dstOff, length)
+		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, srcIno, srcOff, dstIno, dstOff, length)
+		if err == nil && n > 0 {
+			w.mu.Lock()
+			w.recordInodeFlushCommitLocked(dstIno)
+			w.mu.Unlock()
+		}
+		return n, err
 	}
 
 	w.mu.Lock()
@@ -233,7 +239,13 @@ func (w *FS) CopyFileRange(
 	w.mu.Unlock()
 
 	if srcClean && dstClean {
-		return inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
+		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
+		if err == nil && n > 0 {
+			w.mu.Lock()
+			w.recordInodeFlushCommitLocked(resDst)
+			w.mu.Unlock()
+		}
+		return n, err
 	}
 
 	if w.cfg.StreamingChunkBytes > 0 && effectiveLen >= w.cfg.StreamingChunkBytes {
@@ -249,7 +261,13 @@ func (w *FS) CopyFileRange(
 		resSrc = w.resolveInoLocked(srcIno)
 		resDst = w.resolveInoLocked(dstIno)
 		w.mu.Unlock()
-		return inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
+		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
+		if err == nil && n > 0 {
+			w.mu.Lock()
+			w.recordInodeFlushCommitLocked(resDst)
+			w.mu.Unlock()
+		}
+		return n, err
 	}
 
 	return inofs.CopyFileRangeFallback(ctx, w, resSrc, srcOff, resDst, dstOff, length)
@@ -310,6 +328,7 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	var (
 		resDir      uint64
 		snapUnlinks map[string]pendingUnlinkSnap
+		preFlushGen uint64
 	)
 	if !useLocalMerged {
 		w.mu.Lock()
@@ -328,12 +347,17 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 		}
 		if !useLocalMerged && hasDirStream {
 			snapUnlinks = w.snapshotPendingUnlinksInDirLocked(resDir)
+			preFlushGen = w.flushCommitGen
 		}
 		w.mu.Unlock()
 	}
 
 	if !useLocalMerged && hasDirStream {
 		const maxUnlinkIdentityRetries = 3
+		type stalePageEntry struct {
+			idx    int
+			visIno uint64
+		}
 		curCursor := cursor
 		ambiguousRetries := 0
 		for first := true; ; first = false {
@@ -341,6 +365,7 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				w.mu.Lock()
 				resDir = w.resolveInoLocked(ino)
 				snapUnlinks = w.snapshotPendingUnlinksInDirLocked(resDir)
+				preFlushGen = w.flushCommitGen
 				w.mu.Unlock()
 			}
 
@@ -369,6 +394,7 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 
 			w.mu.Lock()
 			var filtered []inofs.DirEntry
+			var staleEntries []stalePageEntry
 			if len(page.Entries) > 0 {
 				filtered = make([]inofs.DirEntry, 0, len(page.Entries))
 			}
@@ -380,16 +406,20 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				}
 				visIno := w.visibleInoLocked(realIno)
 				if e.Attr != nil {
-					a := *e.Attr
-					if buf, ok := w.inodes[realIno]; ok {
-						a.Size = buf.effectiveSize(a.Size)
-						a.Blocks = inofs.CalcBlocks(a.Size)
-						if buf.meta != nil {
-							buf.meta.applyToAttr(&a)
+					if w.inodeFlushedSinceLocked(realIno, preFlushGen) {
+						e.Attr = nil
+						staleEntries = append(staleEntries, stalePageEntry{
+							idx:    len(filtered),
+							visIno: visIno,
+						})
+					} else {
+						a := *e.Attr
+						if buf, ok := w.inodes[realIno]; ok {
+							applyBufOverlayToAttrLocked(buf, &a)
 						}
+						a.Ino = visIno
+						e.Attr = &a
 					}
-					a.Ino = visIno
-					e.Attr = &a
 				}
 				e.Ino = visIno
 				w.adoptInnerLookupPinLocked(innerReceipt, outerReceipt, realIno, visIno)
@@ -399,6 +429,36 @@ func (w *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 
 			if innerReceipt != nil {
 				innerReceipt.ReleaseAll(w.pinner)
+			}
+
+			if len(staleEntries) > 0 {
+				var omitted map[int]struct{}
+				for _, se := range staleEntries {
+					freshAttr, gerr := w.GetAttr(ctx, se.visIno)
+					if gerr == nil {
+						a := freshAttr
+						filtered[se.idx].Attr = &a
+					} else if errors.Is(gerr, inofs.ErrNotFound) {
+						if omitted == nil {
+							omitted = make(map[int]struct{})
+						}
+						omitted[se.idx] = struct{}{}
+						if outerReceipt != nil && outerReceipt.Take(se.visIno) {
+							w.UnpinIno(se.visIno)
+						}
+					} else {
+						filtered[se.idx].Attr = nil
+					}
+				}
+				if len(omitted) > 0 {
+					kept := filtered[:0]
+					for i := range filtered {
+						if _, drop := omitted[i]; !drop {
+							kept = append(kept, filtered[i])
+						}
+					}
+					filtered = kept
+				}
 			}
 
 			if len(filtered) == 0 && page.NextCursor != "" && page.NextCursor != curCursor {

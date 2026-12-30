@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -57,7 +58,10 @@ type openFileEntry struct {
 	ino  uint64
 }
 
-const dirMutShards = 256
+const (
+	dirMutShards       = 256
+	maxInoWriteEntries = 65_536
+)
 
 type dirMutSlot struct {
 	gen    atomic.Uint64
@@ -65,19 +69,33 @@ type dirMutSlot struct {
 }
 
 type openDirStream struct {
-	mu           sync.Mutex
-	ino          uint64
-	entries      []inofs.DirEntry // starts with ".", ".."
-	nextCursor   string
-	exhausted    bool
-	streaming    bool
-	hasRead      bool
-	pinned       bool
-	dirTracked   bool
-	stale        bool
-	snapGen      uint64
-	snapReset    uint64
-	entriesFresh bool
+	mu             sync.Mutex
+	ino            uint64
+	entries        []inofs.DirEntry // starts with ".", ".."
+	nextCursor     string
+	exhausted      bool
+	streaming      bool
+	hasRead        bool
+	pinned         bool
+	dirTracked     bool
+	stale          bool
+	snapGen        uint64
+	snapReset      uint64
+	snapWriteSeq   uint64
+	snapWriteReset uint64
+	entriesFresh   bool
+}
+
+type dirInitialSnapshot struct {
+	entries        []inofs.DirEntry
+	nextCursor     string
+	exhausted      bool
+	streaming      bool
+	snapGen        uint64
+	snapReset      uint64
+	snapWriteSeq   uint64
+	snapWriteReset uint64
+	entriesFresh   bool
 }
 
 // Adapter is an ultra-thin go-fuse RawFileSystem facade over an inofs.Filesystem.
@@ -110,6 +128,12 @@ type Adapter struct {
 	dirMuts     [dirMutShards]dirMutSlot
 	dirResetGen atomic.Uint64
 
+	inoMutMu         sync.Mutex
+	inoWriteSeq      uint64
+	inoWriteResetGen uint64
+	inoWriteGen      map[uint64]uint64
+	inoActiveWrites  map[uint64]int
+
 	dirTracker    inofs.DirHandleTracker
 	pinner        inofs.InodePinner
 	pinMu         sync.Mutex
@@ -126,13 +150,16 @@ func New(fs inofs.Filesystem, cfg Config) *Adapter {
 	pinner, _ := inofs.As[inofs.InodePinner](fs)
 	dirTracker, _ := inofs.As[inofs.DirHandleTracker](fs)
 	a := &Adapter{
-		RawFileSystem: gofuse.NewDefaultRawFileSystem(),
-		fs:            fs,
-		cfg:           cfg,
-		dirTracker:    dirTracker,
-		pinner:        pinner,
-		openFiles:     make(map[uint64]openFileEntry),
-		openDirs:      make(map[uint64]*openDirStream),
+		RawFileSystem:    gofuse.NewDefaultRawFileSystem(),
+		fs:               fs,
+		cfg:              cfg,
+		dirTracker:       dirTracker,
+		pinner:           pinner,
+		openFiles:        make(map[uint64]openFileEntry),
+		openDirs:         make(map[uint64]*openDirStream),
+		inoWriteResetGen: 1,
+		inoWriteGen:      make(map[uint64]uint64),
+		inoActiveWrites:  make(map[uint64]int),
 	}
 	if pinner != nil {
 		a.pinnedLookups = make(map[uint64]uint64)
@@ -193,6 +220,97 @@ func (a *Adapter) dirMutUnchanged(dirIno, snapGen, snapReset uint64) bool {
 	return a.dirResetGen.Load() == snapReset &&
 		slot.active.Load() == 0 &&
 		slot.gen.Load() == snapGen
+}
+
+// beginInoWrite marks a content or attribute mutation on ino as in-flight and
+// advances its per-inode write sequence before and after the underlying
+// operation so concurrent or previously opened ReadDirPlus streams never push
+// stale child attributes (such as an older i_size) into the kernel inode cache.
+func (a *Adapter) beginInoWrite(ino uint64) func() {
+	if ino == 0 {
+		return func() {}
+	}
+	a.inoMutMu.Lock()
+	if a.inoWriteGen == nil {
+		a.inoWriteGen = make(map[uint64]uint64)
+	}
+	if a.inoActiveWrites == nil {
+		a.inoActiveWrites = make(map[uint64]int)
+	}
+	if _, exists := a.inoWriteGen[ino]; !exists && len(a.inoWriteGen) >= maxInoWriteEntries && len(a.inoActiveWrites) == 0 {
+		clear(a.inoWriteGen)
+		a.inoWriteResetGen++
+	}
+	a.inoActiveWrites[ino]++
+	a.inoWriteSeq++
+	a.inoWriteGen[ino] = a.inoWriteSeq
+	a.inoMutMu.Unlock()
+
+	return func() {
+		a.inoMutMu.Lock()
+		if cur := a.inoActiveWrites[ino]; cur <= 1 {
+			delete(a.inoActiveWrites, ino)
+		} else {
+			a.inoActiveWrites[ino] = cur - 1
+		}
+		a.inoWriteSeq++
+		if a.inoWriteGen == nil {
+			a.inoWriteGen = make(map[uint64]uint64)
+		}
+		a.inoWriteGen[ino] = a.inoWriteSeq
+		if len(a.inoWriteGen) > maxInoWriteEntries && len(a.inoActiveWrites) == 0 {
+			clear(a.inoWriteGen)
+			a.inoWriteResetGen++
+		}
+		a.inoMutMu.Unlock()
+	}
+}
+
+func (a *Adapter) bumpInoWrite(ino uint64) {
+	if ino == 0 {
+		return
+	}
+	a.inoMutMu.Lock()
+	if a.inoWriteGen == nil {
+		a.inoWriteGen = make(map[uint64]uint64)
+	}
+	if _, exists := a.inoWriteGen[ino]; !exists && len(a.inoWriteGen) >= maxInoWriteEntries && len(a.inoActiveWrites) == 0 {
+		clear(a.inoWriteGen)
+		a.inoWriteResetGen++
+	}
+	a.inoWriteSeq++
+	a.inoWriteGen[ino] = a.inoWriteSeq
+	a.inoMutMu.Unlock()
+}
+
+func (a *Adapter) resetInoWrites() {
+	a.inoMutMu.Lock()
+	a.inoWriteResetGen++
+	a.inoWriteSeq++
+	if len(a.inoActiveWrites) == 0 && a.inoWriteGen != nil {
+		clear(a.inoWriteGen)
+	}
+	a.inoMutMu.Unlock()
+}
+
+func (a *Adapter) snapshotInoWrite() (seq, resetGen uint64) {
+	a.inoMutMu.Lock()
+	seq = a.inoWriteSeq
+	resetGen = a.inoWriteResetGen
+	a.inoMutMu.Unlock()
+	return seq, resetGen
+}
+
+func (a *Adapter) inoWriteUnchanged(ino, snapSeq, snapReset uint64) bool {
+	if ino == 0 {
+		return false
+	}
+	a.inoMutMu.Lock()
+	unchanged := a.inoWriteResetGen == snapReset &&
+		a.inoActiveWrites[ino] == 0 &&
+		a.inoWriteGen[ino] <= snapSeq
+	a.inoMutMu.Unlock()
+	return unchanged
 }
 
 /* Lifecycle, Server Binding, and Observability Hooks */
@@ -612,6 +730,7 @@ func (a *Adapter) SetAttr(cancel <-chan struct{}, input *gofuse.SetAttrIn, out *
 	}
 	req.ByFH = input.Valid&gofuse.FATTR_FH != 0 || input.Fh != 0
 
+	defer a.beginInoWrite(input.NodeId)()
 	attr, err := a.fs.SetAttr(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, req)
 	if err != nil {
 		st := toStatus(err)
@@ -655,6 +774,7 @@ func (a *Adapter) Mknod(cancel <-chan struct{}, input *gofuse.MknodIn, name stri
 		a.record("mknod", start, st, 0)
 		return st
 	}
+	a.bumpInoWrite(attr.Ino)
 	a.fillEntryOut(attr, out)
 	a.notifyEntryLookupWithReceipt(input.NodeId, attr.Ino, name, receipt)
 	a.record("mknod", start, gofuse.OK, 0)
@@ -730,6 +850,7 @@ func (a *Adapter) Link(cancel <-chan struct{}, input *gofuse.LinkIn, filename st
 		return gofuse.EROFS
 	}
 	defer a.beginDirMut(input.NodeId)()
+	defer a.beginInoWrite(input.Oldnodeid)()
 	receipt := inofs.NewLookupPinReceipt()
 	defer receipt.ReleaseAll(a.pinner)
 	ctx := inofs.WithLookupPin(reqContextWithHeader(cancel, &input.InHeader), receipt)
@@ -819,6 +940,7 @@ func (a *Adapter) Create(cancel <-chan struct{}, input *gofuse.CreateIn, name st
 		a.record("create", start, st, 0)
 		return st
 	}
+	a.bumpInoWrite(attr.Ino)
 	fh := a.allocFH()
 	a.filesMu.Lock()
 	a.openFiles[fh] = openFileEntry{file: f, ino: attr.Ino}
@@ -837,6 +959,9 @@ func (a *Adapter) Open(cancel <-chan struct{}, input *gofuse.OpenIn, out *gofuse
 	if a.cfg.ReadOnly && inofs.IsWriteFlags(input.Flags) {
 		a.record("open", start, gofuse.EROFS, 0)
 		return gofuse.EROFS
+	}
+	if int(input.Flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(input.Flags) {
+		defer a.beginInoWrite(input.NodeId)()
 	}
 	f, err := a.fs.Open(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, input.Flags)
 	if err != nil {
@@ -920,11 +1045,17 @@ func (a *Adapter) Write(cancel <-chan struct{}, input *gofuse.WriteIn, data []by
 		return 0, gofuse.EINVAL
 	}
 	ctx := reqContextWithHeader(cancel, &input.InHeader)
+	entry, ok := a.lookupFile(input.Fh)
+	ino := input.NodeId
+	if ino == 0 && ok {
+		ino = entry.ino
+	}
+	defer a.beginInoWrite(ino)()
 	var (
 		n   int
 		err error
 	)
-	if entry, ok := a.lookupFile(input.Fh); ok {
+	if ok {
 		n, err = entry.file.WriteAt(ctx, int64(input.Offset), data)
 	} else {
 		n, err = a.fs.WriteAt(ctx, input.NodeId, int64(input.Offset), data)
@@ -951,8 +1082,14 @@ func (a *Adapter) Flush(cancel <-chan struct{}, input *gofuse.FlushIn) gofuse.St
 			}, false)
 		}
 	}
+	entry, ok := a.lookupFile(input.Fh)
+	ino := input.NodeId
+	if ino == 0 && ok {
+		ino = entry.ino
+	}
+	defer a.beginInoWrite(ino)()
 	var err error
-	if entry, ok := a.lookupFile(input.Fh); ok {
+	if ok {
 		err = entry.file.Flush(ctx)
 	} else {
 		err = a.fs.Flush(ctx, input.NodeId)
@@ -966,8 +1103,14 @@ func (a *Adapter) Fsync(cancel <-chan struct{}, input *gofuse.FsyncIn) gofuse.St
 	start := time.Now()
 	ctx := reqContextWithHeader(cancel, &input.InHeader)
 	dataSync := input.FsyncFlags&1 != 0
+	entry, ok := a.lookupFile(input.Fh)
+	ino := input.NodeId
+	if ino == 0 && ok {
+		ino = entry.ino
+	}
+	defer a.beginInoWrite(ino)()
 	var err error
-	if entry, ok := a.lookupFile(input.Fh); ok {
+	if ok {
 		err = entry.file.Fsync(ctx, dataSync)
 	} else {
 		err = a.fs.Fsync(ctx, input.NodeId, dataSync)
@@ -1009,6 +1152,7 @@ func (a *Adapter) Fallocate(cancel <-chan struct{}, input *gofuse.FallocateIn) g
 	if input.Offset > math.MaxInt64 || input.Length > math.MaxInt64 {
 		return gofuse.EINVAL
 	}
+	defer a.beginInoWrite(input.NodeId)()
 	return toStatus(inofs.ForwardFallocate(reqContextWithHeader(cancel, &input.InHeader), a.fs, input.NodeId, int64(input.Offset), int64(input.Length), input.Mode))
 }
 
@@ -1029,6 +1173,7 @@ func (a *Adapter) CopyFileRange(cancel <-chan struct{}, input *gofuse.CopyFileRa
 	if input.Len == 0 {
 		return 0, gofuse.OK
 	}
+	defer a.beginInoWrite(input.NodeIdOut)()
 	reqLen := input.Len
 	if reqLen > math.MaxUint32 {
 		reqLen = math.MaxUint32
@@ -1085,12 +1230,13 @@ func (a *Adapter) resolveParentIno(ctx context.Context, ino uint64) uint64 {
 // implements inofs.DirStreamFS) or the full directory listing (for overlay
 // layers that merge planes via ReadDir). Never uses inofs.As, which would
 // bypass upper overlay layers.
-func (a *Adapter) loadDirInitial(ctx context.Context, ino uint64) ([]inofs.DirEntry, string, bool, bool, uint64, uint64, bool, error) {
+func (a *Adapter) loadDirInitial(ctx context.Context, ino uint64) (dirInitialSnapshot, error) {
 	snapGen, snapReset, busy := a.snapshotDirMut(ino)
+	snapWriteSeq, snapWriteReset := a.snapshotInoWrite()
 	if ds, ok := a.fs.(inofs.DirStreamFS); ok {
 		page, err := ds.ReadDirPage(ctx, ino, "", a.cfg.DirPageSize)
 		if err != nil {
-			return nil, "", false, false, 0, 0, false, err
+			return dirInitialSnapshot{}, err
 		}
 		parentIno := a.resolveParentIno(ctx, ino)
 		entries := make([]inofs.DirEntry, 0, len(page.Entries)+2)
@@ -1100,12 +1246,22 @@ func (a *Adapter) loadDirInitial(ctx context.Context, ino uint64) ([]inofs.DirEn
 		)
 		entries = append(entries, page.Entries...)
 		fresh := !busy && a.dirMutUnchanged(ino, snapGen, snapReset)
-		return entries, page.NextCursor, page.NextCursor == "", true, snapGen, snapReset, fresh, nil
+		return dirInitialSnapshot{
+			entries:        entries,
+			nextCursor:     page.NextCursor,
+			exhausted:      page.NextCursor == "",
+			streaming:      true,
+			snapGen:        snapGen,
+			snapReset:      snapReset,
+			snapWriteSeq:   snapWriteSeq,
+			snapWriteReset: snapWriteReset,
+			entriesFresh:   fresh,
+		}, nil
 	}
 
 	children, err := a.fs.ReadDir(ctx, ino)
 	if err != nil {
-		return nil, "", false, false, 0, 0, false, err
+		return dirInitialSnapshot{}, err
 	}
 	parentIno := a.resolveParentIno(ctx, ino)
 	entries := make([]inofs.DirEntry, 0, len(children)+2)
@@ -1115,21 +1271,33 @@ func (a *Adapter) loadDirInitial(ctx context.Context, ino uint64) ([]inofs.DirEn
 	)
 	entries = append(entries, children...)
 	fresh := !busy && a.dirMutUnchanged(ino, snapGen, snapReset)
-	return entries, "", true, false, snapGen, snapReset, fresh, nil
+	return dirInitialSnapshot{
+		entries:        entries,
+		nextCursor:     "",
+		exhausted:      true,
+		streaming:      false,
+		snapGen:        snapGen,
+		snapReset:      snapReset,
+		snapWriteSeq:   snapWriteSeq,
+		snapWriteReset: snapWriteReset,
+		entriesFresh:   fresh,
+	}, nil
 }
 
 func (a *Adapter) rewindDirStreamLocked(ctx context.Context, stream *openDirStream) error {
-	entries, nextCursor, exhausted, streaming, snapGen, snapReset, fresh, err := a.loadDirInitial(ctx, stream.ino)
+	snap, err := a.loadDirInitial(ctx, stream.ino)
 	if err != nil {
 		return err
 	}
-	stream.entries = entries
-	stream.nextCursor = nextCursor
-	stream.exhausted = exhausted
-	stream.streaming = streaming
-	stream.snapGen = snapGen
-	stream.snapReset = snapReset
-	stream.entriesFresh = fresh
+	stream.entries = snap.entries
+	stream.nextCursor = snap.nextCursor
+	stream.exhausted = snap.exhausted
+	stream.streaming = snap.streaming
+	stream.snapGen = snap.snapGen
+	stream.snapReset = snap.snapReset
+	stream.snapWriteSeq = snap.snapWriteSeq
+	stream.snapWriteReset = snap.snapWriteReset
+	stream.entriesFresh = snap.entriesFresh
 	stream.stale = false
 	return nil
 }
@@ -1175,7 +1343,7 @@ func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gof
 			return st
 		}
 	}
-	entries, nextCursor, exhausted, streaming, snapGen, snapReset, fresh, err := a.loadDirInitial(ctx, input.NodeId)
+	snap, err := a.loadDirInitial(ctx, input.NodeId)
 	if err != nil {
 		st := readStatus(cancel, err)
 		a.record("opendir", start, st, 0)
@@ -1192,15 +1360,17 @@ func (a *Adapter) OpenDir(cancel <-chan struct{}, input *gofuse.OpenIn, out *gof
 	}
 
 	stream := &openDirStream{
-		ino:          input.NodeId,
-		entries:      entries,
-		nextCursor:   nextCursor,
-		exhausted:    exhausted,
-		streaming:    streaming,
-		dirTracked:   dirTracked,
-		snapGen:      snapGen,
-		snapReset:    snapReset,
-		entriesFresh: fresh,
+		ino:            input.NodeId,
+		entries:        snap.entries,
+		nextCursor:     snap.nextCursor,
+		exhausted:      snap.exhausted,
+		streaming:      snap.streaming,
+		dirTracked:     dirTracked,
+		snapGen:        snap.snapGen,
+		snapReset:      snap.snapReset,
+		snapWriteSeq:   snap.snapWriteSeq,
+		snapWriteReset: snap.snapWriteReset,
+		entriesFresh:   snap.entriesFresh,
 	}
 	if a.pinner != nil && input.NodeId > inofs.RootIno {
 		a.pinMu.Lock()
@@ -1357,7 +1527,7 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 		// Only populate kernel dcache EntryOut when the directory snapshot is
 		// guaranteed unmodified since fetch. Leaving entryOut.NodeId == 0 tells
 		// Linux fuse_direntplus_link to return the name to getdents64 without
-		// resurrecting deleted/renamed dentries into kernel dcache.
+		// resurrecting deleted/renamed dentries or rolling back inode->i_size.
 		allowDcache := stream.entriesFresh && a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset)
 		receipt := inofs.NewLookupPinReceipt()
 		var (
@@ -1365,54 +1535,7 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 			hasAttr bool
 		)
 		if allowDcache {
-			if e.Attr != nil && e.Attr.Ino != 0 {
-				if e.Attr.Ino > inofs.RootIno {
-					if tp, ok := a.pinner.(inofs.TryInodePinner); ok {
-						if tp.TryPinIno(e.Attr.Ino) {
-							receipt.RecordPinned(e.Attr.Ino)
-							attr = *e.Attr
-							hasAttr = true
-						} else if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
-							attr = lAttr
-							hasAttr = true
-						}
-					} else {
-						attr = *e.Attr
-						hasAttr = true
-					}
-				} else {
-					attr = *e.Attr
-					hasAttr = true
-				}
-			} else if e.Ino == 0 {
-				if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
-					attr = lAttr
-					hasAttr = true
-				}
-			} else if e.Ino > inofs.RootIno {
-				if tp, ok := a.pinner.(inofs.TryInodePinner); ok {
-					if tp.TryPinIno(e.Ino) {
-						receipt.RecordPinned(e.Ino)
-						if gAttr, gerr := a.fs.GetAttr(ctx, e.Ino); gerr == nil {
-							attr = gAttr
-							hasAttr = true
-						}
-					} else if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), input.NodeId, e.Name); lerr == nil {
-						attr = lAttr
-						hasAttr = true
-					}
-				} else if gAttr, gerr := a.fs.GetAttr(ctx, e.Ino); gerr == nil {
-					attr = gAttr
-					hasAttr = true
-				}
-			} else if gAttr, gerr := a.fs.GetAttr(ctx, e.Ino); gerr == nil {
-				attr = gAttr
-				hasAttr = true
-			}
-			if hasAttr && !a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset) {
-				hasAttr = false
-				stream.entriesFresh = false
-			}
+			attr, hasAttr = a.resolveDirPlusAttr(ctx, input.NodeId, stream, e, receipt)
 		}
 
 		dirEntry := gofuse.DirEntry{
@@ -1447,6 +1570,95 @@ func (a *Adapter) ReadDirPlus(cancel <-chan struct{}, input *gofuse.ReadIn, out 
 	stream.hasRead = true
 	a.record("readdirplus", start, gofuse.OK, 0)
 	return gofuse.OK
+}
+
+func (a *Adapter) resolveDirPlusAttr(
+	ctx context.Context,
+	parentIno uint64,
+	stream *openDirStream,
+	e inofs.DirEntry,
+	receipt *inofs.LookupPinReceipt,
+) (inofs.Attr, bool) {
+	childIno := e.Ino
+	if e.Attr != nil && e.Attr.Ino != 0 {
+		childIno = e.Attr.Ino
+	}
+	// Do not emit EntryOut when this child inode has an in-flight or post-snapshot
+	// content/attr mutation: Linux fuse_direntplus_link -> fuse_change_attributes
+	// would otherwise roll inode->i_size backwards to the OpenDir snapshot.
+	if childIno != 0 && !a.inoWriteUnchanged(childIno, stream.snapWriteSeq, stream.snapWriteReset) {
+		return inofs.Attr{}, false
+	}
+
+	var (
+		attr          inofs.Attr
+		hasAttr       bool
+		attrSnapSeq   = stream.snapWriteSeq
+		attrSnapReset = stream.snapWriteReset
+	)
+	lookupFresh := func() {
+		preWSeq, preWReset := a.snapshotInoWrite()
+		if lAttr, lerr := a.fs.Lookup(inofs.WithLookupPin(ctx, receipt), parentIno, e.Name); lerr == nil {
+			attr = lAttr
+			attrSnapSeq, attrSnapReset = preWSeq, preWReset
+			hasAttr = true
+		}
+	}
+	getAttrFresh := func(ino uint64) {
+		preWSeq, preWReset := a.snapshotInoWrite()
+		if gAttr, gerr := a.fs.GetAttr(ctx, ino); gerr == nil {
+			attr = gAttr
+			attrSnapSeq, attrSnapReset = preWSeq, preWReset
+			hasAttr = true
+		}
+	}
+
+	if e.Attr != nil && e.Attr.Ino != 0 {
+		if e.Attr.Ino > inofs.RootIno {
+			if tp, ok := a.pinner.(inofs.TryInodePinner); ok {
+				if tp.TryPinIno(e.Attr.Ino) {
+					receipt.RecordPinned(e.Attr.Ino)
+					attr = *e.Attr
+					hasAttr = true
+				} else {
+					lookupFresh()
+				}
+			} else {
+				attr = *e.Attr
+				hasAttr = true
+			}
+		} else {
+			attr = *e.Attr
+			hasAttr = true
+		}
+	} else if e.Ino == 0 {
+		lookupFresh()
+	} else if e.Ino > inofs.RootIno {
+		if tp, ok := a.pinner.(inofs.TryInodePinner); ok {
+			if tp.TryPinIno(e.Ino) {
+				receipt.RecordPinned(e.Ino)
+				getAttrFresh(e.Ino)
+			} else {
+				lookupFresh()
+			}
+		} else {
+			getAttrFresh(e.Ino)
+		}
+	} else {
+		getAttrFresh(e.Ino)
+	}
+
+	if !hasAttr {
+		return inofs.Attr{}, false
+	}
+	if !a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset) {
+		stream.entriesFresh = false
+		return inofs.Attr{}, false
+	}
+	if !a.inoWriteUnchanged(attr.Ino, attrSnapSeq, attrSnapReset) {
+		return inofs.Attr{}, false
+	}
+	return attr, true
 }
 
 func (a *Adapter) ReleaseDir(input *gofuse.ReleaseIn) {
@@ -1572,6 +1784,7 @@ func (a *Adapter) SetXAttr(cancel <-chan struct{}, input *gofuse.SetXAttrIn, att
 	if !ok {
 		return gofuse.ENOTSUP
 	}
+	defer a.beginInoWrite(input.NodeId)()
 	return toStatus(xfs.SetXattr(reqContextWithHeader(cancel, &input.InHeader), input.NodeId, attr, data, input.Flags))
 }
 
@@ -1583,6 +1796,7 @@ func (a *Adapter) RemoveXAttr(cancel <-chan struct{}, header *gofuse.InHeader, a
 	if !ok {
 		return gofuse.ENOTSUP
 	}
+	defer a.beginInoWrite(header.NodeId)()
 	return toStatus(xfs.RemoveXattr(reqContextWithHeader(cancel, header), header.NodeId, attr))
 }
 

@@ -81,8 +81,13 @@ func (a *Adapter) currentNotifier() kernelNotifier {
 
 func (a *Adapter) onCacheEvent(ev inofs.CacheEvent) {
 	switch ev.Kind {
+	case inofs.EventAttrChanged, inofs.EventDataChanged:
+		a.bumpInoWrite(ev.Ino)
 	case inofs.EventEntryChanged, inofs.EventInodeRemoved:
 		a.bumpDirMut(ev.ParentIno)
+		if ev.Ino != 0 {
+			a.bumpInoWrite(ev.Ino)
+		}
 	case inofs.EventDirChanged:
 		if ev.ParentIno != 0 {
 			a.bumpDirMut(ev.ParentIno)
@@ -91,6 +96,7 @@ func (a *Adapter) onCacheEvent(ev inofs.CacheEvent) {
 		}
 	case inofs.EventResetAll:
 		a.dirResetGen.Add(1)
+		a.resetInoWrites()
 	}
 	if !ev.KernelInvalidate {
 		return

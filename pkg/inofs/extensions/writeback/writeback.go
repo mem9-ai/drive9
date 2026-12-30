@@ -311,6 +311,11 @@ func (b *inodeBuf) clearInFlightMetaLocked() {
 	b.inFlightPendingSize = 0
 }
 
+const (
+	maxTrackedFlushGens = 65_536
+	maxFlushAttrRetries = 8
+)
+
 /* FS Implementation */
 
 // FS wraps an inofs.Filesystem with inode-keyed write buffering,
@@ -358,6 +363,9 @@ type FS struct {
 	pinnedInos             map[uint64]bool
 	stagedTempRealInos     map[uint64]struct{}
 	flushDoneSeq           uint64
+	flushCommitGen         uint64
+	flushGenFloor          uint64
+	inodeFlushGen          map[uint64]uint64
 
 	totalDirty       atomic.Int64
 	totalMemDirty    atomic.Int64
@@ -430,6 +438,7 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 		externalPins:        make(map[uint64]int),
 		pinnedInos:          make(map[uint64]bool),
 		stagedTempRealInos:  make(map[uint64]struct{}),
+		inodeFlushGen:       make(map[uint64]uint64),
 		bgCancel:            func() {},
 		bgWake:              make(chan struct{}, 1),
 		streamCh:            make(chan struct{}, 1),
@@ -628,6 +637,50 @@ func (w *FS) visibleInoLocked(ino uint64) uint64 {
 		}
 	}
 	return ino
+}
+
+// recordInodeFlushCommitLocked advances the monotonic flush-commit generation
+// for ino under w.mu so concurrent GetAttr, Lookup, ReadDir, and ReadDirPage
+// calls that observed pre-commit remote attributes before a dirty overlay was
+// retired can detect the TOCTOU window and refresh.
+func (w *FS) recordInodeFlushCommitLocked(ino uint64) {
+	w.flushCommitGen++
+	if ino == 0 {
+		clear(w.inodeFlushGen)
+		w.flushGenFloor = w.flushCommitGen
+		return
+	}
+	if w.inodeFlushGen == nil {
+		w.inodeFlushGen = make(map[uint64]uint64)
+	}
+	if _, exists := w.inodeFlushGen[ino]; !exists && len(w.inodeFlushGen) >= maxTrackedFlushGens {
+		clear(w.inodeFlushGen)
+		w.flushGenFloor = w.flushCommitGen
+	}
+	w.inodeFlushGen[ino] = w.flushCommitGen
+}
+
+// inodeFlushedSinceLocked reports whether ino (or a map-capacity eviction
+// floor) recorded a remote commit or dirty-buffer retirement after since.
+func (w *FS) inodeFlushedSinceLocked(ino, since uint64) bool {
+	return w.flushGenFloor > since || w.inodeFlushGen[ino] > since
+}
+
+func applyBufOverlayToAttrLocked(buf *inodeBuf, attr *inofs.Attr) {
+	if buf == nil || attr == nil {
+		return
+	}
+	attr.Size = buf.effectiveSize(attr.Size)
+	attr.Blocks = inofs.CalcBlocks(attr.Size)
+	if buf.hasLastModTime && buf.lastModTime.After(attr.Mtime) {
+		attr.Mtime = buf.lastModTime
+		if attr.Mtime.After(attr.Ctime) {
+			attr.Ctime = attr.Mtime
+		}
+	}
+	if buf.meta != nil {
+		buf.meta.applyToAttr(attr)
+	}
 }
 
 // PinIno records an external inode pin (such as a FUSE kernel lookup ref)
@@ -1459,87 +1512,128 @@ func (w *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	}
 
 	outerReceipt := inofs.LookupPinFrom(ctx)
-	w.mu.Lock()
-	resParent := w.resolveInoLocked(parent)
-	dk := dentryKey{parent: resParent, name: name}
-	if tempIno, ok := w.pendingDentries[dk]; ok {
-		tn := w.tempNodes[tempIno]
-		buf := w.inodes[tempIno]
-		var sz int64
-		var meta *dirtyMeta
-		if buf != nil {
-			sz = buf.effectiveDirtySize()
-			meta = buf.meta
+	for attempt := 0; ; attempt++ {
+		w.mu.Lock()
+		resParent := w.resolveInoLocked(parent)
+		dk := dentryKey{parent: resParent, name: name}
+		if tempIno, ok := w.pendingDentries[dk]; ok {
+			tn := w.tempNodes[tempIno]
+			buf := w.inodes[tempIno]
+			var sz int64
+			var meta *dirtyMeta
+			if buf != nil {
+				sz = buf.effectiveDirtySize()
+				meta = buf.meta
+			}
+			attr := tn.attr(sz, meta)
+			if outerReceipt != nil {
+				w.externalPins[tempIno]++
+				outerReceipt.RecordPinned(tempIno)
+			}
+			w.mu.Unlock()
+			return attr, nil
 		}
-		attr := tn.attr(sz, meta)
-		if outerReceipt != nil {
-			w.externalPins[tempIno]++
-			outerReceipt.RecordPinned(tempIno)
+		if _, unlinking := w.pendingUnlinks[dk]; unlinking {
+			w.mu.Unlock()
+			return inofs.Attr{}, inofs.ErrNotFound
 		}
+		preFlushGen := w.flushCommitGen
 		w.mu.Unlock()
-		return attr, nil
-	}
-	if _, unlinking := w.pendingUnlinks[dk]; unlinking {
-		w.mu.Unlock()
-		return inofs.Attr{}, inofs.ErrNotFound
-	}
-	w.mu.Unlock()
 
-	innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
-	if innerReceipt != nil {
-		defer innerReceipt.ReleaseAll(w.pinner)
+		innerCtx, innerReceipt := w.wrapLookupPinCtx(ctx, outerReceipt)
+		attr, err := w.Inner.Lookup(innerCtx, resParent, name)
+		if err != nil {
+			if innerReceipt != nil {
+				innerReceipt.ReleaseAll(w.pinner)
+			}
+			return inofs.Attr{}, err
+		}
+
+		out, retry, oerr := w.overlayLookupAttrWithPin(
+			dk, attr, preFlushGen, attempt+1 < maxFlushAttrRetries, innerReceipt, outerReceipt,
+		)
+		if innerReceipt != nil {
+			innerReceipt.ReleaseAll(w.pinner)
+		}
+		if retry {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return inofs.Attr{}, ctxErr
+			}
+			continue
+		}
+		return out, oerr
 	}
-	attr, err := w.Inner.Lookup(innerCtx, resParent, name)
-	if err != nil {
-		return inofs.Attr{}, err
-	}
-	return w.overlayLookupAttrWithPin(dk, attr, innerReceipt, outerReceipt)
 }
 
 func (w *FS) overlayLookupAttrWithPin(
 	dk dentryKey,
 	attr inofs.Attr,
+	preFlushGen uint64,
+	allowRetry bool,
 	innerReceipt, outerReceipt *inofs.LookupPinReceipt,
-) (inofs.Attr, error) {
+) (inofs.Attr, bool, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	if _, unlinking := w.pendingUnlinks[dk]; unlinking || w.unlinkedInos[attr.Ino] {
-		return inofs.Attr{}, inofs.ErrNotFound
+		return inofs.Attr{}, false, inofs.ErrNotFound
 	}
-	return w.overlayAttrLocked(attr, innerReceipt, outerReceipt), nil
+	if allowRetry {
+		if _, pending := w.pendingDentries[dk]; pending || w.inodeFlushedSinceLocked(attr.Ino, preFlushGen) {
+			return inofs.Attr{}, true, nil
+		}
+	}
+	return w.overlayAttrLocked(attr, innerReceipt, outerReceipt), false, nil
 }
 
 func (w *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
-	w.mu.Lock()
-	resolved := w.resolveInoLocked(ino)
-	if w.unlinkedInos[resolved] {
-		w.mu.Unlock()
-		return inofs.Attr{}, inofs.ErrNotFound
-	}
-	if tn, ok := w.tempNodes[resolved]; ok {
-		buf := w.inodes[resolved]
-		var sz int64
-		var meta *dirtyMeta
-		if buf != nil {
-			sz = buf.effectiveDirtySize()
-			meta = buf.meta
+	for attempt := 0; ; attempt++ {
+		w.mu.Lock()
+		resolved := w.resolveInoLocked(ino)
+		if w.unlinkedInos[resolved] {
+			w.mu.Unlock()
+			return inofs.Attr{}, inofs.ErrNotFound
 		}
-		attr := tn.attr(sz, meta)
+		if tn, ok := w.tempNodes[resolved]; ok {
+			buf := w.inodes[resolved]
+			var sz int64
+			var meta *dirtyMeta
+			if buf != nil {
+				sz = buf.effectiveDirtySize()
+				meta = buf.meta
+			}
+			attr := tn.attr(sz, meta)
+			w.mu.Unlock()
+			return attr, nil
+		}
+		preFlushGen := w.flushCommitGen
 		w.mu.Unlock()
-		return attr, nil
-	}
-	w.mu.Unlock()
 
-	attr, err := w.Inner.GetAttr(ctx, resolved)
-	if err != nil {
-		return inofs.Attr{}, err
-	}
-	return w.overlayAttr(attr), nil
-}
+		attr, err := w.Inner.GetAttr(ctx, resolved)
+		if err != nil {
+			return inofs.Attr{}, err
+		}
 
-func (w *FS) overlayAttr(attr inofs.Attr) inofs.Attr {
-	return w.overlayAttrWithPin(attr, nil, nil)
+		w.mu.Lock()
+		curResolved := w.resolveInoLocked(ino)
+		if w.unlinkedInos[curResolved] || w.unlinkedInos[attr.Ino] {
+			w.mu.Unlock()
+			return inofs.Attr{}, inofs.ErrNotFound
+		}
+		stale := w.inodeFlushedSinceLocked(resolved, preFlushGen) ||
+			(attr.Ino != resolved && w.inodeFlushedSinceLocked(attr.Ino, preFlushGen)) ||
+			(curResolved != resolved && w.inodeFlushedSinceLocked(curResolved, preFlushGen))
+		if stale && attempt+1 < maxFlushAttrRetries {
+			w.mu.Unlock()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return inofs.Attr{}, ctxErr
+			}
+			continue
+		}
+		out := w.overlayAttrLocked(attr, nil, nil)
+		w.mu.Unlock()
+		return out, nil
+	}
 }
 
 func (w *FS) overlayAttrWithPin(
@@ -1557,17 +1651,7 @@ func (w *FS) overlayAttrLocked(
 ) inofs.Attr {
 	realIno := attr.Ino
 	if buf, ok := w.inodes[realIno]; ok {
-		attr.Size = buf.effectiveSize(attr.Size)
-		attr.Blocks = inofs.CalcBlocks(attr.Size)
-		if buf.hasLastModTime && buf.lastModTime.After(attr.Mtime) {
-			attr.Mtime = buf.lastModTime
-			if attr.Mtime.After(attr.Ctime) {
-				attr.Ctime = attr.Mtime
-			}
-		}
-		if buf.meta != nil {
-			buf.meta.applyToAttr(&attr)
-		}
+		applyBufOverlayToAttrLocked(buf, &attr)
 	}
 	attr.Ino = w.visibleInoLocked(realIno)
 	w.adoptInnerLookupPinLocked(innerReceipt, outerReceipt, realIno, attr.Ino)
@@ -1635,7 +1719,17 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 
 	// PolicyWriteSync passes straight through (no temp nodes exist in WriteSync).
 	if w.cfg.Policy == PolicyWriteSync {
-		return w.Inner.SetAttr(ctx, ino, req)
+		attr, err := w.Inner.SetAttr(ctx, ino, req)
+		if err != nil {
+			return inofs.Attr{}, err
+		}
+		w.mu.Lock()
+		w.recordInodeFlushCommitLocked(ino)
+		if attr.Ino != 0 && attr.Ino != ino {
+			w.recordInodeFlushCommitLocked(attr.Ino)
+		}
+		w.mu.Unlock()
+		return attr, nil
 	}
 	if w.isUnlinkedIno(ino) {
 		return inofs.Attr{}, inofs.ErrNotFound
@@ -1826,11 +1920,21 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		if err := w.flushInodeWithTimeout(ctx, ino, w.cfg.commitWaitTimeout()); err != nil {
 			return inofs.Attr{}, err
 		}
+		w.mu.Lock()
+		resolved = w.resolveInoLocked(ino)
+		w.mu.Unlock()
 		attr, err := w.Inner.SetAttr(ctx, resolved, req)
 		if err != nil {
 			return inofs.Attr{}, err
 		}
-		return w.overlayAttr(attr), nil
+		w.mu.Lock()
+		w.recordInodeFlushCommitLocked(resolved)
+		if attr.Ino != 0 && attr.Ino != resolved {
+			w.recordInodeFlushCommitLocked(attr.Ino)
+		}
+		out := w.overlayAttrLocked(attr, nil, nil)
+		w.mu.Unlock()
+		return out, nil
 	}
 	w.mu.Unlock()
 
@@ -1838,14 +1942,19 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	if err != nil {
 		return inofs.Attr{}, err
 	}
+	w.mu.Lock()
 	if attr.Revision > 0 {
-		w.mu.Lock()
 		if buf := w.inodes[resolved]; buf != nil {
 			updateBufBaseRevisionLocked(buf, attr)
 		}
-		w.mu.Unlock()
 	}
-	return w.overlayAttr(attr), nil
+	w.recordInodeFlushCommitLocked(resolved)
+	if attr.Ino != 0 && attr.Ino != resolved {
+		w.recordInodeFlushCommitLocked(attr.Ino)
+	}
+	out := w.overlayAttrLocked(attr, nil, nil)
+	w.mu.Unlock()
+	return out, nil
 }
 
 func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
@@ -1854,6 +1963,7 @@ func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 	var (
 		resDir          uint64
 		snapUnlinks     map[string]pendingUnlinkSnap
+		preFlushGen     uint64
 		entries         []inofs.DirEntry
 		resolvedNodeIDs map[uint64]string
 		innerReceipt    *inofs.LookupPinReceipt
@@ -1862,6 +1972,7 @@ func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 		w.mu.Lock()
 		resDir = w.resolveInoLocked(ino)
 		snapUnlinks = w.snapshotPendingUnlinksInDirLocked(resDir)
+		preFlushGen = w.flushCommitGen
 		w.mu.Unlock()
 
 		var innerCtx context.Context
@@ -1900,6 +2011,7 @@ func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 	if innerReceipt != nil {
 		innerRealInoByName = make(map[string]uint64, len(entries))
 	}
+	var staleByName map[string]uint64
 	for _, e := range entries {
 		if w.isEntryFilteredByUnlinkLocked(resDir, e.Name, e.Ino, snapUnlinks, resolvedNodeIDs) {
 			continue
@@ -1908,16 +2020,20 @@ func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 		visIno := w.visibleInoLocked(e.Ino)
 		cp.Ino = visIno
 		if e.Attr != nil {
-			a := *e.Attr
-			if buf, ok := w.inodes[e.Ino]; ok {
-				a.Size = buf.effectiveSize(a.Size)
-				a.Blocks = inofs.CalcBlocks(a.Size)
-				if buf.meta != nil {
-					buf.meta.applyToAttr(&a)
+			if w.inodeFlushedSinceLocked(e.Ino, preFlushGen) {
+				if staleByName == nil {
+					staleByName = make(map[string]uint64)
 				}
+				staleByName[cp.Name] = visIno
+				cp.Attr = nil
+			} else {
+				a := *e.Attr
+				if buf, ok := w.inodes[e.Ino]; ok {
+					applyBufOverlayToAttrLocked(buf, &a)
+				}
+				a.Ino = visIno
+				cp.Attr = &a
 			}
-			a.Ino = visIno
-			cp.Attr = &a
 		}
 		byName[cp.Name] = cp
 		if innerRealInoByName != nil {
@@ -1948,6 +2064,9 @@ func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 		if innerRealInoByName != nil {
 			delete(innerRealInoByName, dk.name)
 		}
+		if staleByName != nil {
+			delete(staleByName, dk.name)
+		}
 		if outerReceipt != nil {
 			w.externalPins[tempIno]++
 			outerReceipt.RecordPinned(tempIno)
@@ -1957,6 +2076,25 @@ func (w *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 		w.adoptInnerLookupPinLocked(innerReceipt, outerReceipt, realIno, byName[name].Ino)
 	}
 	w.mu.Unlock()
+
+	for name, visIno := range staleByName {
+		freshAttr, gerr := w.GetAttr(ctx, visIno)
+		if gerr == nil {
+			cp := byName[name]
+			a := freshAttr
+			cp.Attr = &a
+			byName[name] = cp
+		} else if errors.Is(gerr, inofs.ErrNotFound) {
+			delete(byName, name)
+			if outerReceipt != nil && outerReceipt.Take(visIno) {
+				w.UnpinIno(visIno)
+			}
+		} else {
+			cp := byName[name]
+			cp.Attr = nil
+			byName[name] = cp
+		}
+	}
 
 	out := make([]inofs.DirEntry, 0, len(byName))
 	for _, e := range byName {
@@ -2204,6 +2342,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			buf.streamReady = false
 			w.syncBufAccountingLocked(buf)
 		}
+		w.recordInodeFlushCommitLocked(resolved)
 		w.mu.Unlock()
 		if hadBuf && w.needsBaseRevision() {
 			truncAttr, gerr := w.Inner.GetAttr(ctx, resolved)
@@ -2306,6 +2445,7 @@ func (w *FS) Unlink(ctx context.Context, parent uint64, name string) error {
 			delete(w.inodes, tempIno)
 			w.syncInoPinLocked(tempIno)
 		}
+		w.recordInodeFlushCommitLocked(tempIno)
 		w.mu.Unlock()
 		if stageFile != "" && w.stage != nil {
 			w.stage.RemoveFile(stageFile)
@@ -2980,7 +3120,13 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		return inofs.ErrNotSup
 	}
 	if w.cfg.Policy == PolicyWriteSync {
-		return inofs.ForwardFallocate(ctx, w.Inner, ino, off, length, mode)
+		if err := inofs.ForwardFallocate(ctx, w.Inner, ino, off, length, mode); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		w.recordInodeFlushCommitLocked(ino)
+		w.mu.Unlock()
+		return nil
 	}
 	if w.isUnlinkedIno(ino) {
 		return inofs.ErrNotFound
@@ -3026,7 +3172,13 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		w.mu.Unlock()
-		return inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
+		if err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		w.recordInodeFlushCommitLocked(resolved)
+		w.mu.Unlock()
+		return nil
 	}
 
 	end := off + length
@@ -3067,7 +3219,13 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		w.mu.Unlock()
-		return inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
+		if err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		w.recordInodeFlushCommitLocked(resolved)
+		w.mu.Unlock()
+		return nil
 	}
 
 	if mode&inofs.FallocKeepSize == 0 {
@@ -3100,7 +3258,13 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
 	w.mu.Unlock()
-	return inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
+	if err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.recordInodeFlushCommitLocked(resolved)
+	w.mu.Unlock()
+	return nil
 }
 
 // ensureNodeStageRewritten guarantees that if ino has already materialized to

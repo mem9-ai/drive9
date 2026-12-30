@@ -709,6 +709,7 @@ func (w *FS) commitTempBatch(
 			}
 		}
 		w.flushDoneSeq++
+		w.recordInodeFlushCommitLocked(realIno)
 		if batchReceipt != nil && batchReceipt.Take(realIno) {
 			needPin := w.needPinLocked(realIno)
 			if needPin && !w.pinnedInos[realIno] {
@@ -1084,10 +1085,14 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			buf.inFlight.clear()
 			buf.clearInFlightMetaLocked()
 			buf.flushGen++
+			w.recordInodeFlushCommitLocked(realIno)
 		} else {
 			buf.restoreInFlightTruncateLocked(remoteTruncateApplied)
 			buf.clearInFlightMetaLocked()
 			buf.intervals.restoreUnder(&buf.inFlight)
+			if anyRemoteCommit {
+				w.recordInodeFlushCommitLocked(realIno)
+			}
 		}
 		buf.intervalGen++
 		if hasCommittedAttr {
@@ -1135,6 +1140,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	buf.streamReady = w.hasStreamableChunkLocked(buf)
 	buf.flushGen++
 	w.flushDoneSeq++
+	w.recordInodeFlushCommitLocked(realIno)
 	if !buf.hasPendingFlush() {
 		buf.hasLogicalSize = false
 		buf.bypassDebounce = false
@@ -1331,6 +1337,7 @@ func (w *FS) Stop(ctx context.Context) error {
 		buf.clearInFlightMetaLocked()
 		w.syncBufAccountingLocked(buf)
 		delete(w.inodes, ino)
+		w.recordInodeFlushCommitLocked(ino)
 	}
 	for dk, u := range w.pendingUnlinks {
 		delete(w.pendingUnlinks, dk)

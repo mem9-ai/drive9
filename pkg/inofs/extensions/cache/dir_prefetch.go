@@ -132,22 +132,22 @@ func (c *FS) noteLookupMiss(parentIno uint64, name string) {
 			return
 		}
 		fence := c.meta.dirPrefetchSnapshot(parentIno)
-		parentSeq, parentBusy := c.snapshotDirParentGen()
-		startRenameSeq, affectingBefore := c.snapshotDirRenameFor(parentIno)
+		parentSnap := c.snapshotDirParentFor(parentIno)
 		pctx, cancel := context.WithTimeout(ctx, lookupPrefetchTimeout)
 		entries, err := c.Inner.ReadDir(pctx, parentIno)
 		cancel()
 		if err != nil || ctx.Err() != nil {
 			return
 		}
-		if overlapped, _ := c.checkDirRenameOverlap(parentIno, startRenameSeq, affectingBefore); overlapped {
+		if overlapped, _ := c.checkDirRenameOverlap(parentIno, parentSnap.renameSeq, parentSnap.affectingBefore); overlapped {
 			return
 		}
-		revAdvanced, installed := c.meta.putDirIfUnchanged(parentIno, entries, fence, time.Now())
+		activeWrites := c.snapshotActiveWrites()
+		revAdvanced, installed := c.meta.putDirIfUnchanged(parentIno, entries, fence, activeWrites, time.Now())
 		if !installed {
 			return
 		}
-		c.recordDirChildrenParentsIfUnchanged(parentIno, entries, parentSeq, parentBusy)
+		c.recordDirChildrenParentsIfUnchanged(parentIno, entries, parentSnap)
 		for _, changedIno := range revAdvanced {
 			c.data.invalidateInode(changedIno)
 		}

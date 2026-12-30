@@ -374,6 +374,7 @@ func (w *FS) streamFlushBatch(
 
 		w.mu.Lock()
 		if w.unlinkedInos[realIno] || w.inodes[realIno] != buf {
+			w.recordInodeFlushCommitLocked(realIno)
 			w.mu.Unlock()
 			return false
 		}
@@ -384,6 +385,7 @@ func (w *FS) streamFlushBatch(
 			buf.inFlightPendingSize = 0
 		}
 		buf.flushGen++
+		w.recordInodeFlushCommitLocked(realIno)
 		var (
 			needTruncRefresh bool
 			truncSyncNow     bool
@@ -429,6 +431,7 @@ func (w *FS) streamFlushBatch(
 				delete(w.inodes, realIno)
 				w.syncInoPinLocked(realIno)
 			}
+			w.recordInodeFlushCommitLocked(realIno)
 		}
 		w.mu.Unlock()
 		if stageToRemove != "" && w.stage != nil {
@@ -560,6 +563,7 @@ func (w *FS) streamFlushBatch(
 		buf.intervalGen++
 		if hasCommittedAttr {
 			updateBufCommittedAttrLocked(buf, committedAttr)
+			w.recordInodeFlushCommitLocked(realIno)
 		}
 		if committedAttr.Revision > 0 {
 			buf.stageOpID = newStageOpID()
@@ -599,6 +603,7 @@ func (w *FS) streamFlushBatch(
 	buf.streamBackoffUntil = time.Time{}
 	buf.flushGen++
 	w.flushDoneSeq++
+	w.recordInodeFlushCommitLocked(realIno)
 	buf.streamReady = w.hasStreamableChunkLocked(buf)
 	if !buf.hasPendingFlush() {
 		buf.hasLogicalSize = false

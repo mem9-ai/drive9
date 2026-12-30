@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -1801,14 +1802,20 @@ func TestCacheLateStaleRevisionNeverRollsBackSize(t *testing.T) {
 		Kind: inofs.KindRegular,
 		Attr: &stale,
 	}}, now)
-	// Even after attrMap expires, dirMap entry must still reflect rev=11 size=245760.
-	entries, ok := mc.getDir(inofs.RootIno, now.Add(2*time.Minute))
+	// While attrMap is fresh, getDir must reflect rev=11 size=245760 (never stale rev=10).
+	entries, ok := mc.getDir(inofs.RootIno, now)
 	if !ok || len(entries) != 1 || entries[0].Attr == nil {
-		t.Fatalf("getDir after attr expiry: ok=%v entries=%+v", ok, entries)
+		t.Fatalf("getDir while attr fresh: ok=%v entries=%+v", ok, entries)
 	}
 	if entries[0].Attr.Revision != 11 || entries[0].Attr.Size != 245760 {
 		t.Fatalf("dir entry rolled back: rev=%d size=%d, want rev=11 size=245760",
 			entries[0].Attr.Revision, entries[0].Attr.Size)
+	}
+	// After attrMap expires, getDir must return Attr=nil instead of falling back
+	// to a stale/expired embedded Attr.
+	expiredEntries, ok := mc.getDir(inofs.RootIno, now.Add(2*time.Minute))
+	if !ok || len(expiredEntries) != 1 || expiredEntries[0].Attr != nil {
+		t.Fatalf("getDir after attr expiry: ok=%v entries=%+v, want Attr=nil", ok, expiredEntries)
 	}
 
 	// Legitimate truncate at rev=12 must still shrink cached size.
@@ -3121,6 +3128,60 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 			}
 		})
 
+		t.Run("mkdir_concurrent_same_parent_invalidates_empty_parent_listing", func(t *testing.T) {
+			ctx := context.Background()
+			mem := inofs.NewMemFS()
+			hub := inofs.NewEventHub()
+
+			inner := &interleavedRenameMkdirFS{
+				BaseFS:           inofs.BaseFS{Inner: mem},
+				mkdirPostName:    "a",
+				mkdirPostEntered: make(chan inofs.Attr, 1),
+				mkdirPostRelease: make(chan struct{}),
+			}
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(inner.mkdirPostRelease) }) }
+			t.Cleanup(release)
+
+			c := New(inner, Config{Exclusive: false, Events: hub, DirTTL: time.Hour, AttrTTL: time.Hour, NegativeTTL: time.Hour})
+			t.Cleanup(func() { _ = c.Stop(ctx) })
+
+			treeAttr, err := c.Mkdir(ctx, inofs.RootIno, "tree", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir tree: %v", err)
+			}
+			if _, err := c.Lookup(ctx, treeAttr.Ino, "a"); !errors.Is(err, inofs.ErrNotFound) {
+				t.Fatalf("Lookup tree/a before Mkdir: got %v, want ErrNotFound", err)
+			}
+
+			mkdirDone := make(chan error, 1)
+			go func() {
+				_, merr := c.Mkdir(ctx, treeAttr.Ino, "a", 0o755)
+				mkdirDone <- merr
+			}()
+			aAttr := <-inner.mkdirPostEntered
+			// Concurrent mutation on the SAME parent (tree) must fence Mkdir into
+			// invalidating tree's cached empty listing and negative dentry.
+			bAttr, bf, err := c.Create(ctx, treeAttr.Ino, "b", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("concurrent Create(tree, b): %v", err)
+			}
+			_ = bf.Release(ctx)
+			release()
+			if err := <-mkdirDone; err != nil {
+				t.Fatalf("Mkdir tree/a: %v", err)
+			}
+
+			got, err := c.ReadDir(ctx, treeAttr.Ino)
+			if err != nil || len(got) != 2 || got[0].Name != "a" || got[1].Name != "b" || got[1].Ino != bAttr.Ino {
+				t.Fatalf("ReadDir(tree) after same-parent concurrent Mkdir = (%+v, %v), want [a b]", got, err)
+			}
+			gotAttr, err := c.Lookup(ctx, treeAttr.Ino, "a")
+			if err != nil || gotAttr.Ino != aAttr.Ino {
+				t.Fatalf("Lookup(tree, a) after same-parent concurrent Mkdir = (%+v, %v), want ino=%d", gotAttr, err, aAttr.Ino)
+			}
+		})
+
 		t.Run("rename_fence_invalidates_stale_pre_registration_identity", func(t *testing.T) {
 			ctx := context.Background()
 			mem := inofs.NewMemFS()
@@ -3136,22 +3197,41 @@ func TestCacheReadDirRetriesAcrossConcurrentDirRename(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Mkdir b: %v", err)
 			}
+			otherAttr, err := c.Mkdir(ctx, inofs.RootIno, "other", 0o755)
+			if err != nil {
+				t.Fatalf("Mkdir other: %v", err)
+			}
 			fAttr, fh, err := c.Create(ctx, aAttr.Ino, "target", 0o644, uint32(os.O_RDWR|os.O_CREATE))
 			if err != nil {
 				t.Fatalf("Create a/target: %v", err)
 			}
 			_ = fh.Release(ctx)
 
-			// Capture preEpoch before a remote namespace event replaces the file
+			// Unrelated mutations in another directory must NOT invalidate identities
+			// or degrade a regular-file rename into a mount-wide wildcard fence.
+			preUnrelated := c.snapshotRenamePre(aAttr.Ino, bAttr.Ino)
+			_, ofh, err := c.Create(ctx, otherAttr.Ino, "noise", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("Create other/noise: %v", err)
+			}
+			_ = ofh.Release(ctx)
+			unrelatedFence := c.beginRenameFence(preUnrelated, aAttr.Ino, bAttr.Ino, true, false, fAttr.Ino, false, false, false, 0)
+			if !unrelatedFence.identitiesValid || unrelatedFence.ownActive != 0 {
+				unrelatedFence.finish()
+				t.Fatalf("unrelated Create invalidated rename fence: valid=%v ownActive=%d",
+					unrelatedFence.identitiesValid, unrelatedFence.ownActive)
+			}
+			unrelatedFence.finish()
+
+			// Capture pre-rename state before a remote namespace event replaces the file
 			// identity, then call beginRenameFence with the stale file kind
-			// (isPotentialDir=false). The fence must detect the epoch drift,
-			// register wildcard srcIno=0 for overlap fencing, and refuse to publish
-			// a stale dirParent link in applyRenameDirParents.
-			preEpoch, _ := c.snapshotDirParentGen()
-			preCacheGen := c.cacheGen.Load()
+			// (isPotentialDir=false). The fence must detect the drift, register wildcard
+			// srcIno=0 for overlap fencing, and refuse to publish a stale dirParent link
+			// in applyRenameDirParents.
+			pre := c.snapshotRenamePre(aAttr.Ino, bAttr.Ino)
 			hub.Publish(inofs.CacheEvent{Kind: inofs.EventEntryChanged, ParentIno: aAttr.Ino, Name: "target", Ino: fAttr.Ino})
 
-			fence := c.beginRenameFence(preEpoch, preCacheGen, true, false, fAttr.Ino, false, false, false, 0)
+			fence := c.beginRenameFence(pre, aAttr.Ino, bAttr.Ino, true, false, fAttr.Ino, false, false, false, 0)
 			if fence.identitiesValid {
 				fence.finish()
 				t.Fatal("expected identitiesValid=false after intervening EventEntryChanged")
@@ -3331,4 +3411,571 @@ func (f *interleavedRenameMkdirFS) ReadDir(ctx context.Context, ino uint64) ([]i
 		return []inofs.DirEntry{}, nil
 	}
 	return f.Inner.ReadDir(ctx, ino)
+}
+
+func TestMetaCacheGetDirDoesNotFallbackToStaleEmbeddedAttrAfterInvalidate(t *testing.T) {
+	t.Run("attr_enabled_never_falls_back_after_invalidate_expiry_or_eviction", func(t *testing.T) {
+		now := time.Now()
+		mc := newMetaCache(Config{
+			AttrTTL:         time.Minute,
+			EntryTTL:        time.Hour,
+			DirTTL:          time.Hour,
+			MaxAttrEntries:  64,
+			MaxEntryEntries: 64,
+			MaxDirEntries:   16,
+		})
+
+		aAttr := inofs.Attr{Ino: 10, Kind: inofs.KindRegular, Size: 27, Revision: 1}
+		mc.putDir(inofs.RootIno, []inofs.DirEntry{{
+			Ino:  aAttr.Ino,
+			Name: "a.txt",
+			Kind: inofs.KindRegular,
+			Attr: &aAttr,
+		}}, now)
+
+		bAttr := inofs.Attr{Ino: 11, Kind: inofs.KindRegular, Size: 0, Revision: 1}
+		mc.putAttrIfNewer(bAttr, now)
+		mc.dirAddChild(inofs.RootIno, "b.txt", bAttr, now)
+
+		// While fresh in attrMap, getDir returns live Attrs.
+		entries, ok := mc.getDir(inofs.RootIno, now)
+		if !ok || len(entries) != 2 {
+			t.Fatalf("getDir fresh: ok=%v entries=%+v", ok, entries)
+		}
+		if entries[0].Attr == nil || entries[0].Attr.Size != 27 || entries[1].Attr == nil || entries[1].Attr.Size != 0 {
+			t.Fatalf("unexpected fresh attrs: %+v", entries)
+		}
+
+		// After invalidateAttr (e.g. WriteAt / SetAttr / Open(O_TRUNC)), getDir MUST
+		// return Attr == nil instead of frozen Size=27 / Size=0.
+		mc.invalidateAttr(aAttr.Ino)
+		mc.invalidateAttr(bAttr.Ino)
+		entries, ok = mc.getDir(inofs.RootIno, now)
+		if !ok || len(entries) != 2 {
+			t.Fatalf("getDir after invalidateAttr: ok=%v entries=%+v", ok, entries)
+		}
+		if entries[0].Attr != nil || entries[1].Attr != nil {
+			t.Fatalf("getDir fell back to stale frozen Attr after invalidateAttr: %+v", entries)
+		}
+
+		// After AttrTTL expires while DirTTL is still fresh, getDir MUST return Attr == nil.
+		mc.putAttrIfNewer(inofs.Attr{Ino: aAttr.Ino, Kind: inofs.KindRegular, Size: 100, Revision: 2}, now)
+		entries, ok = mc.getDir(inofs.RootIno, now.Add(2*time.Minute))
+		if !ok || len(entries) != 2 {
+			t.Fatalf("getDir after attr expiry: ok=%v entries=%+v", ok, entries)
+		}
+		if entries[0].Attr != nil || entries[1].Attr != nil {
+			t.Fatalf("getDir fell back to expired Attr: %+v", entries)
+		}
+
+		// After LRU eviction from attrMap, getDir MUST return Attr == nil.
+		small := newMetaCache(Config{
+			AttrTTL:         time.Hour,
+			EntryTTL:        time.Hour,
+			DirTTL:          time.Hour,
+			MaxAttrEntries:  1,
+			MaxEntryEntries: 64,
+			MaxDirEntries:   16,
+		})
+		small.putDir(inofs.RootIno, []inofs.DirEntry{{
+			Ino:  aAttr.Ino,
+			Name: "a.txt",
+			Kind: inofs.KindRegular,
+			Attr: &aAttr,
+		}}, now)
+		// Evict aAttr from attrMap by caching another inode.
+		small.putAttrIfNewer(inofs.Attr{Ino: 99, Kind: inofs.KindRegular, Size: 5, Revision: 1}, now)
+		evEntries, ok := small.getDir(inofs.RootIno, now)
+		if !ok || len(evEntries) != 1 || evEntries[0].Attr != nil {
+			t.Fatalf("getDir after attrMap LRU eviction: ok=%v entries=%+v, want Attr=nil", ok, evEntries)
+		}
+	})
+
+	t.Run("attr_disabled_invalidates_embedded_attr_on_mut_seq_or_reset", func(t *testing.T) {
+		now := time.Now()
+		mc := newMetaCache(Config{
+			AttrTTL:         -1,
+			EntryTTL:        time.Hour,
+			DirTTL:          time.Hour,
+			MaxAttrEntries:  64,
+			MaxEntryEntries: 64,
+			MaxDirEntries:   16,
+		})
+		if mc.attrEnabled() {
+			t.Fatal("expected attrEnabled() == false when AttrTTL < 0")
+		}
+
+		aAttr := inofs.Attr{Ino: 20, Kind: inofs.KindRegular, Size: 27, Revision: 1}
+		mc.putDir(inofs.RootIno, []inofs.DirEntry{{
+			Ino:  aAttr.Ino,
+			Name: "a.txt",
+			Kind: inofs.KindRegular,
+			Attr: &aAttr,
+		}}, now)
+		bAttr := inofs.Attr{Ino: 21, Kind: inofs.KindRegular, Size: 12, Revision: 1}
+		mc.dirAddChild(inofs.RootIno, "b.txt", bAttr, now)
+
+		entries, ok := mc.getDir(inofs.RootIno, now)
+		if !ok || len(entries) != 2 || entries[0].Attr == nil || entries[0].Attr.Size != 27 || entries[1].Attr == nil || entries[1].Attr.Size != 12 {
+			t.Fatalf("getDir initial (attrDisabled): ok=%v entries=%+v", ok, entries)
+		}
+
+		// Mutating only a.txt clears a.txt's embedded attr while leaving b.txt intact.
+		mc.invalidateAttr(aAttr.Ino)
+		entries, ok = mc.getDir(inofs.RootIno, now)
+		if !ok || len(entries) != 2 {
+			t.Fatalf("getDir after invalidateAttr(a): ok=%v entries=%+v", ok, entries)
+		}
+		if entries[0].Attr != nil {
+			t.Fatalf("a.txt returned stale embedded Attr after invalidateAttr: %+v", entries[0].Attr)
+		}
+		if entries[1].Attr == nil || entries[1].Attr.Size != 12 {
+			t.Fatalf("unrelated b.txt lost embedded Attr: %+v", entries[1].Attr)
+		}
+
+		// Bumping attrResetGen clears remaining embedded attrs too.
+		mc.mu.Lock()
+		mc.attrResetGen++
+		mc.mu.Unlock()
+		entries, ok = mc.getDir(inofs.RootIno, now)
+		if !ok || len(entries) != 2 || entries[1].Attr != nil {
+			t.Fatalf("getDir after attrResetGen bump: ok=%v entries=%+v, want Attr=nil", ok, entries)
+		}
+	})
+
+	t.Run("fs_readdir_after_non_batch_write_never_returns_frozen_zero_size", func(t *testing.T) {
+		ctx := context.Background()
+		backend := newCountingFS() // non-BatchWriter inner FS
+		cfs := New(backend, Config{
+			Exclusive:       true,
+			AttrTTL:         time.Hour,
+			EntryTTL:        time.Hour,
+			DirTTL:          time.Hour,
+			ReadaheadBlocks: -1,
+		})
+		t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+		fAttr, fh, err := cfs.Create(ctx, inofs.RootIno, "append.log", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		// Cache directory listing while file is Size=0.
+		if _, err := cfs.ReadDir(ctx, inofs.RootIno); err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		if _, err := fh.WriteAt(ctx, 0, []byte("hello world")); err != nil {
+			t.Fatalf("WriteAt: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		entries, err := cfs.ReadDir(ctx, inofs.RootIno)
+		if err != nil || len(entries) != 1 || entries[0].Ino != fAttr.Ino {
+			t.Fatalf("ReadDir after WriteAt: entries=%+v err=%v", entries, err)
+		}
+		if entries[0].Attr != nil {
+			t.Fatalf("ReadDir returned stale frozen Attr %+v after WriteAt, want nil", entries[0].Attr)
+		}
+	})
+}
+
+type inflightWriteAttrFS struct {
+	inofs.BaseFS
+	mem *inofs.MemFS
+
+	getAttrs atomic.Int64
+	readAts  atomic.Int64
+
+	onBeforeWriteSegments func(ctx context.Context, ino uint64)
+	onBeforeSetAttr       func(ctx context.Context, ino uint64, req inofs.SetAttrRequest)
+}
+
+func (f *inflightWriteAttrFS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
+	f.getAttrs.Add(1)
+	return f.mem.GetAttr(ctx, ino)
+}
+
+func (f *inflightWriteAttrFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
+	f.readAts.Add(1)
+	return f.mem.ReadAt(ctx, ino, off, dst)
+}
+
+func (f *inflightWriteAttrFS) WriteSegments(ctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+	if f.onBeforeWriteSegments != nil {
+		f.onBeforeWriteSegments(ctx, ino)
+	}
+	return f.mem.WriteSegments(ctx, ino, segs, expectedSize)
+}
+
+func (f *inflightWriteAttrFS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) (inofs.Attr, error) {
+	if f.onBeforeSetAttr != nil {
+		f.onBeforeSetAttr(ctx, ino, req)
+	}
+	return f.mem.SetAttr(ctx, ino, req)
+}
+
+func TestCacheWriteSegmentsInvalidatesAttrWhileInFlight(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	backend := &inflightWriteAttrFS{
+		BaseFS: inofs.BaseFS{Inner: mem},
+		mem:    mem,
+	}
+	cfs := New(backend, Config{
+		Exclusive:       true,
+		AttrTTL:         time.Hour,
+		EntryTTL:        time.Hour,
+		DirTTL:          time.Hour,
+		BlockSize:       4096,
+		ReadaheadBlocks: -1,
+	})
+	t.Cleanup(func() { _ = cfs.Stop(ctx) })
+
+	attr, fh, err := cfs.Create(ctx, inofs.RootIno, "doc.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	_ = fh.Release(ctx)
+
+	seed := []byte("0123456789")
+	seedSz := int64(len(seed))
+	if _, err := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seed}}, &seedSz); err != nil {
+		t.Fatalf("seed WriteSegments: %v", err)
+	}
+	// Warm directory cache too.
+	if _, err := cfs.ReadDir(ctx, inofs.RootIno); err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+
+	// Verify L1 GetAttr hit before in-flight WriteSegments.
+	gaBefore := backend.getAttrs.Load()
+	got, err := cfs.GetAttr(ctx, attr.Ino)
+	if err != nil || got.Size != 10 || backend.getAttrs.Load() != gaBefore {
+		t.Fatalf("warm GetAttr: got=(%+v, %v) backendDelta=%d", got, err, backend.getAttrs.Load()-gaBefore)
+	}
+
+	// Part 1: WriteSegments invalidates attrMap BEFORE ForwardWriteSegments runs.
+	wsEntered := make(chan struct{})
+	wsRelease := make(chan struct{})
+	var wsOnce sync.Once
+	backend.onBeforeWriteSegments = func(_ context.Context, _ uint64) {
+		wsOnce.Do(func() {
+			close(wsEntered)
+			<-wsRelease
+		})
+	}
+	var releaseWSOnce sync.Once
+	releaseWS := func() { releaseWSOnce.Do(func() { close(wsRelease) }) }
+	t.Cleanup(releaseWS)
+
+	wsDone := make(chan error, 1)
+	go func() {
+		_, werr := cfs.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 10, Data: []byte("abcde")}}, nil)
+		wsDone <- werr
+	}()
+	<-wsEntered
+
+	// While WriteSegments is in flight:
+	// 1. attrMap must NOT contain the stale pre-write attr.
+	if stale, ok := cfs.meta.getAttr(attr.Ino, time.Now()); ok {
+		t.Fatalf("attrMap still served stale attr %+v while WriteSegments is in flight", stale)
+	}
+	// 2. GetAttr must bypass stale L1 and hit backend (and NOT repopulate L1 while write is active).
+	gaDuring := backend.getAttrs.Load()
+	if _, err := cfs.GetAttr(ctx, attr.Ino); err != nil {
+		t.Fatalf("GetAttr during in-flight WriteSegments: %v", err)
+	}
+	if backend.getAttrs.Load() != gaDuring+1 {
+		t.Fatalf("GetAttr during in-flight WriteSegments did not bypass L1: delta=%d, want 1", backend.getAttrs.Load()-gaDuring)
+	}
+	if _, repopulated := cfs.meta.getAttr(attr.Ino, time.Now()); repopulated {
+		t.Fatal("GetAttr during in-flight WriteSegments must not repopulate L1 attrMap")
+	}
+	// 3. Cached ReadDir must return Attr == nil rather than stale Size=10.
+	dirEntries, err := cfs.ReadDir(ctx, inofs.RootIno)
+	if err != nil || len(dirEntries) != 1 || dirEntries[0].Attr != nil {
+		t.Fatalf("ReadDir during in-flight WriteSegments = (%+v, %v), want Attr=nil", dirEntries, err)
+	}
+
+	releaseWS()
+	if err := <-wsDone; err != nil {
+		t.Fatalf("WriteSegments: %v", err)
+	}
+	backend.onBeforeWriteSegments = nil
+
+	// After WriteSegments commits, attrMap is repopulated with Size=15 and write-through
+	// continuity preserved (0 backend GetAttr and 0 backend ReadAt).
+	gaAfter := backend.getAttrs.Load()
+	gotAfter, err := cfs.GetAttr(ctx, attr.Ino)
+	if err != nil || gotAfter.Size != 15 || backend.getAttrs.Load() != gaAfter {
+		t.Fatalf("post-WriteSegments GetAttr: got=(%+v, %v) backendDelta=%d, want Size=15 delta=0",
+			gotAfter, err, backend.getAttrs.Load()-gaAfter)
+	}
+	readsBefore := backend.readAts.Load()
+	buf := make([]byte, 32)
+	n, err := cfs.ReadAt(ctx, attr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "0123456789abcde" || backend.readAts.Load() != readsBefore {
+		t.Fatalf("post-WriteSegments write-through ReadAt: got=%q err=%v readDelta=%d",
+			string(buf[:n]), err, backend.readAts.Load()-readsBefore)
+	}
+
+	// Part 2: SetAttr(Size != nil) also invalidates attrMap BEFORE Inner.SetAttr runs.
+	saEntered := make(chan struct{})
+	saRelease := make(chan struct{})
+	var saOnce sync.Once
+	backend.onBeforeSetAttr = func(_ context.Context, _ uint64, req inofs.SetAttrRequest) {
+		if req.Size != nil {
+			saOnce.Do(func() {
+				close(saEntered)
+				<-saRelease
+			})
+		}
+	}
+	var releaseSAOnce sync.Once
+	releaseSA := func() { releaseSAOnce.Do(func() { close(saRelease) }) }
+	t.Cleanup(releaseSA)
+
+	newSz := int64(5)
+	saDone := make(chan error, 1)
+	go func() {
+		_, serr := cfs.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Size: &newSz})
+		saDone <- serr
+	}()
+	<-saEntered
+
+	if stale, ok := cfs.meta.getAttr(attr.Ino, time.Now()); ok {
+		t.Fatalf("attrMap still served stale attr %+v while SetAttr(Size) is in flight", stale)
+	}
+	gaDuringSA := backend.getAttrs.Load()
+	if _, err := cfs.GetAttr(ctx, attr.Ino); err != nil {
+		t.Fatalf("GetAttr during in-flight SetAttr(Size): %v", err)
+	}
+	if backend.getAttrs.Load() != gaDuringSA+1 {
+		t.Fatalf("GetAttr during in-flight SetAttr(Size) did not bypass L1: delta=%d, want 1", backend.getAttrs.Load()-gaDuringSA)
+	}
+
+	releaseSA()
+	if err := <-saDone; err != nil {
+		t.Fatalf("SetAttr(Size): %v", err)
+	}
+	backend.onBeforeSetAttr = nil
+
+	gaAfterSA := backend.getAttrs.Load()
+	gotAfterSA, err := cfs.GetAttr(ctx, attr.Ino)
+	if err != nil || gotAfterSA.Size != 5 || backend.getAttrs.Load() != gaAfterSA {
+		t.Fatalf("post-SetAttr(Size) GetAttr: got=(%+v, %v) backendDelta=%d, want Size=5 delta=0",
+			gotAfterSA, err, backend.getAttrs.Load()-gaAfterSA)
+	}
+	readsBeforeSA := backend.readAts.Load()
+	n, err = cfs.ReadAt(ctx, attr.Ino, 0, buf)
+	if err != nil || string(buf[:n]) != "01234" || backend.readAts.Load() != readsBeforeSA {
+		t.Fatalf("post-SetAttr(Size) write-through ReadAt: got=%q err=%v readDelta=%d",
+			string(buf[:n]), err, backend.readAts.Load()-readsBeforeSA)
+	}
+}
+
+func TestCacheUnrelatedSiblingRenameLoopDoesNotFailMkdirAndReadDirWithEAgain(t *testing.T) {
+	ctx := context.Background()
+	mem := inofs.NewMemFS()
+	c := New(mem, Config{
+		Exclusive:       true,
+		AttrTTL:         time.Hour,
+		EntryTTL:        time.Hour,
+		DirTTL:          time.Hour,
+		NegativeTTL:     time.Hour,
+		ReadaheadBlocks: -1,
+	})
+	c.dirRenameWaitTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { _ = c.Stop(ctx) })
+
+	siblingRoot, err := c.Mkdir(ctx, inofs.RootIno, "sibling", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir sibling: %v", err)
+	}
+	dAttr, err := c.Mkdir(ctx, siblingRoot.Ino, "dA", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir sibling/dA: %v", err)
+	}
+	_, dfh, err := c.Create(ctx, dAttr.Ino, "keep.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("Create sibling/dA/keep.txt: %v", err)
+	}
+	_ = dfh.Release(ctx)
+
+	otherRoot, err := c.Mkdir(ctx, inofs.RootIno, "other", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir other: %v", err)
+	}
+	workRoot, err := c.Mkdir(ctx, inofs.RootIno, "work", 0o755)
+	if err != nil {
+		t.Fatalf("Mkdir work: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	stopWorkers := func() { stopOnce.Do(func() { close(stop) }) }
+	t.Cleanup(stopWorkers)
+
+	var renameCount atomic.Int64
+	var workerErr atomic.Value
+	recordErr := func(err error) {
+		if err != nil {
+			workerErr.CompareAndSwap(nil, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	// Goroutine 1: tight continuous sibling directory rename loop dA <-> dB
+	// (mirrors pjdfstest rename/02.t + rename/09.t).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		src, dst := "dA", "dB"
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			// Re-lookup before rename just like FUSE kernel / POSIX does so src is warm.
+			if _, lerr := c.Lookup(ctx, siblingRoot.Ino, src); lerr != nil {
+				recordErr(fmt.Errorf("sibling Lookup(%s): %w", src, lerr))
+				return
+			}
+			if rerr := c.Rename(ctx, siblingRoot.Ino, src, siblingRoot.Ino, dst, 0); rerr != nil {
+				recordErr(fmt.Errorf("sibling Rename(%s->%s): %w", src, dst, rerr))
+				return
+			}
+			renameCount.Add(1)
+			src, dst = dst, src
+		}
+	}()
+
+	// Goroutine 2: concurrent file Create / WriteAt / SetAttr / Unlink in /other
+	// continuously advancing global cacheGen.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			name := fmt.Sprintf("f-%d", i%16)
+			fa, fh, cerr := c.Create(ctx, otherRoot.Ino, name, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if cerr != nil {
+				recordErr(fmt.Errorf("other Create(%s): %w", name, cerr))
+				return
+			}
+			if _, werr := fh.WriteAt(ctx, 0, []byte("payload")); werr != nil {
+				_ = fh.Release(ctx)
+				recordErr(fmt.Errorf("other WriteAt(%s): %w", name, werr))
+				return
+			}
+			_ = fh.Release(ctx)
+			mode := uint32(0o600)
+			if _, serr := c.SetAttr(ctx, fa.Ino, inofs.SetAttrRequest{Mode: &mode}); serr != nil {
+				recordErr(fmt.Errorf("other SetAttr(%s): %w", name, serr))
+				return
+			}
+			if uerr := c.Unlink(ctx, otherRoot.Ino, name); uerr != nil {
+				recordErr(fmt.Errorf("other Unlink(%s): %w", name, uerr))
+				return
+			}
+		}
+	}()
+
+	// Wait until sibling renames are actively spinning.
+	waitUntil(t, 2*time.Second, "sibling rename loop warmup", func() bool {
+		return renameCount.Load() >= 10
+	})
+
+	// Main worker: repeatedly build a 20-level deep directory tree via Mkdir,
+	// force uncached ReadDir + ReadDirPage on every level, verify dirParent stays
+	// intact for all 20 levels, then Rmdir bottom-up.
+	const (
+		rounds = 15
+		depth  = 20
+	)
+	for round := range rounds {
+		roundName := fmt.Sprintf("r-%d", round)
+		roundAttr, err := c.Mkdir(ctx, workRoot.Ino, roundName, 0o755)
+		if err != nil {
+			t.Fatalf("round %d Mkdir(%s): %v", round, roundName, err)
+		}
+
+		inos := make([]uint64, depth)
+		parents := make([]uint64, depth)
+		names := make([]string, depth)
+		curParent := roundAttr.Ino
+		for level := range depth {
+			name := fmt.Sprintf("n%02d", level+1)
+			dirAttr, merr := c.Mkdir(ctx, curParent, name, 0o755)
+			if merr != nil {
+				t.Fatalf("round %d level %d Mkdir(%s): %v", round, level, name, merr)
+			}
+			inos[level] = dirAttr.Ino
+			parents[level] = curParent
+			names[level] = name
+
+			// Force an uncached backend ReadDir and ReadDirPage to exercise the
+			// dir-rename overlap check on every single level!
+			c.meta.invalidateDirListingOnly(dirAttr.Ino)
+			if _, rerr := c.ReadDir(ctx, dirAttr.Ino); rerr != nil {
+				t.Fatalf("round %d level %d ReadDir(%s) failed (want 0 ErrAgain): %v", round, level, name, rerr)
+			}
+			c.meta.invalidateDirListingOnly(dirAttr.Ino)
+			if _, perr := c.ReadDirPage(ctx, dirAttr.Ino, "", 64); perr != nil {
+				t.Fatalf("round %d level %d ReadDirPage(%s) failed (want 0 ErrAgain): %v", round, level, name, perr)
+			}
+
+			curParent = dirAttr.Ino
+		}
+
+		// Verify dirParent remained intact for all 20 levels!
+		c.dirRenameMu.Lock()
+		for level := range depth {
+			gotP, ok := c.dirParent[inos[level]]
+			if !ok || gotP != parents[level] {
+				c.dirRenameMu.Unlock()
+				t.Fatalf("round %d level %d: dirParent[%d] = (%d, %v), want (%d, true)",
+					round, level, inos[level], gotP, ok, parents[level])
+			}
+		}
+		c.dirRenameMu.Unlock()
+
+		// Remove all 20 levels bottom-up with uncached ReadDir before each Rmdir.
+		for level := depth - 1; level >= 0; level-- {
+			c.meta.invalidateDirListingOnly(inos[level])
+			entries, rerr := c.ReadDir(ctx, inos[level])
+			if rerr != nil || len(entries) != 0 {
+				t.Fatalf("round %d level %d pre-Rmdir ReadDir = (%+v, %v), want empty", round, level, entries, rerr)
+			}
+			if rmerr := c.Rmdir(ctx, parents[level], names[level]); rmerr != nil {
+				t.Fatalf("round %d level %d Rmdir(%s): %v", round, level, names[level], rmerr)
+			}
+		}
+		if rmerr := c.Rmdir(ctx, workRoot.Ino, roundName); rmerr != nil {
+			t.Fatalf("round %d Rmdir(%s): %v", round, roundName, rmerr)
+		}
+	}
+
+	// Ensure sibling loop ran hundreds of times and never evicted dirRenameRecent.
+	waitUntil(t, 2*time.Second, "sibling rename loop >= 300 iterations", func() bool {
+		return renameCount.Load() >= 300
+	})
+	stopWorkers()
+	wg.Wait()
+
+	if err, _ := workerErr.Load().(error); err != nil {
+		t.Fatalf("background worker failed: %v", err)
+	}
+	c.dirRenameMu.Lock()
+	evicted := c.dirRenameEvictedSeq
+	recentLen := len(c.dirRenameRecent)
+	c.dirRenameMu.Unlock()
+	if evicted != 0 {
+		t.Fatalf("dirRenameEvictedSeq = %d after %d sibling renames (recentLen=%d), want 0",
+			evicted, renameCount.Load(), recentLen)
+	}
 }
