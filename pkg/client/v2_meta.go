@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -1280,9 +1281,10 @@ func (c *Client) V2MetaReadPlan(ctx context.Context, req V2MetaReadPlanRequest) 
 
 type publishedBatchWire struct {
 	V2MetaResponseMeta
-	demand  bool
-	driveID string
-	Items   []struct {
+	demand   bool
+	explicit bool
+	driveID  string
+	Items    []struct {
 		V2MetaBatchItem
 		Revision *int64             `json:"revision"`
 		Data     *string            `json:"inline_data_base64"`
@@ -1325,10 +1327,14 @@ func decodePublishedReply(resp *http.Response, dst any, driveID string, demand b
 // V2MetaPublishedBatchRead uses the same endpoint and retry budget for
 // proactive and on-demand reads. Only demand limits the encoded body.
 func (c *Client) V2MetaPublishedBatchRead(ctx context.Context, req V2MetaBatchReadRequest, demand bool) (*V2MetaBatchReadResponse, error) {
+	return c.publishedBatchRead(ctx, req, publishedBatchWire{demand: demand})
+}
+
+func (c *Client) publishedBatchRead(ctx context.Context, req V2MetaBatchReadRequest, wire publishedBatchWire) (*V2MetaBatchReadResponse, error) {
 	if req.View.Kind != V2MetaViewPublished || req.View.DriveID == "" {
 		return nil, publishedProtocolError("expected published batch view")
 	}
-	wire := publishedBatchWire{demand: demand, driveID: req.View.DriveID}
+	wire.driveID = req.View.DriveID
 	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/batch-read", req, &wire, true); err != nil {
 		return nil, err
 	}
@@ -1339,6 +1345,10 @@ func (c *Client) V2MetaPublishedBatchRead(ctx context.Context, req V2MetaBatchRe
 	for i, w := range wire.Items {
 		if w.Revision == nil || *w.Revision < 0 || w.Data == nil || w.NodeID == "" || w.Status == "" {
 			return nil, publishedProtocolError("incomplete published batch item")
+		}
+		// Only the explicit API historically accepted the ID on the item alone.
+		if wire.explicit && w.Attr != nil && w.Attr.NodeID == "" && slices.Contains(req.NodeIDs, w.NodeID) {
+			w.Attr.NodeID = w.NodeID
 		}
 		a, err := w.Attr.checked()
 		if err != nil {
@@ -1356,7 +1366,7 @@ func (c *Client) V2MetaBatchRead(ctx context.Context, req V2MetaBatchReadRequest
 		req.NodeIDs = []string{}
 	}
 	if req.View.Kind == V2MetaViewPublished {
-		return c.V2MetaPublishedBatchRead(ctx, req, false)
+		return c.publishedBatchRead(ctx, req, publishedBatchWire{explicit: true})
 	}
 	var resp V2MetaBatchReadResponse
 	if err := c.doV2Meta(ctx, http.MethodPost, "/v2/meta/batch-read", req, &resp, true); err != nil {

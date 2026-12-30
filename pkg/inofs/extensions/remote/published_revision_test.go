@@ -207,7 +207,7 @@ func TestPublishedFirstPlan(t *testing.T) {
 }
 
 func TestPublishedExplicitLiveRevision(t *testing.T) {
-	for _, mode := range []string{"attr", "no-attr"} {
+	for _, mode := range []string{"attr", "no-attr", "outer-id"} {
 		for _, body := range []string{"live", "wrong-size", "late"} {
 			t.Run(mode+"/"+body, func(t *testing.T) {
 				s, fs, files := strictBatchFixture(t, client.V2MetaCapabilities{}, 4, 4)
@@ -219,8 +219,11 @@ func TestPublishedExplicitLiveRevision(t *testing.T) {
 				if body == "late" {
 					items[1].Revision, items[1].Attr.Revision = 6, 6
 				}
-				if mode == "no-attr" {
+				switch mode {
+				case "no-attr":
 					items[1].Attr = nil
+				case "outer-id":
+					items[1].Attr.NodeID = ""
 				}
 				s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
 					switch r.URL.Path {
@@ -338,5 +341,94 @@ func TestPublishedClassicPlanCoverage(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPublishedCurrentClassicCoverage(t *testing.T) {
+	for _, mode := range []string{"cached", "direct"} {
+		for _, stage := range []string{"first", "continuation"} {
+			t.Run(mode+"/"+stage, func(t *testing.T) {
+				const content = "abcdefghijkl"
+				s, fs, files := strictBatchFixture(t, client.V2MetaCapabilities{}, int64(len(content)))
+				if mode == "direct" {
+					fs.readPlans = nil
+				}
+				file := files[0]
+				var repaired atomic.Bool
+				s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path == "/object" {
+						_, _ = w.Write([]byte(content))
+						return true
+					}
+					if r.URL.Path != "/v2/meta/read-plan" {
+						return false
+					}
+					var req client.V2MetaReadPlanRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						return false
+					}
+					attr := publishedTestAttr(file.NodeID, client.V2MetaKindFile, file.Revision, file.Size, 0644)
+					attr.StorageType = "s3"
+					plan := client.V2MetaReadPlanResponse{Attr: attr}
+					start, end := req.Offset, file.Size
+					if stage == "continuation" && start == 0 {
+						end, plan.NextOffset = 4, 4
+					} else if !repaired.Load() {
+						start = 8
+					}
+					plan.Extents = []client.V2MetaReadExtent{{URL: s.srv.URL + "/object", FileOffset: start, ObjectOffset: start, Length: end - start}}
+					s.writeReply(w, okPublishedReply(plan))
+					return true
+				})
+				buf := bytes.Repeat([]byte{'?'}, len(content))
+				if n, err := fs.ReadAt(t.Context(), file.Ino, 0, buf); n != 0 || !errors.Is(err, inofs.ErrConflictRevision) {
+					t.Errorf("incomplete segment n=%d err=%v data=%q", n, err, buf)
+				}
+				repaired.Store(true)
+				if n, err := fs.ReadAt(t.Context(), file.Ino, 0, buf); err != nil || n != len(content) || string(buf) != content {
+					t.Fatalf("repaired read n=%d err=%v data=%q", n, err, buf)
+				}
+			})
+		}
+	}
+}
+
+func TestPublishedBatchOuterNodeID(t *testing.T) {
+	s, fs, files := strictBatchFixture(t, client.V2MetaCapabilities{}, 4)
+	file := files[0]
+	item := strictBatchOK(file.NodeID, "fresh")
+	item.Revision, item.Attr.Revision = 7, 7
+	setReply := func(item client.V2MetaBatchItem) {
+		raw, err := json.Marshal(client.V2MetaBatchReadResponse{Items: []client.V2MetaBatchItem{item}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw = bytes.Replace(raw, []byte(`"node_id":"",`), nil, 1)
+		s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+			s.writeReply(w, okPublishedReply(json.RawMessage(raw)))
+			return true
+		})
+	}
+	item.Attr.NodeID = "different"
+	setReply(item)
+	if got, err := fs.BatchRead(t.Context(), []uint64{file.Ino}); !errors.Is(err, syscall.EIO) || len(got) != 0 {
+		t.Fatalf("mismatched ID accepted: %v %v", got, err)
+	}
+	item.Attr.NodeID = ""
+	setReply(item)
+	for _, demand := range []bool{false, true} {
+		err := fs.PublishedBatchRead(t.Context(), files, demand, func([]inofs.PublishedResult) {
+			t.Error("strict batch delivered incomplete attributes")
+		})
+		if !errors.Is(err, syscall.EIO) {
+			t.Fatalf("strict demand=%t err=%v", demand, err)
+		}
+	}
+	got, err := fs.BatchRead(t.Context(), []uint64{file.Ino})
+	if err != nil || string(got[file.Ino]) != "fresh" {
+		t.Fatalf("explicit result=%q err=%v", got[file.Ino], err)
+	}
+	if id, a, ok := fs.PublishedSnapshot(file.Ino); !ok || id != file.NodeID || a.Revision != 7 || a.Size != 5 {
+		t.Fatalf("explicit refresh id=%s attr=%+v", id, a)
 	}
 }
