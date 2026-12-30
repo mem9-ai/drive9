@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
 
 // prepareMainBootstrap runs once in the worker before the switch journal
@@ -68,5 +69,5 @@ func warmLegacyMount(ctx context.Context, cl *client.Client) error {
 }
 
 func migratedMountError() error {
-	return ExitStartupPermanentErr("tenant migration is complete (migrated), mount the target region instead", nil)
+	return ExitStartupPermanentErr("", mountstate.ErrTenantMigrated)
 }

@@ -4,9 +4,12 @@ package mountsupervisor
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -584,5 +587,57 @@ func TestNewSupervisorAdoptsWorkerWrittenPidfile(t *testing.T) {
 	}
 	if !processAlive(pid, creation) {
 		t.Fatal("adoption must not stop the live worker")
+	}
+}
+
+func TestAdoptMigratedSourcePreservesLiveWorker(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, _ := startStandInWorker(t)
+	writePriorSupervisorState(t, mp, pid, creation)
+	var checks atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checks.Add(1)
+		if r.URL.Path != "/v1/status" || r.Header.Get("Authorization") != "Bearer test-mount" {
+			t.Error("expected fresh status with the matched worker credential")
+		}
+		_, _ = w.Write([]byte(`{"status":"read_only","migration_state":"migrated"}`))
+	}))
+	defer srv.Close()
+	ps, _, err := mountstate.ReadProcessState(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps.Server, ps.APIKey, ps.CredentialKind = srv.URL, "test-mount", mountstate.CredentialKindAPIKey
+	if _, err := mountstate.WriteProcessState(mp, ps); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	s, err := newSupervisor(Config{
+		MountPoint: mp, WorkerArgs: []string{"mount", "--foreground", mp},
+		Server: srv.URL, Env: []string{"DRIVE9_API_KEY=test-mount"}, ReadyNotify: ready,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.unlock()
+	probes := 0
+	s.probeReady = func(string) error { probes++; return nil }
+	var exit *SupervisorExitError
+	if err := s.loop(); !errors.As(err, &exit) || exit.Code != mountstate.ExitTenantMigrated ||
+		!strings.Contains(err.Error(), "mount the target region instead") {
+		t.Fatalf("adoption error = %v", err)
+	}
+	select {
+	case <-ready:
+		t.Fatal("published readiness for a migrated source")
+	default:
+	}
+	st, _, err := mountstate.ReadSupervisorState(mp)
+	if err != nil || st.State != mountstate.SupervisorStateFailed || st.LastExitCode != mountstate.ExitTenantMigrated ||
+		st.WorkerPID != pid || st.WorkerCreation != creation || !processAlive(pid, creation) || mountstate.StopTokenPresent(mp) {
+		t.Fatalf("expected failed adoption preserving live worker, got %+v, %v", st, err)
+	}
+	if probes != 1 || checks.Load() != 1 {
+		t.Errorf("probes = %d, status requests = %d, want one each", probes, checks.Load())
 	}
 }

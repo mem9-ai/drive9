@@ -539,12 +539,23 @@ func ensureAdoptSupervisor(mp string, snap mountsupervisor.StatusSnapshot) error
 			// Child has inherited the fd; parent may close.
 			_ = logFile.Close()
 		}
-		// Detach: do not wait. Poll until status shows a live supervisor
-		// by PID+creation identity (same contract as ensure decision).
+		// Local health alone can be true while adoption is still checking
+		// migration. Wait for this supervisor to publish running or exit.
+		waitCh := make(chan error, 1)
+		go func() { waitCh <- cmd.Wait() }()
 		deadline := time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) {
+			select {
+			case err := <-waitCh:
+				if mountChildMigrated(err) {
+					return fmt.Errorf("drive9 mount ensure: %w", mountstate.ErrTenantMigrated)
+				}
+				return fmt.Errorf("drive9 mount ensure: adopt supervisor exited before ready (log: %s)", logPath)
+			default:
+			}
 			s2 := mountsupervisor.CollectStatus(mp)
-			if mountsupervisor.SupervisorIdentityAlive(s2) && s2.Healthy {
+			if s2.SupervisorPID == cmd.Process.Pid && s2.State == mountstate.SupervisorStateRunning &&
+				mountsupervisor.SupervisorIdentityAlive(s2) && s2.Healthy {
 				fmt.Fprintf(os.Stderr, "drive9: mount ensure: adopted orphan worker pid=%d under supervisor pid=%d\n",
 					snap.WorkerPID, s2.SupervisorPID)
 				return nil

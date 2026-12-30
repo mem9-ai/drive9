@@ -2,11 +2,18 @@ package mountstate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 )
+
+// ExitTenantMigrated carries a confirmed source migration across both
+// worker and supervisor process boundaries before readiness.
+const ExitTenantMigrated = 9
+
+var ErrTenantMigrated = errors.New("tenant migration is complete (migrated), mount the target region instead")
 
 // ExitReason records why a mount worker last exited.
 type ExitReason struct {

@@ -941,6 +941,11 @@ func mountWithConfig(cfg MountConfig) error {
 
 	mv, err := prepareMountView(context.Background(), cfg, baseClient, actorID)
 	if err != nil {
+		// Keep the foreground permanent-failure contract. A parent process
+		// needs to distinguish migration from retryable startup failures.
+		if (cfg.Supervised || readyPipe != nil) && errors.Is(err, mountstate.ErrTenantMigrated) {
+			return newMountExit(mountstate.ExitTenantMigrated, ExitReasonTenantMigrated, "", mountstate.ErrTenantMigrated)
+		}
 		return err
 	}
 	defer func() { _ = mv.close(context.Background()) }()

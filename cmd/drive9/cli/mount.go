@@ -771,8 +771,8 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 
 	autoUnpack := overlayProfile && len(effectivePackPaths) > 0 && !*noAutoUnpack
 	// The root FUSE worker checks migration as part of bootstrap (or its
-	// legacy status warm-up) before opening the switch journal. Launchers
-	// never need a connection for this path.
+	// legacy status warm-up) before opening the switch journal. A supervisor
+	// adopting a live worker checks fresh status before publishing readiness.
 	bootstrapMain := resolved == MountModeFUSE && runtime.GOOS != "windows" && *exclusive &&
 		tokenVal == "" && layerRef == "" && remoteRoot == "/" && !autoUnpack &&
 		len(unpackArchives) == 0 && publishedTools == nil && len(parseExtensionsFlag(*extensions)) == 0
@@ -1336,6 +1336,11 @@ func applyScrubbedMountEnv(scrubbed []string) {
 	}
 }
 
+func mountChildMigrated(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == mountstate.ExitTenantMigrated
+}
+
 func waitForSupervisedMountReady(mountPoint string, child *os.Process, waitCh <-chan error, logPath string, timeout time.Duration, ready <-chan int) error {
 	pipeEnabled := ready != nil
 	var announced int
@@ -1347,6 +1352,9 @@ func waitForSupervisedMountReady(mountPoint string, child *os.Process, waitCh <-
 	for {
 		select {
 		case err := <-waitCh:
+			if mountChildMigrated(err) {
+				return fmt.Errorf("drive9 mount: %w", mountstate.ErrTenantMigrated)
+			}
 			if err != nil {
 				return fmt.Errorf("drive9 mount: supervised mount exited before becoming ready: %w (log: %s)", err, logPath)
 			}
@@ -1757,6 +1765,9 @@ func waitForBackgroundMountReadyWithDeps(mountPoint string, pid int, waitCh <-ch
 	for {
 		select {
 		case err := <-waitCh:
+			if mountChildMigrated(err) {
+				return fmt.Errorf("drive9 mount: %w", mountstate.ErrTenantMigrated)
+			}
 			if err != nil {
 				return fmt.Errorf("drive9 mount: background mount exited before becoming ready: %w (log: %s)", err, logPath)
 			}
@@ -3159,28 +3170,9 @@ func parseExtensionsFlag(v string) []string {
 	return out
 }
 
-// refuseMigratedSourceMount closes the source-region mount path once the
-// controller has recorded the first target write. The check is best-effort for
-// old servers or transient status failures: the mount itself still enforces
-// auth and the read-only fence. A confirmed migrated state is terminal.
 func refuseMigratedSourceMount(ctx context.Context, server, apiKey, token string) error {
-	if strings.TrimSpace(server) == "" {
-		return nil
-	}
-	var c *client.Client
-	if strings.TrimSpace(token) != "" {
-		c = client.NewWithToken(server, token)
-	} else {
-		c = client.New(server, apiKey)
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	state, err := c.GetMigrationState(callCtx)
-	if err != nil {
-		return nil
-	}
-	if state == "migrated" {
-		return fmt.Errorf("drive9 mount: tenant migration is complete (migrated); the source region is no longer mountable, mount the target region instead")
+	if client.MountSourceMigrated(ctx, server, apiKey, token) {
+		return fmt.Errorf("drive9 mount: %w", mountstate.ErrTenantMigrated)
 	}
 	return nil
 }

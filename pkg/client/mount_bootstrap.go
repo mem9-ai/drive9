@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
@@ -25,6 +26,25 @@ type MountBootstrap struct {
 	Root           V2MetaAttr                  `json:"root"`
 	Page           *V2MetaReadDirResponse      `json:"page"`
 	GitIndexAbsent bool                        `json:"git_index_absent"`
+}
+
+// MountSourceMigrated checks fresh status when no worker bootstrap will
+// run. Old servers and transient errors retain the best-effort behavior of
+// the legacy mount preflight. Only confirmed migration is terminal.
+func MountSourceMigrated(ctx context.Context, server, apiKey, token string) bool {
+	if strings.TrimSpace(server) == "" {
+		return false
+	}
+	var c *Client
+	if strings.TrimSpace(token) != "" {
+		c = NewWithToken(server, token)
+	} else {
+		c = New(server, apiKey)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	state, err := c.GetMigrationState(callCtx)
+	return err == nil && state == "migrated"
 }
 
 // WarmMountStatus uses one fresh status for the legacy migration check and

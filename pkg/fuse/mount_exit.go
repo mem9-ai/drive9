@@ -37,6 +37,7 @@ const (
 	// when the shutdown drain could not commit everything it held.
 	ExitReasonDrainFailed    MountExitReason = "drain_failed"
 	ExitReasonLayerLeaseBusy MountExitReason = "layer_lease_busy"
+	ExitReasonTenantMigrated MountExitReason = "tenant_migrated"
 )
 
 // MountExitError is a typed mount failure that carries a process exit code
