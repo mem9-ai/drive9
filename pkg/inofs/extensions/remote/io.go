@@ -140,6 +140,29 @@ type readPlanSegment struct {
 	extents       []client.V2MetaReadExtent
 }
 
+// Classic plans must cover the promised range up to EOF or NextOffset.
+// Explicit holes count as coverage. Only sparse layouts allow implicit gaps.
+func (s *readPlanSegment) coversRange() bool {
+	inline := int64(len(s.inlineData))
+	if inline > s.fileSize {
+		return false
+	}
+	if isExtentLayout(s.storageType, s.contentLayout) || inline >= s.coveredEnd-s.baseOffset {
+		return true
+	}
+	pos := s.baseOffset + inline
+	for _, ext := range s.extents {
+		if ext.FileOffset < 0 || ext.FileOffset > pos {
+			return false
+		}
+		if ext.Length >= s.coveredEnd-ext.FileOffset {
+			return true
+		}
+		pos = max(pos, ext.FileOffset+ext.Length)
+	}
+	return false
+}
+
 // A cached plan can outlive the node version that admitted it.
 func (f *FS) checkPublishedPlan(ino uint64, id string, rev, size int64) error {
 	m, ok := f.nodes.metaOf(ino)
@@ -171,7 +194,7 @@ func (f *FS) observeReadPlan(ino uint64, nodeID string, plan *client.V2MetaReadP
 		if err != nil {
 			return err
 		}
-		if size := int64(len(seg.inlineData)); size > a.Size || (len(seg.extents) == 0 && !isExtentLayout(seg.storageType, seg.contentLayout) && size < seg.coveredEnd-off) {
+		if !seg.coversRange() {
 			return inofs.ErrConflictRevision
 		}
 		if updated, prior, ok := f.nodes.updateExistingV2Attr(ino, a); ok && updated.Revision > prior.Revision {

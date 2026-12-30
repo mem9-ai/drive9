@@ -468,28 +468,28 @@ func (t *nodeTable) takeDentryHint(parentIno uint64, name string) (uint64, bool)
 	return ino, ok
 }
 
-func (t *nodeTable) updateRevision(ino uint64, revision, size int64) bool {
+func (t *nodeTable) updateRevision(ino uint64, revision, size int64) (accepted, advanced bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	entry, ok := t.byIno[ino]
 	if !ok {
-		return false
+		return false, false
 	}
 	if revision > 0 && entry.revision > revision {
-		return false
+		return false, false
 	}
 	if t.published && revision > 0 && entry.revision == revision && size >= 0 && entry.size != size {
-		return false
+		return false, false
 	}
-	advanced := revision > entry.revision
+	advanced = revision > entry.revision
 	if advanced {
 		entry.revision = revision
 	}
 	if size >= 0 {
 		entry.size = size
 	}
-	return advanced
+	return true, advanced
 }
 
 // updateExistingV2Attr refreshes metadata/revision for an already-tracked
@@ -509,8 +509,10 @@ func (t *nodeTable) updateExistingV2Attr(ino uint64, attr client.V2MetaAttr) (in
 		return inofs.Attr{}, inofs.Attr{}, false
 	}
 	// A concurrent refresh may have established this revision after batch validation.
-	if t.published && attr.Revision > 0 && entry.revision == attr.Revision && entry.size != attr.Size {
-		return inofs.Attr{}, inofs.Attr{}, false
+	if t.published && attr.Revision > 0 {
+		if entry.revision > attr.Revision || (entry.revision == attr.Revision && entry.size != attr.Size) {
+			return inofs.Attr{}, inofs.Attr{}, false
+		}
 	}
 	prior := t.toInofsAttr(entry)
 	t.observeLocked(entry, attr, false)

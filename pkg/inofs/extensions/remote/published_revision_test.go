@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/inofs"
@@ -202,5 +203,140 @@ func TestPublishedFirstPlan(t *testing.T) {
 				t.Fatalf("valid newer plan: %d %v %q", n, err, buf)
 			}
 		})
+	}
+}
+
+func TestPublishedExplicitLiveRevision(t *testing.T) {
+	for _, mode := range []string{"attr", "no-attr"} {
+		for _, body := range []string{"live", "wrong-size", "late"} {
+			t.Run(mode+"/"+body, func(t *testing.T) {
+				s, fs, files := strictBatchFixture(t, client.V2MetaCapabilities{}, 4, 4)
+				first, second := files[0], files[1]
+				items := []client.V2MetaBatchItem{strictBatchOK(first.NodeID, "good"), strictBatchOK(second.NodeID, body)}
+				for i := range items {
+					items[i].Revision, items[i].Attr.Revision = 7, 7
+				}
+				if body == "late" {
+					items[1].Revision, items[1].Attr.Revision = 6, 6
+				}
+				if mode == "no-attr" {
+					items[1].Attr = nil
+				}
+				s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+					switch r.URL.Path {
+					case "/v2/meta/batch-read":
+						s.writeReply(w, okPublishedReply(client.V2MetaBatchReadResponse{Items: items}))
+					case "/v2/meta/read-plan":
+						a := publishedTestAttr(second.NodeID, client.V2MetaKindFile, 7, 4, 0644)
+						s.writeReply(w, okPublishedReply(client.V2MetaReadPlanResponse{Attr: a, InlineDataBase64: base64.StdEncoding.EncodeToString([]byte("live"))}))
+					default:
+						return false
+					}
+					return true
+				})
+				// The first notification lands after preflight but before the second item is applied.
+				fs.cfg.OnPublishedRevision = func(a inofs.Attr) {
+					if a.Ino == first.Ino {
+						buf := make([]byte, 4)
+						if n, err := fs.ReadAt(t.Context(), second.Ino, 0, buf); err != nil || n != 4 || string(buf) != "live" {
+							t.Fatalf("refresh n=%d err=%v data=%q", n, err, buf)
+						}
+					}
+				}
+				var reported uint64
+				fs.cfg.OnRemoteOp = func(_ string, _ error, _ time.Duration, n uint64) { reported = n }
+				got, err := fs.BatchRead(t.Context(), []uint64{first.Ino, second.Ino})
+				if err != nil || string(got[first.Ino]) != "good" {
+					t.Fatal("lost valid first item", err)
+				}
+				if _, a, ok := fs.PublishedSnapshot(second.Ino); !ok || a.Revision != 7 || a.Size != 4 {
+					t.Fatalf("wrong live snapshot %+v", a)
+				}
+				data, delivered := got[second.Ino]
+				if body == "live" {
+					if string(data) != body || reported != 8 {
+						t.Fatalf("same revision data=%q bytes=%d", data, reported)
+					}
+				} else if delivered || reported != 4 {
+					t.Fatalf("rejected item delivered=%v data=%q bytes=%d", delivered, data, reported)
+				}
+			})
+		}
+	}
+}
+
+func TestPublishedClassicPlanCoverage(t *testing.T) {
+	for _, mode := range []string{"cached", "direct"} {
+		for _, scenario := range []string{"truncated", "gap", "complete", "continued", "inline-prefix", "hole", "sparse"} {
+			t.Run(mode+"/"+scenario, func(t *testing.T) {
+				s, fs, files := strictBatchFixture(t, client.V2MetaCapabilities{}, 4)
+				if mode == "direct" {
+					fs.readPlans = nil
+				}
+				f := files[0]
+				const content = "abcdefgh"
+				var downloads atomic.Int32
+				s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path == "/object" {
+						downloads.Add(1)
+						_, _ = w.Write([]byte(content))
+						return true
+					}
+					if r.URL.Path != "/v2/meta/read-plan" {
+						return false
+					}
+					var req client.V2MetaReadPlanRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						return false
+					}
+					a := publishedTestAttr(f.NodeID, client.V2MetaKindFile, 7, 8, 0644)
+					a.StorageType = "s3"
+					left := client.V2MetaReadExtent{URL: s.srv.URL + "/object", Length: 4}
+					right := client.V2MetaReadExtent{URL: left.URL, FileOffset: 4, ObjectOffset: 4, Length: 4}
+					plan := client.V2MetaReadPlanResponse{Attr: a, Extents: []client.V2MetaReadExtent{left}}
+					switch scenario {
+					case "complete":
+						plan.Extents = []client.V2MetaReadExtent{right, left}
+					case "gap":
+						plan.Extents[0].Length = 3
+						plan.Extents = append(plan.Extents, right)
+					case "inline-prefix":
+						plan.InlineDataBase64 = base64.StdEncoding.EncodeToString([]byte(content[:4]))
+						plan.Extents[0] = right
+					case "continued":
+						if req.Offset == 0 {
+							plan.NextOffset = 4
+						} else {
+							plan.Extents[0] = right
+						}
+					case "hole":
+						plan.Extents = append(plan.Extents, client.V2MetaReadExtent{FileOffset: 4, Length: 4, IsHole: true})
+					case "sparse":
+						plan.Attr.StorageType, plan.Attr.ContentLayout = "extent", "extent"
+					}
+					s.writeReply(w, okPublishedReply(plan))
+					return true
+				})
+				buf := bytes.Repeat([]byte{'?'}, 8)
+				n, err := fs.ReadAt(t.Context(), f.Ino, 0, buf)
+				_, live, ok := fs.PublishedSnapshot(f.Ino)
+				if scenario == "truncated" || scenario == "gap" {
+					if _, cached := fs.readPlans.get(f.Ino, 0); cached {
+						t.Error("incomplete plan was cached")
+					}
+					if n != 0 || !errors.Is(err, inofs.ErrConflictRevision) || !ok || live.Revision != 2 || live.Size != 4 || downloads.Load() != 0 {
+						t.Fatalf("n=%d err=%v data=%q rev=%d size=%d downloads=%d", n, err, buf, live.Revision, live.Size, downloads.Load())
+					}
+					return
+				}
+				want := content
+				if scenario == "hole" || scenario == "sparse" {
+					want = "abcd\x00\x00\x00\x00"
+				}
+				if err != nil || n != len(want) || string(buf) != want || !ok || live.Revision != 7 {
+					t.Fatalf("n=%d err=%v data=%q rev=%d", n, err, buf, live.Revision)
+				}
+			})
+		}
 	}
 }

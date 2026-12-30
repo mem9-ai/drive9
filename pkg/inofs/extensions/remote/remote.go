@@ -1705,33 +1705,39 @@ func (f *FS) acceptPublishedBatch(resp *client.V2MetaBatchReadResponse, byID map
 		if !ok {
 			continue
 		}
+		ino := files[index].Ino
 		if item.Attr != nil {
 			attr := *item.Attr
 			if attr.Revision == 0 && item.Revision > 0 {
 				attr.Revision = item.Revision
 			}
-			if updated, prior, ok := f.nodes.updateExistingV2Attr(files[index].Ino, attr); ok {
-				f.observeRevision(updated, prior.Revision)
-				if notify := f.cfg.OnPublishedRevision; notify != nil && (updated.Revision != prior.Revision || updated.Mode != prior.Mode) {
-					notify(updated)
-				}
+			updated, prior, accepted := f.nodes.updateExistingV2Attr(ino, attr)
+			if !accepted {
+				continue
+			}
+			f.observeRevision(updated, prior.Revision)
+			if notify := f.cfg.OnPublishedRevision; notify != nil && (updated.Revision != prior.Revision || updated.Mode != prior.Mode) {
+				notify(updated)
 			}
 		}
 		if item.Status != client.V2MetaBatchStatusOK {
 			continue
 		}
-		ino := files[index].Ino
 		data := decoded[i]
-		out[ino] = data
-		totalBytes += uint64(len(data))
 		if item.Attr == nil && item.Revision > 0 {
+			accepted, advanced := f.nodes.updateRevision(ino, item.Revision, int64(len(data)))
+			if !accepted {
+				continue
+			}
 			f.invalidateReadPlansOlderThan(ino, item.Revision)
-			if f.nodes.updateRevision(ino, item.Revision, int64(len(data))) && f.cfg.OnPublishedRevision != nil {
+			if advanced && f.cfg.OnPublishedRevision != nil {
 				if a, ok := f.nodes.attrOf(ino); ok {
 					f.cfg.OnPublishedRevision(a)
 				}
 			}
 		}
+		out[ino] = data
+		totalBytes += uint64(len(data))
 	}
 
 	return totalBytes, nil
