@@ -2468,6 +2468,10 @@ func TestV2FullStackAppendNeverRegressesSizeUnderConcurrentGetAttrAndReadDirPlus
 					recordErr("worker %d Write iter %d: (%d, %v)", worker, i, n, st)
 					return
 				}
+				expected.Write(line)
+				files[worker].mu.Lock()
+				files[worker].committed = uint64(expected.Len())
+				files[worker].mu.Unlock()
 				if st := a.Fsync(nil, &gofuse.FsyncIn{
 					InHeader: gofuse.InHeader{NodeId: ino},
 					Fh:       fh,
@@ -2475,10 +2479,6 @@ func TestV2FullStackAppendNeverRegressesSizeUnderConcurrentGetAttrAndReadDirPlus
 					recordErr("worker %d Fsync iter %d: %v", worker, i, st)
 					return
 				}
-				expected.Write(line)
-				files[worker].mu.Lock()
-				files[worker].committed = uint64(expected.Len())
-				files[worker].mu.Unlock()
 				a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: ino}, Fh: fh})
 			}
 

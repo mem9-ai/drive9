@@ -1579,11 +1579,13 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*bl
 	startGen := c.cacheGen.Load()
 	now := time.Now()
 	writeActive := c.isWriteActive(ino)
-	knownRev := c.meta.maxRev(ino)
+	staleCheckRev := c.meta.maxRev(ino)
+	var liveAttrRev int64
 	var knownSize int64
 	if attr, ok := c.meta.getAttr(ino, now); ok {
-		if attr.Revision > knownRev {
-			knownRev = attr.Revision
+		liveAttrRev = attr.Revision
+		if attr.Revision > staleCheckRev {
+			staleCheckRev = attr.Revision
 		}
 		if !writeActive && !attr.Virtual {
 			knownSize = attr.Size
@@ -1592,7 +1594,7 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*bl
 
 	// Re-check L1 after claiming singleflight leadership in case a sibling
 	// populated the block just before we acquired inflightMu.
-	if buf, hit, stale := c.data.getRef(ino, blockIdx, knownRev, now); hit {
+	if buf, hit, stale := c.data.getRef(ino, blockIdx, staleCheckRev, now); hit {
 		if !writeActive {
 			return buf, nil
 		}
@@ -1601,11 +1603,14 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*bl
 		c.data.invalidateInode(ino)
 	}
 
-	// Check L2 disk cache if revision is known and no write is active on ino.
-	if !writeActive && knownRev > 0 && c.data.disk != nil {
+	// Check L2 disk cache only when a live (non-expired) cached attribute
+	// authorizes the revision and no write is active on ino. Historical
+	// inoMaxRev survives TTL expiry and must only reject stale L1 blocks,
+	// never authorize L2 reads or label newly fetched bytes.
+	if !writeActive && liveAttrRev > 0 && c.data.disk != nil {
 		if diskKey, ok := c.data.disk.resolveKey(ino); ok {
-			if diskBuf, hit := c.data.disk.getBuf(c.data.pool, ino, diskKey, knownRev, blockIdx); hit {
-				c.data.putBufL1IfEpoch(ino, blockIdx, knownRev, knownSize, diskBuf, time.Now(), &c.cacheGen, startGen, key.inoGen, key.resetGen)
+			if diskBuf, hit := c.data.disk.getBuf(c.data.pool, ino, diskKey, liveAttrRev, blockIdx); hit {
+				c.data.putBufL1IfEpoch(ino, blockIdx, liveAttrRev, knownSize, diskBuf, time.Now(), &c.cacheGen, startGen, key.inoGen, key.resetGen)
 				return diskBuf, nil
 			}
 		}
@@ -1639,12 +1644,12 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*bl
 	}
 
 	if !writeActive && !c.isWriteActive(ino) {
-		rev := knownRev
+		rev := liveAttrRev
 		size := knownSize
 		revMoved := false
 		if attr, ok := c.meta.getAttr(ino, time.Now()); ok {
 			if attr.Revision > 0 {
-				if rev > 0 && attr.Revision > rev {
+				if (rev > 0 && attr.Revision > rev) || (staleCheckRev > 0 && attr.Revision > staleCheckRev) {
 					revMoved = true
 				} else {
 					rev = attr.Revision
@@ -1655,7 +1660,8 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*bl
 			}
 		}
 		if !revMoved {
-			if maxRev := c.meta.maxRev(ino); maxRev > 0 && rev > 0 && maxRev > rev {
+			if maxRev := c.meta.maxRev(ino); maxRev > 0 &&
+				((rev > 0 && maxRev > rev) || (staleCheckRev > 0 && maxRev > staleCheckRev)) {
 				revMoved = true
 			}
 		}

@@ -4774,3 +4774,127 @@ func TestCacheReadAtWriteStartingAfterFirstBlockAcquiredNeverMixesVersions(t *te
 		}
 	})
 }
+
+func TestCacheExpiredAttrMaxRevDoesNotAuthorizeStaleL2OrMislabelFetch(t *testing.T) {
+	const blockSize = 4096
+	ctx := context.Background()
+
+	mem := inofs.NewMemFS()
+	diskDir := t.TempDir()
+	// Short TTLs with Exclusive=false and Events disabled (simulated dropped event).
+	c := New(mem, Config{
+		Exclusive:               false,
+		AttrTTL:                 40 * time.Millisecond,
+		EntryTTL:                40 * time.Millisecond,
+		DirTTL:                  40 * time.Millisecond,
+		DataTTL:                 40 * time.Millisecond,
+		BlockSize:               blockSize,
+		MaxDataBytes:            4 * 1024 * 1024,
+		DiskCacheDir:            diskDir,
+		DiskCacheMaxBytes:       4 * 1024 * 1024,
+		DiskCacheFreeRatio:      -1,
+		ParallelReadConcurrency: 4,
+		ReadaheadBlocks:         -1,
+	})
+	// Detach event subscription to simulate a missed remote invalidation event.
+	c.unsubMu.Lock()
+	if c.unsub != nil {
+		c.unsub()
+		c.unsub = nil
+	}
+	c.unsubMu.Unlock()
+	t.Cleanup(func() { _ = c.Stop(ctx) })
+
+	// 1. Seed a 2-block file of 'A' on backend directly, then warm attr (rev1)
+	//    and ONLY block 0 into L1 + L2 (leaving block 1 absent from L2).
+	attr1, fh, err := mem.Create(ctx, inofs.RootIno, "l2_ttl.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	_ = fh.Release(ctx)
+	seedA := bytes.Repeat([]byte{'A'}, 2*blockSize)
+	szA := int64(len(seedA))
+	attr1, err = mem.WriteSegments(ctx, attr1.Ino, []inofs.WriteSegment{{Offset: 0, Data: seedA}}, &szA)
+	if err != nil {
+		t.Fatalf("seed WriteSegments: %v", err)
+	}
+
+	if gotAttr, err := c.GetAttr(ctx, attr1.Ino); err != nil || gotAttr.Revision != attr1.Revision {
+		t.Fatalf("warm GetAttr = (%+v, %v), want rev=%d", gotAttr, err, attr1.Revision)
+	}
+	blk0 := make([]byte, blockSize)
+	if n, err := c.ReadAt(ctx, attr1.Ino, 0, blk0); err != nil || n != blockSize || !bytes.Equal(blk0, seedA[:blockSize]) {
+		t.Fatalf("warm block 0 ReadAt = (%d, %v)", n, err)
+	}
+	if files := listDiskBlockFiles(t, diskDir); len(files) != 1 {
+		t.Fatalf("expected 1 L2 block file for block 0 at rev %d, got %v", attr1.Revision, files)
+	}
+
+	// 2. Advance backend to rev2 containing 'B' without delivering any event.
+	payloadB := bytes.Repeat([]byte{'B'}, 2*blockSize)
+	szB := int64(len(payloadB))
+	attr2, err := mem.WriteSegments(ctx, attr1.Ino, []inofs.WriteSegment{{Offset: 0, Data: payloadB}}, &szB)
+	if err != nil {
+		t.Fatalf("backend WriteSegments 'B': %v", err)
+	}
+	if attr2.Revision <= attr1.Revision {
+		t.Fatalf("expected revision advance: rev1=%d rev2=%d", attr1.Revision, attr2.Revision)
+	}
+
+	// 3. Wait until both AttrTTL and DataTTL expire (inoMaxRev still retains rev1).
+	time.Sleep(80 * time.Millisecond)
+	if _, ok := c.meta.getAttr(attr1.Ino, time.Now()); ok {
+		t.Fatal("expected attrMap entry to be expired")
+	}
+	if gotMax := c.meta.maxRev(attr1.Ino); gotMax != attr1.Revision {
+		t.Fatalf("expected historical inoMaxRev=%d to survive expiry, got %d", attr1.Revision, gotMax)
+	}
+
+	// 4. Read block 0 without calling GetAttr: expired attr must NOT authorize
+	//    the stale rev1 L2 block ('A'); backend must serve fresh 'B'.
+	got0 := make([]byte, blockSize)
+	if n, err := c.ReadAt(ctx, attr1.Ino, 0, got0); err != nil || n != blockSize || !bytes.Equal(got0, payloadB[:blockSize]) {
+		t.Fatalf("ReadAt block 0 after TTL expiry returned stale/wrong data: n=%d err=%v first=%q, want 'B'", n, err, got0[:1])
+	}
+
+	// 5. Read uncached block 1 without calling GetAttr: fetched 'B' must NOT be
+	//    written to L2 under historical rev1 or labeled with rev1 in L1.
+	got1 := make([]byte, blockSize)
+	if n, err := c.ReadAt(ctx, attr1.Ino, blockSize, got1); err != nil || n != blockSize || !bytes.Equal(got1, payloadB[blockSize:]) {
+		t.Fatalf("ReadAt block 1 after TTL expiry returned wrong data: n=%d err=%v first=%q, want 'B'", n, err, got1[:1])
+	}
+	if files := listDiskBlockFiles(t, diskDir); len(files) != 1 {
+		t.Fatalf("expired-attr fetch must not write mislabeled L2 entry under rev1; files=%v", files)
+	}
+	c.data.mu.Lock()
+	if elem, ok := c.data.blocks[blockKey{ino: attr1.Ino, blockIdx: 1}]; ok {
+		blkRev := elem.Value.(*cachedBlock).revision
+		if blkRev != 0 {
+			c.data.mu.Unlock()
+			t.Fatalf("block 1 cached in L1 with historical rev=%d after attr expiry, want 0", blkRev)
+		}
+	}
+	c.data.mu.Unlock()
+
+	// 6. Calling GetAttr now observes rev2, invalidates L1, and subsequent ReadAt
+	//    populates L2 cleanly under rev2.
+	if gotAttr, err := c.GetAttr(ctx, attr1.Ino); err != nil || gotAttr.Revision != attr2.Revision {
+		t.Fatalf("refresh GetAttr = (%+v, %v), want rev=%d", gotAttr, err, attr2.Revision)
+	}
+	gotAll := make([]byte, 2*blockSize)
+	if n, err := c.ReadAt(ctx, attr1.Ino, 0, gotAll); err != nil || n != len(payloadB) || !bytes.Equal(gotAll, payloadB) {
+		t.Fatalf("post-GetAttr ReadAt = (%d, %v), want 8KiB of 'B'", n, err)
+	}
+	diskKey, ok := c.data.disk.resolveKey(attr1.Ino)
+	if !ok {
+		t.Fatal("expected diskKey to resolve")
+	}
+	if diskBuf, hit := c.data.disk.getBuf(c.data.pool, attr1.Ino, diskKey, attr2.Revision, 1); !hit {
+		t.Fatalf("expected block 1 populated in L2 under rev2=%d after live GetAttr", attr2.Revision)
+	} else {
+		defer diskBuf.Release()
+		if !bytes.Equal(diskBuf.Bytes(), payloadB[blockSize:]) {
+			t.Fatal("L2 block 1 content mismatch at rev2")
+		}
+	}
+}
