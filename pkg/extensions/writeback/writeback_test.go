@@ -1039,6 +1039,126 @@ func TestCommitQueueRefusedConnectionKeepsReplayableWork(t *testing.T) {
 	})
 }
 
+func TestCommitQueueUpdateModeDuringBackoff(t *testing.T) {
+	const path = "/script"
+	for _, status := range []int{http.StatusOK, http.StatusBadRequest} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			backend := testbackend.NewBackend()
+			var puts atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					if puts.Add(1) == 1 {
+						http.Error(w, "outage", http.StatusServiceUnavailable)
+						return
+					}
+					if status != http.StatusOK {
+						http.Error(w, "permanent", status)
+						return
+					}
+				}
+				backend.ServeHTTP(w, r)
+			}))
+			defer ts.Close()
+			ledger, err := staging.NewStaging(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ledger.Close()
+			q := NewCommitQueue(newTestClient(ts.URL), ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+			defer q.DrainAll()
+			if err := ledger.Shadow.WriteFull(path, []byte("data"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ledger.Pending.Put(path, 4, staging.PendingNew); err != nil {
+				t.Fatal(err)
+			}
+			// The first attempt releases its path lock after scheduling the retry.
+			parked := make(chan struct{})
+			firstUnlock := sync.OnceFunc(func() { close(parked) })
+			q.PathLock = func(string) func() { return firstUnlock }
+			if err := q.Enqueue(q.recoveredEntry(path)); err != nil {
+				t.Fatal(err)
+			}
+			waitSignal(t, parked, "first PUT")
+			if q.Snapshot().Delayed != 1 {
+				t.Fatal("503 did not park the upload")
+			}
+			if err := ledger.Pending.UpdateMode(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			if err := q.WaitIdle(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if puts.Load() != 2 || q.Pending() != 0 {
+				t.Fatalf("PUTs = %d, queue = %+v", puts.Load(), q.Snapshot())
+			}
+			if status == http.StatusBadRequest {
+				meta, ok := ledger.Pending.GetMeta(path)
+				if !ok || meta.Kind != staging.PendingConflict || q.PathTerminalFailure(path) == nil || q.PathTerminalFailureSeq(path) == 0 || !ledger.Shadow.Has(path) {
+					t.Fatalf("pending = %+v, terminal failure = %v, shadow = %v", meta, q.PathTerminalFailure(path), ledger.Shadow.Has(path))
+				}
+				return
+			}
+			if n, ok := backend.Node(path); !ok || n.Mode&0o777 != 0o755 || string(n.Data) != "data" {
+				t.Fatalf("remote after retry = %+v", n)
+			}
+			if ledger.Pending.HasPending(path) || ledger.Shadow.Has(path) || q.PathTerminalFailure(path) != nil {
+				t.Fatal("successful retry left pending state or a terminal failure")
+			}
+		})
+	}
+}
+
+func TestCommitQueueUpdateModeDuringUploadFencesLatestMetadata(t *testing.T) {
+	const path = "/script"
+	ledger, err := staging.NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	if err := ledger.Shadow.WriteFull(path, []byte("data"), 0); err != nil {
+		t.Fatal(err)
+	}
+	gen, err := ledger.Pending.Put(path, 4, staging.PendingNew)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.Pending.UpdateMode(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backend := testbackend.NewBackend()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			if err := ledger.Pending.UpdateMode(path, 0o755); err != nil {
+				t.Error(err)
+			}
+			// Force the landed-image fence instead of a journal commit marker.
+			if err := ledger.Journal.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+		backend.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	q := NewCommitQueue(newTestClient(ts.URL), ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+	defer q.DrainAll()
+	entry := q.recoveredEntry(path)
+	if entry == nil || entry.PendingIndexGen != gen {
+		t.Fatalf("recovered entry = %+v, want put generation %d", entry, gen)
+	}
+	if err := q.CommitNow(t.Context(), entry); err != nil {
+		t.Fatal(err)
+	}
+	if n, ok := backend.Node(path); !ok || n.Mode&0o777 != 0o755 {
+		t.Fatalf("remote after in-flight chmod = %+v", n)
+	}
+	if fence, ok := ledger.Pending.CommittedFence(path); !ok || fence.Generation != ledger.Pending.MaxGeneration() || ledger.Pending.HasPending(path) {
+		t.Fatalf("fence = %+v, want latest metadata generation %d retired", fence, ledger.Pending.MaxGeneration())
+	}
+}
+
 func TestUploaderRetryLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cache, err := staging.NewWriteBackCache(t.TempDir())
@@ -1170,6 +1290,90 @@ func TestRenameWaitCancellationPreservesUploaderRetry(t *testing.T) {
 			t.Fatal("unlinked upload retried")
 		}
 	})
+}
+
+func TestFailedUnlinkPreservesUploaderBackoff(t *testing.T) {
+	const path = "/retry"
+	for _, failure := range []string{"stat", "delete", "inline"} {
+		t.Run(failure, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodHead {
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+				}
+				if failure == "stat" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}))
+			defer ts.Close()
+			cache, err := staging.NewWriteBackCache(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cache.Put(path, []byte("save"), 4, staging.PendingNew); err != nil {
+				t.Fatal(err)
+			}
+			u := NewWriteBackUploader(nil, cache, 1)
+			defer u.DrainAll()
+			wb := &Writeback{wbCache: cache, uploader: u, opts: Options{Client: newTestClient(ts.URL)}}
+			var attempts atomic.Int32
+			u.BeforeUpload = func(context.Context, string) error {
+				attempts.Add(1)
+				return syscall.ECONNREFUSED
+			}
+			var parked *uploadRetry
+			if failure == "inline" {
+				// Submit runs synchronously after shutdown. An orphan needs a
+				// fresh submission, which must be able to acquire the path gate.
+				u.DrainAll()
+			} else {
+				meta, _ := cache.GetMeta(path)
+				u.uploadAttempt(path, &uploadRetry{putGen: meta.PutGen(), delay: 15 * time.Second})
+				u.queueMu.Lock()
+				parked = u.queuedSet[path]
+				u.queueMu.Unlock()
+				if parked == nil || parked.delay != 30*time.Second {
+					t.Fatal("outage did not park a retry")
+				}
+			}
+			var deleted bool
+			done := make(chan error, 1)
+			go func() {
+				_, err := wb.Do(t.Context(), &fs.Op{Kind: fs.OpUnlink, Path: path}, func(context.Context, *fs.Op) (fs.Result, error) {
+					deleted = true
+					return fs.Result{}, &client.StatusError{StatusCode: http.StatusServiceUnavailable}
+				})
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if err == nil || deleted != (failure != "stat") {
+					t.Fatalf("unlink = %v, DELETE called = %v", err, deleted)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("unlink rollback blocked on its own upload gate")
+			}
+			u.queueMu.Lock()
+			current := u.queuedSet[path]
+			u.queueMu.Unlock()
+			if current != parked || attempts.Load() != 1 || u.InFlight(path) || !cache.HasMeta(path) {
+				t.Fatalf("rollback replaced retry or lost staged data: attempts = %d, uploader = %+v", attempts.Load(), u.Snapshot())
+			}
+		})
+	}
+}
+
+func TestPrepareOpenUnlinkAbortedSurvivorReleasesUploadGate(t *testing.T) {
+	const path = "/src"
+	u := NewWriteBackUploader(nil, nil, 1)
+	defer u.DrainAll()
+	wb := &Writeback{uploader: u}
+	acquire, _, _, _ := wb.PrepareOpenUnlink(t.Context(), path, "/survivor")
+	if err := acquire(func() bool { return u.InFlight(path) }); !errors.Is(err, errLayerRolledBack) {
+		t.Fatalf("acquire = %v, want layer rollback after taking the gate", err)
+	}
+	if u.InFlight(path) {
+		t.Fatal("aborted acquire left the upload gate locked")
+	}
 }
 
 func TestUnlinkWaitCancellationLeavesActiveUploadAlone(t *testing.T) {

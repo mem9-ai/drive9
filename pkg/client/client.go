@@ -237,8 +237,22 @@ func isTransientHTTP2Error(err error) bool {
 	for cause := errors.Unwrap(err); cause != nil; cause = errors.Unwrap(cause) {
 		err = cause
 	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if isTransientHTTP2Error(cause) {
+				return true
+			}
+		}
+		return false
+	}
 	msg := strings.TrimPrefix(err.Error(), "v2/meta presigned PUT: ")
-	msg = strings.TrimPrefix(msg, "http2: Transport: cannot retry err [")
+	if rest, ok := strings.CutPrefix(msg, "http2: Transport: cannot retry err ["); ok {
+		inner, _, found := strings.Cut(rest, "] after Request.Body was written")
+		if !found {
+			return false
+		}
+		msg = inner
+	}
 	if strings.HasPrefix(msg, "stream error: stream ID ") ||
 		strings.HasPrefix(msg, "http2: server sent GOAWAY") ||
 		strings.HasPrefix(msg, "http2: Transport received GOAWAY") ||
@@ -246,8 +260,11 @@ func isTransientHTTP2Error(err error) bool {
 		return true
 	}
 	code := strings.TrimPrefix(msg, "http2: ")
-	code = strings.TrimPrefix(code, "connection error: ")
-	code = strings.TrimPrefix(code, "closing connection with ")
+	if rest, ok := strings.CutPrefix(code, "connection error: "); ok {
+		code, _, _ = strings.Cut(rest, ": ") // optional connection failure reason
+	} else {
+		code = strings.TrimPrefix(code, "closing connection with ")
+	}
 	return code == "ENHANCE_YOUR_CALM" || code == "INTERNAL_ERROR"
 }
 

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -38,6 +39,13 @@ func TestIsTransientWriteErrorHTTP2(t *testing.T) {
 		errors.New("http2: Transport received GOAWAY from server ErrCode:NO_ERROR"),
 		errors.New("connection error: INTERNAL_ERROR"),
 		errors.New("http2: ENHANCE_YOUR_CALM"),
+		errors.New("http2: connection error: INTERNAL_ERROR: stream closed"),
+		errors.New("http2: connection error: ENHANCE_YOUR_CALM: too many pings"),
+		errors.New("connection error: INTERNAL_ERROR: stream closed"),
+		errors.New("http2: Transport: cannot retry err [connection error: INTERNAL_ERROR] after Request.Body was written; define Request.GetBody to avoid this error"),
+		errors.New("http2: Transport: cannot retry err [http2: ENHANCE_YOUR_CALM] after Request.Body was written; define Request.GetBody to avoid this error"),
+		errors.Join(errors.New("cleanup"), fmt.Errorf("upload: %w", errors.New("connection error: INTERNAL_ERROR"))),
+		fmt.Errorf("upload: %w, cleanup: %w", errors.New("http2: ENHANCE_YOUR_CALM"), errors.New("cleanup")),
 	} {
 		wrapped := &url.Error{Op: "Put", URL: "https://example.com", Err: err}
 		if !IsTransientWriteError(wrapped) || !isV2MetaRetryableTransportError(t.Context(), wrapped) {
@@ -53,6 +61,9 @@ func TestIsTransientWriteErrorHTTP2(t *testing.T) {
 		errors.New("open /INTERNAL_ERROR.log: permission denied"),
 		errors.New("open /ENHANCE_YOUR_CALM: permission denied"),
 		errors.New("open /stream error: stream ID 1: permission denied"),
+		errors.New("http2: connection error: INTERNAL_ERROR.log: permission denied"),
+		errors.New("http2: Transport: cannot retry err [open /GOAWAY: permission denied] after Request.Body was written; define Request.GetBody to avoid this error"),
+		errors.Join(errors.New("cleanup"), errors.New("https://example.com/ENHANCE_YOUR_CALM")),
 		&url.Error{Op: "Put", URL: "https://example.com/GOAWAY", Err: errors.New("read /INTERNAL_ERROR.log: corrupt data")},
 	} {
 		if IsTransientWriteError(err) || isV2MetaRetryableTransportError(t.Context(), err) {

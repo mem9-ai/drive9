@@ -60,6 +60,7 @@ type CommitEntry struct {
 	// staging generations that existed when the entry was enqueued. Upload and
 	// cleanup use these tokens so a later same-path write cannot swap in newer
 	// shadow bytes or have its pending metadata removed by an older entry.
+	// PendingIndexGen is the payload's PutGen(), stable across UpdateMode.
 	//
 	// ShadowGen is a CONTENT generation, not a pin token: it gates uploads and
 	// cleanup by "is this still the same bytes", which is what every caller
@@ -678,7 +679,7 @@ func (cq *CommitQueue) AbandonLayer() {
 	cq.mu.Unlock()
 	for _, entry := range dropped {
 		if cq.index != nil && entry.PendingIndexGen != 0 {
-			if _, err := cq.index.MarkConflictIfGeneration(entry.Path, entry.PendingIndexGen); err != nil {
+			if _, err := cq.index.MarkConflictIfPutGeneration(entry.Path, entry.PendingIndexGen); err != nil {
 				safeLogPrintf("commit queue: preserving fenced write for %s: %v", entry.Path, err)
 			}
 		}
@@ -1724,10 +1725,10 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 		// Shadow file missing — prune orphaned pending index entry so
 		// Lookup/GetAttr don't serve stale metadata.
 		safeLogPrintf("commit queue: pruning orphaned pending entry for %s (shadow missing)", path)
-		cq.index.RemoveIfGeneration(path, meta.Generation)
+		cq.index.RemoveIfPutGeneration(path, meta.PutGen())
 		return nil
 	}
-	shadowGen := cq.index.RecoverShadowSource(path, meta.Generation, cq.shadows)
+	shadowGen := cq.index.RecoverShadowSource(path, meta.PutGen(), cq.shadows)
 	if meta.Kind == staging.PendingOverwrite && meta.BaseRev <= 0 {
 		safeLogPrintf("commit queue: skip legacy pending overwrite without base revision for %s", path)
 		return nil
@@ -1752,13 +1753,13 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 		HasMode:           meta.HasMode,
 		PayloadBaseRev:    meta.BaseRev,
 		PayloadBaseRevSet: true,
-		PendingIndexGen:   meta.Generation,
+		PendingIndexGen:   meta.PutGen(),
 	}
 	if cq.shadows != nil {
 		entry.ShadowGen = shadowGen
 		if entry.ShadowGen == 0 {
 			safeLogPrintf("commit queue: skipping recovered pending entry for %s (shadow missing, short, or metadata replaced)", path)
-			if _, err := cq.index.MarkConflictIfGeneration(path, meta.Generation); err != nil {
+			if _, err := cq.index.MarkConflictIfPutGeneration(path, meta.PutGen()); err != nil {
 				safeLogPrintf("commit queue: mark recovered pending conflict failed for %s: %v", path, err)
 			}
 			return nil
@@ -2025,7 +2026,7 @@ func (cq *CommitQueue) discardEntry(entry *CommitEntry) {
 		return
 	}
 	if cq.index != nil && entry.PendingIndexGen != 0 {
-		cq.index.RemoveIfGeneration(entry.Path, entry.PendingIndexGen)
+		cq.index.RemoveIfPutGeneration(entry.Path, entry.PendingIndexGen)
 	}
 	if cq.shadows != nil && entry.ShadowGen != 0 {
 		cq.shadows.RemoveIfGeneration(entry.Path, entry.ShadowGen)
@@ -2339,17 +2340,15 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 	if cq.discardSupersededEntry(entry) {
 		return
 	}
-	// A retry can outlive the staged payload before uploadEntry runs.
-	// Check ShadowGen rather than PendingIndexGen when available so an
-	// in-place PendingIndex.UpdateMode during backoff does not drop the upload.
+	// Both data and chmod retries belong to the original payload. A new
+	// pending Put supersedes it even if the shadow generation hasn't changed.
 	if entry.retryDelay != 0 {
 		if entry.ShadowGen != 0 && cq.shadows != nil && cq.shadows.ActiveGeneration(entry.Path) != entry.ShadowGen {
 			cq.removeFromQueue(entry)
 			return
 		}
 		if entry.PendingIndexGen != 0 && cq.index != nil {
-			curGen := cq.index.Generation(entry.Path)
-			if curGen == 0 || (entry.ShadowGen == 0 && curGen != entry.PendingIndexGen) {
+			if meta, ok := cq.index.GetMeta(entry.Path); !ok || meta.PutGen() != entry.PendingIndexGen {
 				cq.removeFromQueue(entry)
 				return
 			}
@@ -3171,11 +3170,12 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, remo
 	// superseded — applying the stale snapshot would clobber it (chmod/12).
 	applyMode, applyHasMode := entry.Mode, entry.HasMode
 	if cq.index != nil {
-		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.HasMode {
+		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.HasMode && (entry.PendingIndexGen == 0 || meta.PutGen() == entry.PendingIndexGen) {
 			applyMode, applyHasMode = meta.Mode, true
 		}
 	}
-	if !remoteModeAlreadyApplied && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode) {
+	if (remoteModeAlreadyApplied && applyMode != entry.Mode) ||
+		(!remoteModeAlreadyApplied && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode)) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		var err error
 		mode := applyMode & posixPermissionModeMask
@@ -3300,7 +3300,7 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, remo
 			// The shadow is durably gone, so settle has nothing to remove.
 			fenceShadowGen = 0
 		}
-		marked, err := cq.index.MarkCommittedIfGeneration(entry.Path, entry.PendingIndexGen, fenceShadowGen)
+		marked, err := cq.index.MarkCommittedIfPutGeneration(entry.Path, entry.PendingIndexGen, fenceShadowGen)
 		switch {
 		case err != nil:
 			// No durable fence was established, so the pending entry must not be
@@ -3316,7 +3316,7 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, remo
 	cq.mu.Unlock()
 	if cq.index != nil && !keepPending {
 		if entry.PendingIndexGen != 0 {
-			cq.index.RemoveIfGeneration(entry.Path, entry.PendingIndexGen)
+			cq.index.RemoveIfPutGeneration(entry.Path, entry.PendingIndexGen)
 		}
 	}
 	if cq.OnCleanup != nil {
@@ -3779,7 +3779,7 @@ func (cq *CommitQueue) onCommitTerminalFailure(entry *CommitEntry, lastErr error
 	// otherwise a restart could re-enqueue the same upload.
 	if cq.index != nil {
 		if entry.PendingIndexGen != 0 {
-			marked, err := cq.index.MarkConflictIfGeneration(entry.Path, entry.PendingIndexGen)
+			marked, err := cq.index.MarkConflictIfPutGeneration(entry.Path, entry.PendingIndexGen)
 			if err != nil {
 				safeLogPrintf("commit queue: failed to mark conflict for %s: %v (pending data preserved; in-memory queue entry removed)", entry.Path, err)
 				cq.removeFromQueue(entry)

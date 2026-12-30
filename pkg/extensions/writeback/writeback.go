@@ -1499,8 +1499,6 @@ func (w *Writeback) MarkPathUnlinked(p string) error {
 		w.submitOrphanedCacheForRollback(p, false)
 		return err
 	}
-	defer release()
-	w.uploader.CancelQueued(p)
 	// The name is going away NOW (the facade invokes this before FS.Unlink
 	// replies OK): the pending overlays must stop answering lookups for it,
 	// or a re-creator racing the deferred remote DELETE reads the old entry
@@ -1532,6 +1530,7 @@ func (w *Writeback) MarkPathUnlinked(p string) error {
 				w.unpinUnlinkedShadowPreserveActive(p)
 			}
 			rb.Rollback()
+			release()
 			w.submitOrphanedCacheForRollback(p, false)
 			return err
 		}
@@ -1539,6 +1538,8 @@ func (w *Writeback) MarkPathUnlinked(p string) error {
 			w.queue.ReclaimOrphanRetainedShadow(p)
 		}
 	}
+	defer release()
+	w.uploader.CancelQueued(p)
 	rb.Commit()
 	if w.wbCache != nil {
 		pUnlock := w.pathLocks.lock(p)
@@ -1768,6 +1769,7 @@ func (w *Writeback) PrepareOpenUnlink(ctx context.Context, p, survivor string) (
 		}
 		if hasSurvivor {
 			if err := w.waitUploaderPath(ctx, survivor); err != nil {
+				releaseUnlinkWatch()
 				return err
 			}
 		}
@@ -1815,6 +1817,7 @@ func (w *Writeback) PrepareOpenUnlink(ctx context.Context, p, survivor string) (
 					}
 				}
 				releasePathLock()
+				releaseUnlinkWatch()
 				return errLayerRolledBack
 			}
 			return nil
@@ -3669,23 +3672,29 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				return fs.Result{}, mapErr(serr)
 			}
 		}
-		rollback := func() {
-			rb.Rollback()
-			w.submitOrphanedCacheForRollback(op.Path, under)
+		// Register rollback before either lock's defer. An orphaned cache
+		// upload may run synchronously and must be able to take both locks.
+		defer func() {
+			if rb != nil {
+				rb.Rollback()
+				w.submitOrphanedCacheForRollback(op.Path, under)
+			}
+		}()
+		commitUnlink := func() {
+			rb.Commit()
+			rb = nil
+			w.uploader.CancelQueued(op.Path)
 		}
 		if err := waitDescendants(); err != nil {
-			rollback()
 			return fs.Result{}, err
 		}
 		release, err := w.lockUnlinkUploader(ctx, op.Path)
 		if err != nil {
-			rollback()
 			return fs.Result{}, err
 		}
 		defer release()
 		if w.asyncNS != nil {
 			if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, under); err != nil {
-				rollback()
 				return fs.Result{}, mapErr(err)
 			}
 		}
@@ -3697,7 +3706,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				commitUnlock = lock.unlock
 			case <-waitCtx.Done():
 				cancel()
-				rollback()
 				return fs.Result{}, waitCtx.Err()
 			}
 			cancel()
@@ -3707,11 +3715,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 			}()
 		}
-		w.uploader.CancelQueued(op.Path)
 		if !invalidPath {
 			_, statErr = w.opts.Client.StatCtx(ctx, w.remotePath(op.Path))
 			if statErr != nil && !client.IsNotFound(statErr) {
-				rollback()
 				return fs.Result{}, mapErr(statErr)
 			}
 			if statErr != nil && w.everLanded(op.Path) {
@@ -3725,7 +3731,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 		if statErr != nil {
 			if w.rolledBack.Load() {
-				rollback()
 				return fs.Result{}, errLayerRolledBack
 			}
 			// nothing remote; a lazy-created path never landed. Local
@@ -3742,7 +3747,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					// cleanup both failed): fail the unlink and put the
 					// writers back on their name instead of acknowledging a
 					// deletion a restart would undo.
-					rollback()
 					return fs.Result{}, err
 				}
 				if !w.hasLiveHandleAtPath(op.Path) {
@@ -3756,7 +3760,6 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				uUnlock := w.pathLocks.lock(op.Path)
 				if w.rolledBack.Load() {
 					uUnlock()
-					rollback()
 					return fs.Result{}, errLayerRolledBack
 				}
 				w.wbCache.Remove(op.Path)
@@ -3774,7 +3777,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					w.wbCache.ClearViewLossPrefix(prefix)
 				}
 			}
-			rb.Commit()
+			commitUnlink()
 			if w.asyncNS != nil {
 				w.asyncNS.CancelQueuedChmods(op.Path, under)
 			}
@@ -3782,15 +3785,13 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			return fs.Result{}, nil
 		}
 		if w.rolledBack.Load() {
-			rollback()
 			return fs.Result{}, errLayerRolledBack
 		}
 		res, err := next(ctx, op)
 		if err != nil {
-			rollback()
 			return res, err
 		}
-		rb.Commit()
+		commitUnlink()
 		if err := purgeStaging(); err != nil {
 			return res, err
 		}
@@ -8728,15 +8729,20 @@ func (w *Writeback) submitOrphanedCacheForRollback(path string, under bool) {
 	if w == nil || w.wbCache == nil || w.uploader == nil {
 		return
 	}
-	if w.wbCache.HasMeta(path) && !w.hasUnclosedStagedCacheOwner(path) {
-		w.uploader.Submit(path)
+	// Submit promotes a parked retry to fresh work. Leave existing workers
+	// and their backoff alone when the namespace operation rolls back.
+	submit := func(p string) {
+		if !w.hasUnclosedStagedCacheOwner(p) && !w.uploader.QueuedOrActive(p) {
+			w.uploader.Submit(p)
+		}
+	}
+	if w.wbCache.HasMeta(path) {
+		submit(path)
 	}
 	if under {
 		prefix := strings.TrimSuffix(path, "/") + "/"
 		for _, entry := range w.wbCache.ListByPrefix(prefix) {
-			if !w.hasUnclosedStagedCacheOwner(entry.Path) {
-				w.uploader.Submit(entry.Path)
-			}
+			submit(entry.Path)
 		}
 	}
 }
