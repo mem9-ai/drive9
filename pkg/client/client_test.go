@@ -30,6 +30,29 @@ import (
 	"github.com/mem9-ai/drive9/pkg/server"
 )
 
+func TestIsTransientWriteErrorPresignedPut(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{
+		{http.StatusBadRequest, "<Error><Code>RequestTimeout</Code></Error>", true},
+		{http.StatusConflict, "<Error><Code>OperationAborted</Code></Error>", true},
+		{http.StatusServiceUnavailable, "unavailable", true},
+		{http.StatusBadRequest, "<Error><Code>InvalidArgument</Code></Error>", false},
+		{http.StatusBadRequest, "<Error><Code>AccessDenied</Code></Error>", false},
+		{http.StatusBadRequest, "RequestTimeout", false},
+		{http.StatusForbidden, "<Error><Code>ExpiredToken</Code></Error>", false},
+		{http.StatusConflict, "conflict", false},
+		{http.StatusInsufficientStorage, "quota exceeded", false},
+	} {
+		err := fmt.Errorf("part 1: %w", &presignedPutStatusError{Status: tc.status, Body: tc.body})
+		if got := IsTransientWriteError(err); got != tc.want {
+			t.Errorf("IsTransientWriteError(%v) = %v, want %v", err, got, tc.want)
+		}
+	}
+}
+
 func TestIsTransientWriteErrorHTTP2(t *testing.T) {
 	for _, err := range []error{
 		http2.StreamError{StreamID: 1, Code: http2.ErrCodeInternal},

@@ -182,36 +182,6 @@ func isExtentTransientRetryable(err error) bool {
 		me.Code == client.V2MetaErrCodeSchemaConverging
 }
 
-func hasTransientS3XMLCode(msg string) bool {
-	start := strings.Index(msg, "<Code>")
-	if start < 0 {
-		return false
-	}
-	rest := msg[start+len("<Code>"):]
-	end := strings.Index(rest, "</Code>")
-	if end < 0 {
-		return false
-	}
-	switch strings.TrimSpace(rest[:end]) {
-	case "RequestTimeout",
-		"SlowDown",
-		"InternalError",
-		"ServiceUnavailable",
-		"OperationAborted",
-		"RequestExpired":
-		return true
-	default:
-		return false
-	}
-}
-
-func isTransientS3XMLError(err error) bool {
-	if err == nil {
-		return false
-	}
-	return hasTransientS3XMLCode(err.Error())
-}
-
 func classifyPresignedPutStatusErr(err error) (matched bool, retryable bool) {
 	if err == nil {
 		return false, false
@@ -253,7 +223,7 @@ func isTransientWriteRetryable(ctx context.Context, err error) bool {
 	if errors.As(err, &me) {
 		return client.IsTransientWriteError(me)
 	}
-	if isTransientS3XMLError(err) {
+	if client.HasTransientS3XMLCode(err.Error()) {
 		return true
 	}
 	if matched, retryable := classifyPresignedPutStatusErr(err); matched {

@@ -177,6 +177,25 @@ func IsTransientHTTPStatus(code int) bool {
 	}
 }
 
+// HasTransientS3XMLCode reports whether an S3 error contains a retryable
+// code, such as RequestTimeout on HTTP 400 or OperationAborted on HTTP 409.
+func HasTransientS3XMLCode(msg string) bool {
+	_, rest, ok := strings.Cut(msg, "<Code>")
+	if !ok {
+		return false
+	}
+	code, _, ok := strings.Cut(rest, "</Code>")
+	if !ok {
+		return false
+	}
+	switch strings.TrimSpace(code) {
+	case "RequestTimeout", "SlowDown", "InternalError", "ServiceUnavailable", "OperationAborted", "RequestExpired":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsTransientWriteError recognizes retryable API, metadata and object-store
 // failures. Callers must check their own lifetime before retrying an RPC timeout.
 func IsTransientWriteError(err error) bool {
@@ -193,7 +212,7 @@ func IsTransientWriteError(err error) bool {
 	}
 	var put *presignedPutStatusError
 	if errors.As(err, &put) {
-		return IsTransientHTTPStatus(put.Status)
+		return IsTransientHTTPStatus(put.Status) || HasTransientS3XMLCode(put.Body)
 	}
 	// *url.Error implements net.Error even when wrapping local body-read or
 	// scheme/TLS errors; classify its underlying error instead.
