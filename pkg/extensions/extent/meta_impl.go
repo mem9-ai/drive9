@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1273,75 +1275,114 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 	return nil
 }
 
-// assemblePatchBlocks composes overlapping/repeated pending writes per chunk in
-// chronological order (so later writes overwrite earlier bytes at the same
-// position without duplicate PATCH offsets) and splits spans into
-// ExtentBlockSize pieces.
-func (b *Bridge) assemblePatchBlocks(ctx context.Context, path string, pending []pendingWrite) ([]client.ExtentBlockWrite, error) {
-	const piece = int64(client.ExtentBlockSize)
-	type byteSpan struct {
-		off  uint32
-		data []byte
-	}
-	var chunkOrder []uint32
-	byChunk := make(map[uint32][]byteSpan)
-	for _, p := range pending {
-		data, err := b.blockBytes(ctx, p, path)
-		if err != nil {
-			return nil, err
-		}
-		if p.size >= 0 && int64(len(data)) > p.size {
-			data = data[:p.size]
-		}
-		if len(data) == 0 {
+type patchRange struct {
+	start, end int64
+	write      int // index in pending, in write order
+}
+
+// visiblePatchRanges keeps the newest write at each offset. Ordered,
+// disjoint writes need no further work.
+func visiblePatchRanges(pending []pendingWrite, size int64) []patchRange {
+	writes := make([]patchRange, 0, len(pending))
+	lo, hi := size, int64(0)
+	ordered := true
+	for i, p := range pending {
+		start := int64(p.chunk)*meta.ChunkSize + int64(p.off)
+		end := min(start+p.size, size)
+		if start >= end {
 			continue
 		}
-		wStart := p.off
-		wEnd := p.off + uint32(len(data))
-		cur, exists := byChunk[p.chunk]
-		if !exists {
-			chunkOrder = append(chunkOrder, p.chunk)
-		}
-		next := make([]byteSpan, 0, len(cur)+2)
-		for _, s := range cur {
-			sEnd := s.off + uint32(len(s.data))
-			if sEnd <= wStart || s.off >= wEnd {
-				next = append(next, s)
-				continue
-			}
-			if s.off < wStart {
-				next = append(next, byteSpan{off: s.off, data: s.data[:wStart-s.off]})
-			}
-			if sEnd > wEnd {
-				next = append(next, byteSpan{off: wEnd, data: s.data[wEnd-s.off:]})
-			}
-		}
-		next = append(next, byteSpan{off: wStart, data: data})
-		sort.Slice(next, func(i, j int) bool { return next[i].off < next[j].off })
-		byChunk[p.chunk] = next
+		ordered = ordered && start >= hi
+		lo, hi = min(lo, start), max(hi, end)
+		writes = append(writes, patchRange{start, end, i})
 	}
-	sort.Slice(chunkOrder, func(i, j int) bool { return chunkOrder[i] < chunkOrder[j] })
-	blocks := make([]client.ExtentBlockWrite, 0, len(pending)*2)
-	for _, ch := range chunkOrder {
-		for _, s := range byChunk[ch] {
-			if int64(len(s.data)) <= piece {
-				blocks = append(blocks, client.ExtentBlockWrite{Chunk: ch, Off: s.off, Data: s.data})
-				continue
+	if ordered {
+		return writes
+	}
+	return appendVisibleRanges(make([]patchRange, 0, len(writes)), writes, lo, hi)
+}
+
+// Bisect the offset range in file order, discarding everything before
+// the last write covering each window. At each of at most 63 levels a
+// write can partially cover only the two windows containing its endpoints.
+func appendVisibleRanges(out, writes []patchRange, lo, hi int64) []patchRange {
+	var window []patchRange
+	for _, w := range writes {
+		w.start, w.end = max(w.start, lo), min(w.end, hi)
+		if w.start >= w.end {
+			continue
+		}
+		if w.start == lo && w.end == hi {
+			window = window[:0]
+		}
+		window = append(window, w)
+	}
+	switch len(window) {
+	case 0:
+		return out
+	case 1:
+		w := window[0]
+		// Join adjacent pieces of the same write before hashing or uploading.
+		if n := len(out); n > 0 && out[n-1].write == w.write && out[n-1].end == w.start {
+			out[n-1].end = w.end
+			return out
+		}
+		return append(out, w)
+	default:
+		mid := lo + (hi-lo)/2
+		out = appendVisibleRanges(out, window, lo, mid)
+		return appendVisibleRanges(out, window, mid, hi)
+	}
+}
+
+func (b *Bridge) assemblePatchBlocks(ctx context.Context, path string, pending []pendingWrite) ([]client.ExtentBlockWrite, error) {
+	blocks, _, err := b.assemblePatch(ctx, path, pending, math.MaxInt64, false)
+	return blocks, err
+}
+
+// assemblePatch snapshots the same visible bytes that go on the wire.
+// A staged write can span several wire blocks but needs just one digest.
+func (b *Bridge) assemblePatch(ctx context.Context, path string, pending []pendingWrite, size int64, snapshot bool) ([]client.ExtentBlockWrite, []reservedByteSpan, error) {
+	ranges := visiblePatchRanges(pending, size)
+	blocks := make([]client.ExtentBlockWrite, 0, len(ranges))
+	var spans []reservedByteSpan
+	if snapshot {
+		spans = make([]reservedByteSpan, 0, len(ranges))
+	}
+	for _, w := range ranges {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		p := pending[w.write]
+		data, err := b.blockBytes(ctx, p, path)
+		if err != nil {
+			return nil, nil, err
+		}
+		off := w.start - (int64(p.chunk)*meta.ChunkSize + int64(p.off))
+		end := off + (w.end - w.start)
+		if end > int64(len(data)) {
+			return nil, nil, io.ErrUnexpectedEOF
+		}
+		part := data[off:end]
+		if snapshot {
+			s := reservedByteSpan{start: w.start, end: w.end, blockKey: p.checksum, blockOff: off}
+			whole := len(part) == len(data) && int64(len(data)) == p.size && len(p.checksum) == sha256.Size*2
+			if whole {
+				_, err = hex.Decode(s.digest[:], []byte(p.checksum))
 			}
-			for off := int64(0); off < int64(len(s.data)); off += piece {
-				end := off + piece
-				if end > int64(len(s.data)) {
-					end = int64(len(s.data))
-				}
-				blocks = append(blocks, client.ExtentBlockWrite{
-					Chunk: ch,
-					Off:   s.off + uint32(off),
-					Data:  s.data[off:end],
-				})
+			if !whole || err != nil {
+				s.digest = sha256.Sum256(part)
 			}
+			spans = append(spans, s)
+		}
+		for len(part) > 0 {
+			n := min(len(part), int(client.ExtentBlockSize))
+			blocks = append(blocks, client.ExtentBlockWrite{Chunk: p.chunk, Off: p.off + uint32(off), Data: part[:n]})
+			off += int64(n)
+			part = part[n:]
 		}
 	}
-	return blocks, nil
+	return blocks, spans, nil
 }
 
 var zeroCheckBuf [32 << 10]byte
@@ -1360,49 +1401,185 @@ func (zeroCheckWriter) Write(p []byte) (int, error) {
 	return orig, nil
 }
 
-func copyContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
-	buf := make([]byte, len(zeroCheckBuf))
-	var total int64
-	for {
+// copyContext consumes exactly one span or hole, checking cancellation
+// between reads even when the client synthesizes zeros without doing I/O.
+func copyContext(ctx context.Context, dst io.Writer, src io.Reader, length int64, buf []byte) error {
+	r := io.LimitReader(src, length)
+	for length > 0 {
 		if err := ctx.Err(); err != nil {
-			return total, err
+			return err
 		}
-		n, rerr := src.Read(buf)
+		n, err := r.Read(buf)
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		if n > 0 {
-			if err := ctx.Err(); err != nil {
-				return total, err
-			}
 			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return total, werr
+				return werr
 			}
-			total += int64(n)
+			length -= int64(n)
 		}
-		if rerr == io.EOF {
-			return total, nil
+		if err == io.EOF && length == 0 {
+			return nil
 		}
-		if rerr != nil {
-			return total, rerr
+		if err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF) {
+			return client.ErrConflict
+		}
+		if err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 func (r reservedExtentCreate) matchesBase(st *client.StatResult) bool {
-	return st.ResourceID == r.created.ResourceID && st.Revision == r.created.Revision && st.Size == r.baseSize
+	return st.ResourceID == r.created.ResourceID && st.Revision == r.created.Revision && st.Size == r.base.size
 }
 
-func (r reservedExtentCreate) advance(rev, size int64) reservedExtentCreate {
+func (r reservedExtentCreate) advance(rev int64, img reservedPatchImage) reservedExtentCreate {
 	next := r.created
 	next.Revision = rev
-	return reservedExtentCreate{created: next, baseSize: size}
+	return reservedExtentCreate{created: next, base: img}
 }
 
-func (b *Bridge) hashStagedImage(ctx context.Context, path string, pending []pendingWrite, size int64) ([sha256.Size]byte, error) {
-	image := &sparseImageAt{bridge: b, ctx: ctx, path: path, size: size, writes: pending}
-	d := sha256.New()
-	if _, err := copyContext(ctx, d, io.NewSectionReader(image, 0, size)); err != nil {
-		return [sha256.Size]byte{}, err
+func (img reservedPatchImage) equal(other reservedPatchImage) bool {
+	return img.size == other.size && slices.EqualFunc(img.spans, other.spans, func(a, b reservedByteSpan) bool {
+		return a.start == b.start && a.end == b.end && a.digest == b.digest
+	})
+}
+
+func (b *Bridge) statReservedBase(ctx context.Context, path string, r reservedExtentCreate) (*client.StatResult, error) {
+	st, err := b.client().StatCtx(ctx, path)
+	if client.IsNotFound(err) {
+		return nil, client.ErrResourceMismatch
 	}
-	return [sha256.Size]byte(d.Sum(nil)), nil
+	if err != nil {
+		return nil, err
+	}
+	if st.ResourceID != r.created.ResourceID {
+		return nil, client.ErrResourceMismatch
+	}
+	if !r.matchesBase(st) {
+		return nil, client.ErrConflict
+	}
+	return st, nil
+}
+
+// Only a split span needs a new digest. If the staged block was released,
+// read just the surviving range, fenced by the verified base on both sides.
+func (b *Bridge) clipReservedSpan(ctx context.Context, path string, r reservedExtentCreate, s reservedByteSpan, start, end int64) (reservedByteSpan, error) {
+	if start == s.start && end == s.end {
+		return s, nil
+	}
+	s.blockOff += start - s.start
+	s.start, s.end = start, end
+	blockEnd := s.blockOff + (end - start)
+	if data, ok := b.blocks.stagedBytes(s.blockKey); ok && blockEnd <= int64(len(data)) {
+		s.digest = sha256.Sum256(data[s.blockOff:blockEnd])
+		return s, nil
+	}
+
+	if _, err := b.statReservedBase(ctx, path, r); err != nil {
+		return s, err
+	}
+	h := sha256.New()
+	buf := make([]byte, len(zeroCheckBuf))
+	for pos := start; pos < end; {
+		pageStart := pos
+		plan, err := b.client().GetExtentReadPlan(ctx, path, pos, end-1)
+		if client.IsNotFound(err) {
+			return s, client.ErrResourceMismatch
+		}
+		if isRangeNotSatisfiable(err) || errors.Is(err, client.ErrExtentNotServed) {
+			return s, client.ErrConflict
+		}
+		if err != nil {
+			return s, err
+		}
+		if plan.Size != r.base.size || plan.Revision > 0 && plan.Revision != r.created.Revision {
+			return s, client.ErrConflict
+		}
+		for _, blk := range plan.Blocks {
+			stop := min(end, blk.FileOffset+blk.Length)
+			if stop <= pos {
+				continue
+			}
+			if blk.FileOffset > pos {
+				return s, client.ErrConflict
+			}
+			if blk.Zero {
+				for rem := stop - pos; rem > 0; {
+					if err := ctx.Err(); err != nil {
+						return s, err
+					}
+					n := int(min(rem, int64(len(zeroCheckBuf))))
+					_, _ = h.Write(zeroCheckBuf[:n])
+					rem -= int64(n)
+				}
+				pos = stop
+				continue
+			}
+			off := blk.BlockOffset + (pos - blk.FileOffset)
+			rc, err := b.client().FetchExtentBlockRange(ctx, blk.URL, off, stop-pos)
+			if err != nil {
+				return s, err
+			}
+			err = copyContext(ctx, h, rc, stop-pos, buf)
+			_ = rc.Close()
+			if err != nil {
+				return s, err
+			}
+			pos = stop
+		}
+		if pos == pageStart || pos < end && plan.NextOffset != pos {
+			return s, client.ErrConflict
+		}
+	}
+	if _, err := b.statReservedBase(ctx, path, r); err != nil {
+		return s, err
+	}
+	s.digest = [sha256.Size]byte(h.Sum(nil))
+	return s, nil
+}
+
+// Merge the two ordered lists once. Skip covered base bytes and clip only
+// the fragments that survive both the dirty writes and the new EOF.
+func (b *Bridge) reservedImage(ctx context.Context, path string, r reservedExtentCreate, size int64, dirty []reservedByteSpan) (reservedPatchImage, error) {
+	base := r.base.spans
+	if len(base) == 0 {
+		return reservedPatchImage{size: size, spans: dirty}, nil
+	}
+	img := reservedPatchImage{size: size, spans: make([]reservedByteSpan, 0, len(base)+len(dirty))}
+	var pos int64
+	keepUntil := func(limit int64) error {
+		for len(base) > 0 && base[0].start < limit {
+			s := base[0]
+			start, end := max(pos, s.start), min(limit, s.end)
+			if start < end {
+				part, err := b.clipReservedSpan(ctx, path, r, s, start, end)
+				if err != nil {
+					return err
+				}
+				img.spans = append(img.spans, part)
+			}
+			if s.end > limit {
+				break
+			}
+			base = base[1:]
+		}
+		return nil
+	}
+	for _, s := range dirty {
+		if err := keepUntil(s.start); err != nil {
+			return reservedPatchImage{}, err
+		}
+		img.spans = append(img.spans, s)
+		pos = s.end
+	}
+	if err := keepUntil(size); err != nil {
+		return reservedPatchImage{}, err
+	}
+	return img, nil
 }
 
 func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string, pending []pendingWrite, size int64, base *client.StatResult) (int64, error) {
@@ -1410,60 +1587,42 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 	reserved, firstPatch := b.reservedCreate[ino]
 	b.mu.Unlock()
 	expRes := b.publicationIdentity(ino)
+	recovered := firstPatch && !reserved.matchesBase(base)
 	if firstPatch {
 		expRes = reserved.created.ResourceID
-	}
-	if firstPatch && !reserved.matchesBase(base) {
-		after, next, err := b.verifyReservedPatch(ctx, ino, path, reserved, base)
-		if err != nil {
-			return 0, err
-		}
-		// Writes may have changed the staged image since the lost reply.
-		if size == reserved.sentSize {
-			if reserved.sentSparse {
-				if len(pending) == 0 {
-					return after.Revision, nil
-				}
-				image := &sparseImageAt{bridge: b, ctx: ctx, path: path, size: size, writes: pending}
-				_, err := copyContext(ctx, zeroCheckWriter{}, io.NewSectionReader(image, 0, size))
-				if err == nil {
-					return after.Revision, nil
-				}
-				if !errors.Is(err, client.ErrConflict) {
-					return 0, err
-				}
-			} else {
-				digest, err := b.hashStagedImage(ctx, path, pending, size)
-				if err != nil {
-					return 0, err
-				}
-				if digest == reserved.sentDigest {
-					return after.Revision, nil
-				}
+		if recovered {
+			after, _, err := b.verifyReservedPatch(ctx, ino, path, reserved, base)
+			if err != nil {
+				return 0, err
 			}
+			base = after
 		}
-		base, reserved = after, next
+		// A failed floor can leave the reservation already at the verified
+		// revision. Always retry it before deciding the image is complete.
+		// Applying a floor sets base.Size strictly below the final size.
 		if err := b.applyTruncateFloor(ctx, ino, path, base, size); err != nil {
 			return 0, err
 		}
 		b.mu.Lock()
 		reserved = b.reservedCreate[ino]
 		b.mu.Unlock()
+		if recovered && size == base.Size && len(pending) == 0 {
+			return base.Revision, nil
+		}
 	}
-	blocks, err := b.assemblePatchBlocks(ctx, path, pending)
+	blocks, dirty, err := b.assemblePatch(ctx, path, pending, size, firstPatch)
 	if err != nil {
 		return 0, err
 	}
 	if firstPatch {
-		if len(pending) == 0 {
-			reserved.sentSize, reserved.sentDigest, reserved.sentSparse, reserved.sentValid = size, [sha256.Size]byte{}, true, true
-		} else {
-			digest, err := b.hashStagedImage(ctx, path, pending, size)
-			if err != nil {
-				return 0, err
-			}
-			reserved.sentSize, reserved.sentDigest, reserved.sentSparse, reserved.sentValid = size, digest, false, true
+		desired, err := b.reservedImage(ctx, path, reserved, size, dirty)
+		if err != nil {
+			return 0, err
 		}
+		if recovered && desired.equal(reserved.base) {
+			return base.Revision, nil
+		}
+		reserved.sent, reserved.sentValid = desired, true
 		b.mu.Lock()
 		b.reservedCreate[ino] = reserved
 		b.mu.Unlock()
@@ -1479,7 +1638,7 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 		b.recordLandedRevisionWithSize(ino, landedRev, size)
 		if firstPatch && landedRev > 0 {
 			b.mu.Lock()
-			b.reservedCreate[ino] = reserved.advance(landedRev, size)
+			b.reservedCreate[ino] = reserved.advance(landedRev, reserved.sent)
 			b.mu.Unlock()
 		}
 		return landedRev, nil
@@ -1529,13 +1688,47 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 	return 0, err2
 }
 
+// Verify all spans and holes in one pass, sharing the buffer across ranges.
+func (img reservedPatchImage) verify(ctx context.Context, rc io.Reader) error {
+	buf := make([]byte, len(zeroCheckBuf))
+	var pos int64
+	h := sha256.New()
+	for _, s := range img.spans {
+		if err := copyContext(ctx, zeroCheckWriter{}, rc, s.start-pos, buf); err != nil {
+			return err
+		}
+		h.Reset()
+		if err := copyContext(ctx, h, rc, s.end-s.start, buf); err != nil {
+			return err
+		}
+		if !bytes.Equal(h.Sum(buf[:0]), s.digest[:]) {
+			return client.ErrConflict
+		}
+		pos = s.end
+	}
+	if err := copyContext(ctx, zeroCheckWriter{}, rc, img.size-pos, buf); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	n, err := rc.Read(buf[:1])
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	if n != 0 || err != io.EOF {
+		return client.ErrConflict
+	}
+	return nil
+}
+
 // A lost PATCH reply is only recoverable if the same inode holds the
 // entire attempted image, including holes, throughout the read-back.
 func (b *Bridge) verifyReservedPatch(ctx context.Context, ino meta.Ino, path string, reserved reservedExtentCreate, st *client.StatResult) (*client.StatResult, reservedExtentCreate, error) {
 	if st.ResourceID != reserved.created.ResourceID {
 		return nil, reservedExtentCreate{}, client.ErrResourceMismatch
 	}
-	if !reserved.sentValid || st.Revision <= reserved.created.Revision || st.Size != reserved.sentSize {
+	if !reserved.sentValid || st.Revision <= reserved.created.Revision || st.Size != reserved.sent.size {
 		return nil, reservedExtentCreate{}, client.ErrConflict
 	}
 	if err := ctx.Err(); err != nil {
@@ -1545,40 +1738,17 @@ func (b *Bridge) verifyReservedPatch(ctx context.Context, ino meta.Ino, path str
 	if err != nil {
 		return nil, reservedExtentCreate{}, err
 	}
-	var n int64
-	if reserved.sentSparse {
-		n, err = copyContext(ctx, zeroCheckWriter{}, rc)
-	} else {
-		got := sha256.New()
-		n, err = copyContext(ctx, got, rc)
-		if err == nil && (n != reserved.sentSize || !bytes.Equal(got.Sum(nil), reserved.sentDigest[:])) {
-			err = client.ErrConflict
-		}
-	}
+	err = reserved.sent.verify(ctx, rc)
 	_ = rc.Close()
 	if err != nil {
 		return nil, reservedExtentCreate{}, err
 	}
-	if n != reserved.sentSize {
-		return nil, reservedExtentCreate{}, client.ErrConflict
-	}
-	after, err := b.client().StatCtx(ctx, path)
-	if client.IsNotFound(err) {
-		return nil, reservedExtentCreate{}, client.ErrResourceMismatch
-	}
+	next := reserved.advance(st.Revision, reserved.sent)
+	after, err := b.statReservedBase(ctx, path, next)
 	if err != nil {
 		return nil, reservedExtentCreate{}, err
 	}
-	if after.ResourceID != reserved.created.ResourceID {
-		return nil, reservedExtentCreate{}, client.ErrResourceMismatch
-	}
-	if after.Revision != st.Revision || after.Size != reserved.sentSize {
-		return nil, reservedExtentCreate{}, client.ErrConflict
-	}
 	b.recordLandedRevisionWithSize(ino, st.Revision, st.Size)
-	// Advance the reservation to the verified revision so follow-up PATCHes
-	// remain fenced and can reconcile their own lost replies.
-	next := reserved.advance(st.Revision, st.Size)
 	b.mu.Lock()
 	b.reservedCreate[ino] = next
 	b.mu.Unlock()
@@ -1597,11 +1767,30 @@ func (b *Bridge) applyTruncateFloor(ctx context.Context, ino meta.Ino, path stri
 		return err
 	}
 	if nextRev <= 0 {
+		// Only a completion without a revision still needs to advance
+		// the reservation. Keep the prefix captured for the floor PATCH.
+		b.mu.Lock()
+		res, ok := b.reservedCreate[ino]
+		b.mu.Unlock()
 		nst, serr := b.client().StatCtx(ctx, path)
+		if ok && client.IsNotFound(serr) {
+			return client.ErrResourceMismatch
+		}
 		if serr != nil {
 			return serr
 		}
 		nextRev = nst.Revision
+		if ok {
+			if nst.ResourceID != res.created.ResourceID {
+				return client.ErrResourceMismatch
+			}
+			if !res.sentValid || nextRev <= res.created.Revision || nst.Size != res.sent.size {
+				return client.ErrConflict
+			}
+			b.mu.Lock()
+			b.reservedCreate[ino] = res.advance(nextRev, res.sent)
+			b.mu.Unlock()
+		}
 	}
 	st.Revision = nextRev
 	st.Size = truncLow
@@ -1609,9 +1798,6 @@ func (b *Bridge) applyTruncateFloor(ctx context.Context, ino meta.Ino, path stri
 		b.setVerifyBase(ino, nextRev, v.resID)
 	}
 	b.mu.Lock()
-	if res, ok := b.reservedCreate[ino]; ok {
-		b.reservedCreate[ino] = res.advance(nextRev, truncLow)
-	}
 	if cur, ok := b.truncs[ino]; ok && cur == truncLow {
 		b.truncs[ino] = size
 	}

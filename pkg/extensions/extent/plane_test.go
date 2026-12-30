@@ -3,6 +3,7 @@ package extent
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -4436,7 +4437,12 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 		{"appended-after-lost-patch", "data", "datamore", 3, 2, nil},
 		{"followup-lost-patch", "data", "datamore", 3, 2, nil},
 		{"shrink-then-grow", padded, "\x00da\x00\x00\x00", 4, 3, nil},
+		{"lost-floor-prefix", "data", "da\x00\x00", 4, 3, nil},
+		{"lost-floor-padded", padded, "\x00da\x00\x00\x00", 4, 3, nil},
+		{"lost-floor-edited-prefix", padded, "\x00XX", 3, 2, client.ErrConflict},
+		{"lost-floor-edited-hole", padded, "ada", 3, 2, client.ErrConflict},
 		{"truncate-zero-then-regrow", "data", "\x00\x00\x00\x00", 4, 3, nil},
+		{"transient-before-floor", "data", "\x00\x00\x00\x00", 4, 3, nil},
 		{"same-size-edit-after-floor", "data", "xxxx", 4, 2, client.ErrConflict},
 		{"edit-after-verification", "data", "edit", 3, 2, client.ErrConflict},
 		{"transient-after-verification", "data", "edit", 3, 1, client.ErrConflict},
@@ -4471,29 +4477,32 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 				t.Errorf("reservation = %+v, remote = %s/%d %q", reserved, f.createdID, f.createRev, f.extent["/tmp"])
 			}
 			f.mu.Unlock()
+			lostFloor := strings.HasPrefix(tc.name, "lost-floor-")
 			switch tc.name {
 			case "appended-after-lost-patch", "followup-lost-patch", "edit-after-verification", "transient-after-verification":
 				sum := sha256Hex([]byte("more"))
 				b.StageBlockForTest(sum, []byte("more"))
 				b.AddPendingForTest(ino, 0, 4, sum, 4, 8)
-			case "shrink-then-grow":
-				b.recordTruncate(ino, 3)
-				b.recordTruncate(ino, 6)
-			case "truncate-zero-then-regrow", "same-size-edit-after-floor":
+			case "truncate-zero-then-regrow", "same-size-edit-after-floor", "transient-before-floor":
 				b.recordTruncate(ino, 0)
 				b.recordTruncate(ino, 4)
+			}
+			if lostFloor || tc.name == "shrink-then-grow" {
+				b.recordTruncate(ino, int64(len(tc.initial)/2))
+				b.recordTruncate(ino, int64(len(tc.initial)))
 			}
 			var read atomic.Bool
 			onRead := func(string, string, context.Context) {
 				read.Store(true)
-				switch tc.name {
-				case "followup-lost-patch":
+				if lostFloor || tc.name == "followup-lost-patch" {
 					f.mu.Lock()
 					if f.createRev == 2 {
 						f.losePatchReply = true
 						f.afterComplete = func(string) { f.statFail["/tmp"] = true }
 					}
 					f.mu.Unlock()
+				}
+				switch tc.name {
 				case "same-size-edit-after-floor":
 					f.setAfterComplete(func(string) {
 						f.afterComplete = nil
@@ -4504,7 +4513,7 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 						f.afterHead = nil
 						f.createRev, f.extent[path] = 3, "edit"
 					})
-				case "transient-after-verification":
+				case "transient-after-verification", "transient-before-floor":
 					f.setAfterHead(func(string) {
 						f.afterHead = nil
 						f.failStatus.Store(http.StatusServiceUnavailable)
@@ -4517,16 +4526,35 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			}
 			f.onGetObj.Store(&onRead)
 			err := b.FlushFile(ctx, ino)
-			switch tc.name {
-			case "followup-lost-patch":
+			if lostFloor || tc.name == "followup-lost-patch" {
 				if err == nil || !read.Load() || !b.HasUncommitted(ino) {
 					t.Fatalf("lost follow-up PATCH reply = %v, read = %t, uncommitted = %t", err, read.Load(), b.HasUncommitted(ino))
 				}
 				f.mu.Lock()
 				delete(f.statFail, "/tmp")
 				f.losePatchReply, f.afterComplete = false, nil
+				if lostFloor {
+					if want := tc.initial[:len(tc.initial)/2]; f.createRev != 3 || f.extent["/tmp"] != want {
+						t.Errorf("lost floor landed %q at rev %d, want %q at rev 3", f.extent["/tmp"], f.createRev, want)
+					}
+					if tc.wantErr != nil {
+						// Model a different writer winning the same revision and size.
+						f.extent["/tmp"] = tc.want
+						f.blocks[sha256Hex([]byte(tc.want))] = []byte(tc.want)
+					}
+				}
 				f.mu.Unlock()
 				read.Store(false)
+				err = b.FlushFile(ctx, ino)
+			}
+			switch tc.name {
+			case "transient-before-floor":
+				res := b.reservedCreate[ino]
+				if err == nil || !read.Load() || !b.HasUncommitted(ino) || res.created.Revision != 2 ||
+					!res.sentValid || res.sent.size != 0 || f.contentOf("/tmp") != "data" {
+					t.Fatalf("failed floor = %v, reservation = %+v, data = %q", err, res, f.contentOf("/tmp"))
+				}
+				f.failStatus.Store(0)
 				err = b.FlushFile(ctx, ino)
 			case "same-size-edit-after-floor":
 				if err == nil || !read.Load() || !b.HasUncommitted(ino) {
@@ -4569,6 +4597,125 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 	}
 }
 
+func TestExtentReservedPatchOverlaps(t *testing.T) {
+	b := NewBridge(Config{})
+	t.Cleanup(func() { _ = b.Shutdown() })
+	ctx := t.Context()
+	stage := func(off uint32, data string) pendingWrite {
+		key := sha256Hex([]byte(data))
+		b.StageBlockForTest(key, []byte(data))
+		return pendingWrite{off: off, checksum: key, size: int64(len(data))}
+	}
+	first := stage(1, "abcdef")
+	writes := []pendingWrite{first, stage(3, "XY")}
+	blocks, spans, err := b.assemblePatch(ctx, "/tmp", writes, 8, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(blocks) != 3 || len(spans) != 3 || spans[2].blockKey != first.checksum || spans[2].blockOff != 4 {
+		t.Fatalf("overlapping writes produced blocks %v, spans %+v", blocks, spans)
+	}
+	for i, want := range []string{"ab", "XY", "ef"} {
+		if string(blocks[i].Data) != want || blocks[i].Off != uint32(1+2*i) || spans[i].digest != sha256.Sum256([]byte(want)) {
+			t.Errorf("block %d = %+v, span = %+v, want %q", i, blocks[i], spans[i], want)
+		}
+	}
+	// Both sides of the overwrite and a clipped suffix come from the
+	// original staged block. No client is available for a remote read.
+	r := reservedExtentCreate{base: reservedPatchImage{size: 8, spans: spans}}
+	_, dirty, err := b.assemblePatch(ctx, "/tmp", []pendingWrite{stage(2, "123")}, 6, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := b.reservedImage(ctx, "/tmp", r, 6, dirty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := img.verify(ctx, strings.NewReader("\x00a123e")); err != nil {
+		t.Fatalf("verify clipped image %+v: %v", img, err)
+	}
+	if err := r.base.verify(ctx, strings.NewReader("\x00abXYef\x00")); err != nil {
+		t.Fatalf("base changed during overlay: %v", err)
+	}
+	for _, data := range []string{"\x00abXYef", "\x00abXYef!", "\x00abXYef\x00!"} {
+		if err := r.base.verify(ctx, strings.NewReader(data)); !errors.Is(err, client.ErrConflict) {
+			t.Errorf("verify %q = %v, want conflict", data, err)
+		}
+	}
+}
+
+func TestExtentReservedPatchUnstagedPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"intact", nil},
+		{"edited", client.ErrConflict},
+		{"replaced", client.ErrResourceMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeV2(t)
+			f.seedExtent(t, "/tmp", "\x00data\x00")
+			b := NewBridge(Config{Client: client.New(f.URL, "")})
+			t.Cleanup(func() { _ = b.Shutdown() })
+			r := reservedExtentCreate{
+				created: client.CreateFileResult{ResourceID: f.ids["/tmp"], Revision: 3},
+				base: reservedPatchImage{size: 6, spans: []reservedByteSpan{
+					{start: 1, end: 5, digest: sha256.Sum256([]byte("data")), blockKey: sha256Hex([]byte("data"))},
+				}},
+			}
+			onRead := func(_ string, rng string, _ context.Context) {
+				if rng != "bytes=1-2" {
+					t.Errorf("fetched %q, want only retained prefix", rng)
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				switch tc.name {
+				case "edited":
+					f.createRev = 4
+				case "replaced":
+					f.ids["/tmp"] = "other"
+				}
+			}
+			f.onGetObj.Store(&onRead)
+			img, err := b.reservedImage(t.Context(), "/tmp", r, 3, nil)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("clip = %v, want %v", err, tc.want)
+			}
+			if err == nil && (len(img.spans) != 1 || img.spans[0].digest != sha256.Sum256([]byte("da"))) {
+				t.Errorf("clipped prefix = %+v", img)
+			}
+		})
+	}
+}
+
+func BenchmarkExtentReservedPatchSnapshotSparse(b *testing.B) {
+	const pageSize = 4 << 10
+	page := []byte(strings.Repeat("x", pageSize))
+	key := sha256Hex(page)
+	for _, size := range []int64{1 << 20, 128 << 20, 1 << 30} {
+		b.Run(fmt.Sprintf("%dMiB", size>>20), func(b *testing.B) {
+			bridge := NewBridge(Config{})
+			b.Cleanup(func() { _ = bridge.Shutdown() })
+			bridge.StageBlockForTest(key, page)
+			chunk, off, _ := client.ChunkOffset(size - pageSize)
+			pending := []pendingWrite{{chunk: chunk, off: off, checksum: key, size: pageSize}}
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				blocks, dirty, err := bridge.assemblePatch(ctx, "/tmp", pending, size, true)
+				if err != nil {
+					b.Fatal(err)
+				}
+				img, err := bridge.reservedImage(ctx, "/tmp", reservedExtentCreate{}, size, dirty)
+				if err != nil || len(blocks) != 1 || len(img.spans) != 1 || img.spans[0].start != size-pageSize {
+					b.Fatalf("snapshot = %+v, blocks = %d, err = %v", img, len(blocks), err)
+				}
+			}
+		})
+	}
+}
+
 func TestExtentVerifyReservedPatchHonorsCancel(t *testing.T) {
 	const largeSize int64 = 1 << 40 // 1 TiB logical sparse file; zero memory allocated
 	for _, tc := range []struct {
@@ -4576,7 +4723,7 @@ func TestExtentVerifyReservedPatchHonorsCancel(t *testing.T) {
 		withBlock bool
 	}{
 		{"sparse-readback", false},
-		{"sparse-staged-hash", true},
+		{"sparse-readback-with-tail", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -4588,18 +4735,9 @@ func TestExtentVerifyReservedPatchHonorsCancel(t *testing.T) {
 					w.Header().Set("X-Dat9-Content-Layout", string(client.ContentLayoutExtent))
 					w.Header().Set("X-Dat9-Resource-ID", "res-sparse")
 					w.Header().Set("X-Dat9-Mode", fmt.Sprint(0o600))
-					if tc.withBlock {
-						w.Header().Set("X-Dat9-Revision", "1")
-						w.Header().Set("Content-Length", "0")
-					} else {
-						w.Header().Set("X-Dat9-Revision", "2")
-						w.Header().Set("Content-Length", fmt.Sprint(largeSize))
-					}
+					w.Header().Set("X-Dat9-Revision", "2")
+					w.Header().Set("Content-Length", fmt.Sprint(largeSize))
 					w.WriteHeader(http.StatusOK)
-					if tc.withBlock {
-						reached.Store(true)
-						time.AfterFunc(50*time.Millisecond, cancel)
-					}
 				case http.MethodGet:
 					w.Header().Set("Content-Type", "application/json")
 					w.Header().Set("X-Dat9-Content-Layout", string(client.ContentLayoutExtent))
@@ -4619,6 +4757,7 @@ func TestExtentVerifyReservedPatchHonorsCancel(t *testing.T) {
 			t.Cleanup(srv.Close)
 			cl := client.New(srv.URL, "")
 			b := NewBridge(Config{Client: cl, RemoteRoot: "/", CacheDir: engineCacheDir(t)})
+			t.Cleanup(func() { _ = b.Shutdown() })
 			ino := inoFor("/tmp")
 			mode := uint32(0o600)
 			res := client.CreateFileResult{Revision: 1, ResourceID: "res-sparse", ContentLayout: client.ContentLayoutExtent, Mode: &mode}
@@ -4629,12 +4768,13 @@ func TestExtentVerifyReservedPatchHonorsCancel(t *testing.T) {
 			b.freshCreate[ino] = true
 			b.layoutPending[ino] = true
 			b.layoutPendingID[ino] = res.ResourceID
+			sent := reservedPatchImage{size: largeSize}
 			if tc.withBlock {
-				b.reservedCreate[ino] = reservedExtentCreate{created: res}
+				sent.spans = []reservedByteSpan{{start: largeSize - 4, end: largeSize, digest: sha256.Sum256([]byte("tail"))}}
 			} else {
 				b.truncs[ino] = largeSize
-				b.reservedCreate[ino] = reservedExtentCreate{created: res, sentSize: largeSize, sentSparse: true, sentValid: true}
 			}
+			b.reservedCreate[ino] = reservedExtentCreate{created: res, sent: sent, sentValid: true}
 			b.mu.Unlock()
 			if tc.withBlock {
 				sum := sha256Hex([]byte("tail"))

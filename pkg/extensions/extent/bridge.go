@@ -199,13 +199,26 @@ type pendingWrite struct {
 	size     int64  // visible length
 }
 
+// The digest covers [start, end). The staged block and offset let us
+// recompute a digest when a later truncate or overwrite splits the span.
+type reservedByteSpan struct {
+	start, end int64
+	digest     [sha256.Size]byte
+	blockKey   string
+	blockOff   int64
+}
+
+// Spans are immutable, sorted and disjoint. All gaps up to size are zero.
+type reservedPatchImage struct {
+	size  int64
+	spans []reservedByteSpan
+}
+
 type reservedExtentCreate struct {
-	created    client.CreateFileResult
-	baseSize   int64
-	sentSize   int64
-	sentDigest [sha256.Size]byte
-	sentSparse bool
-	sentValid  bool
+	created   client.CreateFileResult
+	base      reservedPatchImage
+	sent      reservedPatchImage
+	sentValid bool
 }
 
 type createModeRetry struct {
