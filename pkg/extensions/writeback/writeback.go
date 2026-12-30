@@ -480,9 +480,10 @@ func removeCacheAncestorGen(list []uint64, gen uint64) []uint64 {
 // inlineCreate keeps the original creation permissions and the server's
 // reservation across failures of the legacy chmod or conditional upload.
 type inlineCreate struct {
-	mode    uint32
-	seq     uint64
-	created client.CreateFileResult
+	mode     uint32
+	seq      uint64
+	createID string
+	created  client.CreateFileResult
 }
 
 type bufferingHandle struct {
@@ -4932,15 +4933,26 @@ func (w *Writeback) sharedMain() bool {
 }
 
 func (w *Writeback) setRemoteMode(ctx context.Context, path, resourceID string, mode uint32, byInode bool) error {
+	perm := remoteChmodMode(mode)
 	if !byInode {
-		resourceID = ""
-	} else if resourceID == "" {
+		return retryPostUploadMode(ctx, func() error {
+			return w.opts.Client.ChmodCtx(ctx, w.remotePath(path), perm)
+		})
+	}
+	if resourceID == "" {
 		return syscall.ESTALE
 	}
-	target := client.CreateFileResult{ResourceID: resourceID}
-	err := chmodRemote(ctx, w.opts.Client, w.remotePath(path), target, remoteChmodMode(mode), false)
-	if errors.Is(err, client.ErrResourceMismatch) {
-		return syscall.ESTALE
+	// A descriptor must keep targeting the original inode even if its
+	// pathname now names a different file.
+	_, err := w.opts.Client.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{NodeID: resourceID, Mode: &perm})
+	var me *client.V2MetaError
+	if errors.As(err, &me) {
+		if me.Code == client.V2MetaErrCodeNotFound {
+			return syscall.ESTALE
+		}
+		if setAttrUnsupported(me) {
+			return syscall.EOPNOTSUPP
+		}
 	}
 	return err
 }
@@ -6680,7 +6692,7 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 		dirty, unlinked, truncPending := h.dirty, h.unlinked, h.trunc && h.buf == nil
 		conflictErr := h.unresolvedConflictErrLocked()
 		retryMode, retryCreate := h.retryMode, h.isNew && h.stagedToCache
-		reserved := h.create != nil && h.create.created.Revision > 0
+		reserved := h.create != nil && h.create.createID != ""
 		commitSize := h.syncWaitDeadlineSizeLocked()
 		large := h.buf != nil && h.buf.Size() >= commitInlineStreamThreshold
 		h.mu.Unlock()
@@ -11253,7 +11265,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 			selfSize, selfSum := h.selfLandSize, h.selfLandSum
 			h.mu.Unlock()
 			if selfSize > 0 {
-				if rev, aerr := verifySelfLanding(ctx, h.w.opts.Client, h.w.remotePath(commitPath), selfSize, selfSum, baseRev, ""); aerr == nil && rev > 0 {
+				if rev, aerr := verifySelfLanding(ctx, h.w.opts.Client, h.w.remotePath(commitPath), selfSize, selfSum, baseRev, "", nil); aerr == nil && rev > 0 {
 					h.w.landedAt(commitPath, rev, selfSize, 0, nil)
 					h.mu.Lock()
 					h.baseRev = rev
@@ -11337,13 +11349,19 @@ const selfLandVerifyWindow = 1 << 20
 
 // verifySelfLanding returns a newer revision only if the same remote file
 // holds the whole image. A legacy create may have no inode to compare.
-func verifySelfLanding(ctx context.Context, c *client.Client, rp string, size int64, want [sha256.Size]byte, baseRev int64, resourceID string) (int64, error) {
+func verifySelfLanding(ctx context.Context, c *client.Client, rp string, size int64, want [sha256.Size]byte, baseRev int64, resourceID string, expectedMode *uint32) (int64, error) {
+	modeMatches := func(st *client.StatResult) bool {
+		return resourceID != "" || expectedMode == nil || st.HasMode && remoteChmodMode(st.Mode) == remoteChmodMode(*expectedMode)
+	}
 	st, err := c.StatCtx(ctx, rp)
 	if err != nil {
 		return 0, err
 	}
 	if resourceID != "" && st.ResourceID != resourceID {
 		return 0, client.ErrResourceMismatch
+	}
+	if !modeMatches(st) {
+		return 0, client.ErrConflict
 	}
 	if st.Revision <= baseRev {
 		return 0, nil
@@ -11373,6 +11391,9 @@ func verifySelfLanding(ctx context.Context, c *client.Client, rp string, size in
 	after, err := c.StatCtx(ctx, rp)
 	if err != nil {
 		return 0, err
+	}
+	if !modeMatches(after) {
+		return 0, client.ErrConflict
 	}
 	if after.ResourceID != st.ResourceID {
 		return 0, client.ErrResourceMismatch
@@ -11427,7 +11448,7 @@ func (h *bufferingHandle) commitReaderOptHook(
 	unlockCommit := w.commitLocks.lock(path)
 	defer unlockCommit()
 	verifyCreate := func() (int64, error) {
-		return verifySelfLanding(ctx, w.opts.Client, rp, size, streamSum, create.created.Revision, create.created.ResourceID)
+		return verifySelfLanding(ctx, w.opts.Client, rp, size, streamSum, create.created.Revision, create.created.ResourceID, &create.mode)
 	}
 	if create != nil {
 		// A previous PUT may have landed without a reply. Check before
@@ -11439,9 +11460,9 @@ func (h *bufferingHandle) commitReaderOptHook(
 		}
 		// Never discover a new base for a mode-bearing create: a raced
 		// occupant belongs to someone else, even at the same revision.
-		err := createForUpload(ctx, w.opts.Client, rp, client.ContentLayoutSingle, create.mode, size == 0, &create.created, func(result client.CreateFileResult) error {
+		err := createForUpload(ctx, w.opts.Client, rp, client.ContentLayoutSingle, create.mode, size == 0, &create.createID, &create.created, func() error {
 			h.mu.Lock()
-			h.create = &inlineCreate{mode: create.mode, seq: create.seq, created: result}
+			h.create = new(*create)
 			h.mu.Unlock()
 			return nil
 		})
@@ -12528,7 +12549,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		}
 		return nil
 	}
-	reserved := h.create != nil && h.create.created.Revision > 0
+	reserved := h.create != nil && h.create.createID != ""
 	h.mu.Unlock()
 	if err := h.finishStreaming(ctx); err != nil {
 		return err

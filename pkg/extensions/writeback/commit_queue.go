@@ -85,9 +85,10 @@ type CommitEntry struct {
 	// which is stronger than comparing revisions: a revision can legitimately
 	// advance for reasons unrelated to who wrote the bytes.
 	LandedResourceID string
-	// created is the empty inode reserved by a single mode-bearing upload.
-	// Retain its CAS across retries without changing the staged payload base.
-	created client.CreateFileResult
+	// Keep the create request and then its reservation across retries
+	// without changing the staged payload base.
+	createID string
+	created  client.CreateFileResult
 	// After recovery a chmod may separate the payload's put generation
 	// from PendingIndexGen, which still guards exact metadata cleanup.
 	pendingPutGen uint64
@@ -1811,9 +1812,10 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 		PayloadBaseRevSet: true,
 		PendingIndexGen:   meta.Generation,
 		pendingPutGen:     meta.PutGen(),
-		created:           meta.CreatedFile(),
 	}
-	if entry.created.Revision > 0 {
+	if meta.HasCreate() {
+		entry.createID = meta.CreateID
+		entry.created = meta.CreatedFile()
 		entry.LandedResourceID = entry.created.ResourceID
 		entry.DisableAutoResolveLWW = true
 	}
@@ -2539,7 +2541,7 @@ func (cq *CommitQueue) verifyReservedUpload(ctx context.Context, entry *CommitEn
 		return 0
 	}
 	sum := [sha256.Size]byte(d.Sum(nil))
-	rev, _ := verifySelfLanding(ctx, cq.client, cq.remotePath(entry.Path), entry.Size, sum, entry.created.Revision, entry.created.ResourceID)
+	rev, _ := verifySelfLanding(ctx, cq.client, cq.remotePath(entry.Path), entry.Size, sum, entry.created.Revision, entry.created.ResourceID, &entry.Mode)
 	return rev
 }
 
@@ -2620,7 +2622,7 @@ func (cq *CommitQueue) batchWriteEligible(entry *CommitEntry) bool {
 		return false
 	}
 	// Batch items cannot bind the upload to a reserved resource ID.
-	if entry.created.Revision > 0 {
+	if entry.createID != "" || entry.created.Revision > 0 {
 		return false
 	}
 	if cq.closeSync && !cq.client.CachedBatchWriteModeSupported() && needsModeCreate(entry.Kind, entry.BaseRev, entry.HasMode, entry.Mode) {
@@ -3168,20 +3170,20 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 	}
 
 	createMode := needsModeCreate(entry.Kind, expectedRevision, entry.HasMode, entry.Mode)
-	if entry.created.Revision > 0 || createMode && (cq.closeSync || cq.client.CachedBatchWriteModeSupported()) {
+	if entry.createID != "" || entry.created.Revision > 0 || createMode && (cq.closeSync || cq.client.CachedBatchWriteModeSupported()) {
 		layout := client.ContentLayoutSingle
 		if cq.extentTakeover && entry.Size > 0 && cq.extentRouteFor(entry.Path, entry.Size) {
 			layout = client.ContentLayoutExtent
 		}
 		// A conflicting occupant is never a safe target for this create.
 		entry.DisableAutoResolveLWW = true
-		err := createForUpload(ctx, cq.client, apiPath, layout, entry.Mode, entry.Size == 0, &entry.created, func(created client.CreateFileResult) error {
-			entry.LandedResourceID = created.ResourceID
+		err := createForUpload(ctx, cq.client, apiPath, layout, entry.Mode, entry.Size == 0, &entry.createID, &entry.created, func() error {
+			entry.LandedResourceID = entry.created.ResourceID
 			if cq.index == nil {
 				return nil
 			}
 			putGen := cmp.Or(entry.pendingPutGen, entry.PendingIndexGen)
-			return cq.index.RecordCreateIfGeneration(entry.Path, putGen, created)
+			return cq.index.RecordCreateIfGeneration(entry.Path, putGen, entry.createID, entry.created)
 		})
 		if err != nil {
 			return 0, err
@@ -3355,7 +3357,7 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 		}
 	}
 	needsChmod := !remoteModeAlreadyApplied && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode)
-	if entry.created.Mode != nil {
+	if entry.created.Revision > 0 && entry.created.Mode != nil {
 		// A later explicit chmod can also restore 0644 over a private create.
 		needsChmod = !entry.created.ModeApplied(remoteChmodMode(applyMode))
 	}

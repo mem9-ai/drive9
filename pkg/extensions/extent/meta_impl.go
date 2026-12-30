@@ -1150,8 +1150,8 @@ func (b *Bridge) InvalidateChunkCache(ctx meta.Context, ino meta.Ino, indx uint3
 	return 0
 }
 
-// commit lands the pending slices server-side: PATCH for existing extent
-// files, a sequential extent session for fresh ones.
+// commit uses PATCH for existing extents and mode-bearing creates. Only a
+// fresh file with default permissions can start with a sequential session.
 func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrite, size int64) error {
 	if len(pending) == 0 {
 		return b.flushTruncateOnly(ctx, ino, size)
@@ -1215,6 +1215,26 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 		if !b.client().WarmCompletionIdentity(ctx) {
 			return fmt.Errorf("create %s: server does not advertise completion_identity_v1, so the landed object cannot be attributed to this descriptor", path)
 		}
+		// A sequential session cannot establish initial permissions. Reserve
+		// the inode first so the very first PATCH is fenced by its identity.
+		if mode, ok := b.ModeOf(ino); ok && mode != 0o644 {
+			created, err := b.createEmptyExtent(ctx, ino, path)
+			if err != nil {
+				return err
+			}
+			if created.ContentLayout != client.ContentLayoutExtent || created.ResourceID == "" || created.Revision <= 0 {
+				return fmt.Errorf("create %s: missing extent layout, identity or revision", path)
+			}
+			b.mu.Lock()
+			b.layoutPending[ino] = true
+			b.layoutPendingID[ino] = created.ResourceID
+			b.mu.Unlock()
+			b.recordLandedRevisionWithSize(ino, created.Revision, 0)
+			st = &client.StatResult{Revision: created.Revision, ResourceID: created.ResourceID, ContentLayout: created.ContentLayout}
+			fresh = false
+		}
+	}
+	if fresh {
 		landed := ""
 		landedRev := int64(0)
 		upctx := client.WithCompletedResourceSink(ctx, &landed)
@@ -1258,7 +1278,6 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 	}
 
 	b.mu.Lock()
-	mode := b.modes[ino]
 	delete(b.commitErr, ino)
 	delete(b.verifyBase, ino)
 	delete(b.layoutPending, ino)
@@ -1270,9 +1289,6 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 	b.surgicalDeletePending(ino, pending)
 	b.releaseCommitted(ino, pending)
 	b.clearBufferedLength(ino, size)
-	if fresh && mode != 0 && mode != 0o644 {
-		_ = b.client().ChmodCtx(ctx, path, uint32(mode))
-	}
 	return nil
 }
 
@@ -1557,7 +1573,11 @@ func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path strin
 	if mode, ok := b.ModeOf(ino); ok && mode != 0o644 {
 		requested = &mode
 	}
-	return b.client().CreateFileWithModeCtx(ctx, path, client.ContentLayoutExtent, requested)
+	created, err := b.client().CreateFileWithModeCtx(ctx, path, client.ContentLayoutExtent, requested)
+	if err == nil && requested != nil && !created.ModeApplied(*requested) {
+		err = b.client().ChmodCtx(ctx, path, *requested)
+	}
+	return created, err
 }
 
 func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path string, size int64, snapTruncSeq uint64) error {
@@ -1584,6 +1604,9 @@ func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path
 			}
 		}
 	} else {
+		if mode, ok := b.ModeOf(ino); ok && mode != 0o644 {
+			return fmt.Errorf("create %s: server cannot create an extent with initial permissions", path)
+		}
 		if rmErr := b.client().DeleteFileConditionalCtx(ctx, path, rev, createdID); rmErr != nil {
 			return fmt.Errorf("remove fallback placeholder %s: %w", path, rmErr)
 		}
@@ -1607,7 +1630,6 @@ func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path
 		b.recordLandedRevisionWithSize(ino, landedRev, size)
 	}
 	b.mu.Lock()
-	mode := b.modes[ino]
 	delete(b.verifyBase, ino)
 	delete(b.layoutPending, ino)
 	delete(b.freshCreate, ino)
@@ -1619,9 +1641,6 @@ func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path
 	delete(b.mtimes, ino)
 	b.mu.Unlock()
 	b.clearBufferedLength(ino, size)
-	if mode != 0 && mode != 0o644 && (!nativeExtent || !created.ModeApplied(mode)) {
-		_ = b.client().ChmodCtx(ctx, path, mode)
-	}
 	return nil
 }
 
@@ -2804,7 +2823,6 @@ func (b *Bridge) flushFile(ctx context.Context, ino meta.Ino, finalize bool) err
 	b.mu.Lock()
 	size, has := b.sizes[ino]
 	path, mapped := b.paths[ino]
-	mode, hasMode := b.modes[ino]
 	wasFresh := b.freshCreate[ino]
 	b.mu.Unlock()
 	if finalize && has && mapped && size == 0 {
@@ -2846,9 +2864,6 @@ func (b *Bridge) flushFile(ctx context.Context, ino meta.Ino, finalize bool) err
 				delete(b.mtimes, ino)
 				b.mu.Unlock()
 				b.recordLandedRevisionWithSize(ino, rev, 0)
-			}
-			if hasMode && mode != 0 && mode != 0o644 && !created.ModeApplied(mode) {
-				_ = b.client().ChmodCtx(ctx, path, mode)
 			}
 		} else if wasFresh {
 			b.mu.Lock()
@@ -2961,7 +2976,6 @@ func (b *Bridge) MaterializeEmpty(ctx context.Context, ino meta.Ino) error {
 		b.markEmptyPlaceholder(path, rev, createdID)
 	}
 	b.mu.Lock()
-	mode, hasMode := b.modes[ino]
 	if nativeExtent {
 		delete(b.freshCreate, ino)
 	}
@@ -2971,9 +2985,6 @@ func (b *Bridge) MaterializeEmpty(ctx context.Context, ino meta.Ino) error {
 		}
 	}
 	b.mu.Unlock()
-	if hasMode && mode != 0 && mode != 0o644 && !created.ModeApplied(mode) {
-		_ = b.client().ChmodCtx(ctx, path, mode)
-	}
 	return nil
 }
 

@@ -64,8 +64,10 @@ type fakeV2 struct {
 	afterComplete func(path string)
 	// createEcho makes the create response echo the created object's
 	// identity (as a server implementing the echo contract does).
-	createEcho  bool
-	createModes map[string]uint32
+	createEcho   bool
+	nativeCreate bool
+	denyChmod    bool
+	createModes  map[string]uint32
 	// noIdentityCapability makes /v1/status withhold completion_identity_v1,
 	// like a server that predates the contract.
 	noIdentityCapability bool
@@ -209,7 +211,8 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			if hook := f.afterHead; hook != nil {
 				defer hook(path)
 			}
-			if f.statGone && (f.extent[path] != "" || f.hasClassic(path)) {
+			_, isExtent := f.extent[path]
+			if f.statGone && (isExtent || f.hasClassic(path)) {
 				http.Error(w, "not found", http.StatusNotFound)
 				return
 			}
@@ -221,11 +224,15 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			case f.dirs[path]:
 				w.Header().Set("X-Dat9-IsDir", "true")
 				w.WriteHeader(200)
-			case f.extent[path] != "":
+			case isExtent:
 				w.Header().Set("X-Dat9-Content-Layout", "extent")
 				w.Header().Set("X-Dat9-Revision", "3")
 				w.Header().Set("X-Dat9-Resource-ID", f.ids[path])
-				w.Header().Set("X-Dat9-Mode", "420") // 0644
+				mode, ok := f.createModes[path]
+				if !ok {
+					mode = 0o644
+				}
+				w.Header().Set("X-Dat9-Mode", fmt.Sprint(mode))
 				w.Header().Set("Content-Length", fmt.Sprint(len(f.extent[path])))
 				w.WriteHeader(200)
 			case f.hasClassic(path):
@@ -305,8 +312,9 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			_ = json.NewEncoder(w).Encode(client.ExtentReadPlan{Size: int64(len(content)), Revision: 3, Blocks: blocks})
 		case http.MethodPatch:
 			var body struct {
-				NewSize     int64                     `json:"new_size"`
-				DirtyBlocks []client.ExtentDirtyBlock `json:"dirty_blocks"`
+				ExpectedRevision int64                     `json:"expected_revision"`
+				NewSize          int64                     `json:"new_size"`
+				DirtyBlocks      []client.ExtentDirtyBlock `json:"dirty_blocks"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			// The wire contract mirrors initiate: a PATCH bound to an
@@ -324,6 +332,9 @@ func newFakeV2(t *testing.T) *fakeV2 {
 				}
 			}
 			f.mu.Lock()
+			if f.nativeCreate && f.patches == 0 && (body.ExpectedRevision != 1 || r.Header.Get("X-Dat9-Expected-Resource") != f.ids[path]) {
+				t.Errorf("first PATCH missing create preconditions: rev=%d headers=%v", body.ExpectedRevision, r.Header)
+			}
 			f.patches++
 			f.patchPaths = append(f.patchPaths, path)
 			f.lastPatch = &fakePatch{path: path, newSize: body.NewSize, dirty: body.DirtyBlocks}
@@ -336,19 +347,23 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			_ = json.NewEncoder(w).Encode(client.ExtentWritePlan{UploadID: "u1", NewSize: body.NewSize, Blocks: blocks})
 		case http.MethodPost:
 			if _, isCreate := r.URL.Query()["create"]; isCreate {
-				// POST <path>?create=1: materialize an empty classic file.
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				if f.extent[path] != "" || f.hasClassic(path) || f.dirs[path] {
+				if _, exists := f.extent[path]; exists || f.hasClassic(path) || f.dirs[path] {
 					http.Error(w, "exists", http.StatusConflict)
 					return
 				}
-				f.classic[path] = ""
+				resp := map[string]any{"revision": 1}
+				if f.nativeCreate && r.URL.Query().Get("layout") == "extent" {
+					f.extent[path] = ""
+					resp["content_layout"] = client.ContentLayoutExtent
+				} else {
+					f.classic[path] = ""
+				}
 				f.nextID++
 				f.ids[path] = fmt.Sprintf("res-%d", f.nextID)
 				createdID := f.ids[path]
 				echo := f.createEcho
-				resp := map[string]any{"revision": 1}
 				if f.createModes != nil && r.URL.Query().Has("mode") {
 					m, _ := strconv.ParseUint(r.URL.Query().Get("mode"), 10, 32)
 					f.createModes[path] = uint32(m)
@@ -402,6 +417,10 @@ func newFakeV2(t *testing.T) *fakeV2 {
 				}
 				f.chmods[path] = body.Mode
 				f.mu.Unlock()
+				if f.denyChmod {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
 				w.WriteHeader(http.StatusOK)
 				return
 			}
@@ -4111,6 +4130,7 @@ func TestExtentDurabilityIsCloseToOpenForEveryProfile(t *testing.T) {
 
 func TestLocalSetAttrBeforeMaterializationPreservesModeAndMtime(t *testing.T) {
 	f := newFakeV2(t)
+	f.nativeCreate = true // No mode echo: exercise the pre-PATCH chmod fallback.
 	f.setDir("/d", true)
 	h := newTestHandler(t, f, 0)
 	ctx := context.Background()
@@ -4223,21 +4243,51 @@ func TestMaterializeEmptyAndSecondOpenUnderNonRootRemoteRoot(t *testing.T) {
 }
 
 func TestEmptyExtentCreateAppliesPrivateMode(t *testing.T) {
-	f := newFakeV2(t)
-	f.createModes = make(map[string]uint32)
-	h := newTestHandler(t, f, 0)
-	res, err := h.Do(t.Context(), &fs.Op{Kind: fs.OpCreate, Path: "/tmp",
-		Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, Mode: 0o600, HasMode: true},
-		func(context.Context, *fs.Op) (fs.Result, error) { return fs.Result{}, syscall.ENOENT })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := res.Handle.Release(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.createModes["/tmp"] != 0o600 || len(f.chmods) != 0 {
-		t.Fatalf("created modes = %v, chmods = %v", f.createModes, f.chmods)
+	for _, mode := range []uint32{0o600, 0} {
+		for _, tc := range []struct {
+			name, data string
+			native     bool
+			wantChmod  bool
+		}{
+			{"empty", "", true, false},
+			{"written", "data", true, false},
+			{"chmod-denied", "data", true, true},
+			{"single-layout", "data", false, false},
+		} {
+			t.Run(fmt.Sprintf("%04o/%s", mode, tc.name), func(t *testing.T) {
+				f := newFakeV2(t)
+				f.nativeCreate, f.denyChmod = tc.native, true
+				if !tc.wantChmod {
+					f.createModes = make(map[string]uint32)
+				}
+				h := newTestHandler(t, f, 0)
+				res, err := h.Do(t.Context(), &fs.Op{Kind: fs.OpCreate, Path: "/tmp",
+					Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, Mode: mode, HasMode: true},
+					func(context.Context, *fs.Op) (fs.Result, error) { return fs.Result{}, syscall.ENOENT })
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.data != "" {
+					if err := res.Handle.Write(t.Context(), 0, []byte(tc.data)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				err = res.Handle.Release(t.Context())
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if !tc.native || tc.wantChmod {
+					chmod, attempted := f.chmods["/tmp"]
+					if err == nil || f.patches != 0 || len(f.creates) != 0 || attempted != tc.wantChmod || attempted && chmod != mode {
+						t.Fatalf("unsafe create: err=%v patches=%d streams=%v chmods=%v", err, f.patches, f.creates, f.chmods)
+					}
+					return
+				}
+				gotMode, applied := f.createModes["/tmp"]
+				gotData, exists := f.extent["/tmp"]
+				if err != nil || !applied || gotMode != mode || !exists || gotData != tc.data || len(f.chmods) != 0 || len(f.creates) != 0 {
+					t.Fatalf("err = %v, modes = %v, extents = %v, chmods = %v, streams = %v", err, f.createModes, f.extent, f.chmods, f.creates)
+				}
+			})
+		}
 	}
 }

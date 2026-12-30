@@ -942,6 +942,16 @@ func (r CreateFileResult) ModeApplied(mode uint32) bool {
 	return r.Mode != nil && *r.Mode == mode
 }
 
+type createIDKey struct{}
+
+// WithCreateID lets retries of the same file creation reuse its server-side identity.
+func WithCreateID(ctx context.Context, createID string) context.Context {
+	if createID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, createIDKey{}, createID)
+}
+
 // CreateFileWithModeCtx sets an optional initial mode, including explicit zero.
 // An extent request can fall back to a single-layout placeholder on old servers.
 func (c *Client) CreateFileWithModeCtx(ctx context.Context, path string, layout ContentLayout, mode *uint32) (CreateFileResult, error) {
@@ -955,6 +965,9 @@ func (c *Client) CreateFileWithModeCtx(ctx context.Context, path string, layout 
 	req, err := c.newFSRequest(ctx, http.MethodPost, path, query, nil)
 	if err != nil {
 		return CreateFileResult{}, err
+	}
+	if id, _ := ctx.Value(createIDKey{}).(string); id != "" {
+		req.Header.Set("X-Dat9-Create-Id", id)
 	}
 	resp, err := c.do(req)
 	if err != nil {

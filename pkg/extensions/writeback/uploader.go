@@ -738,7 +738,7 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	uploadCtx := client.WithCompletedResourceSink(ctx, &resourceID)
 	uploadStart := time.Now()
 	committedRev, err := u.uploadData(uploadCtx, meta, data, expectedRevision, &created)
-	if errors.Is(err, client.ErrConflict) && created.Revision == 0 {
+	if errors.Is(err, client.ErrConflict) && !meta.HasCreate() {
 		// Same-origin repair (see uploadOne): this mount's own landing may
 		// have won a duplicate-commit race under this staging — rebase and
 		// retry once so the flush that routed here (close-sync's boundary,
@@ -792,9 +792,9 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision int64, created *client.CreateFileResult) (int64, error) {
 	path := u.remotePath(meta.Path)
 	createMode := needsModeCreate(meta.Kind, expectedRevision, meta.HasMode, meta.Mode)
-	if created.Revision > 0 || createMode && (u.closeSync || u.client.CachedBatchWriteModeSupported()) {
-		err := createForUpload(ctx, u.client, path, client.ContentLayoutSingle, meta.Mode, len(data) == 0, created, func(result client.CreateFileResult) error {
-			return u.cache.RecordCreateIfGeneration(meta.Path, meta.PutGen(), result)
+	if meta.HasCreate() || createMode && (u.closeSync || u.client.CachedBatchWriteModeSupported()) {
+		err := createForUpload(ctx, u.client, path, client.ContentLayoutSingle, meta.Mode, len(data) == 0, &meta.CreateID, created, func() error {
+			return u.cache.RecordCreateIfGeneration(meta.Path, meta.PutGen(), meta.CreateID, *created)
 		})
 		if err != nil {
 			return 0, err
@@ -809,7 +809,7 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 	if created.Revision > 0 && errors.Is(err, client.ErrConflict) {
 		// A lost reply can only be settled by reading back this exact
 		// image. Never rebase a reserved upload onto the conflict.
-		rev, verr := verifySelfLanding(ctx, u.client, path, int64(len(data)), sha256.Sum256(data), created.Revision, created.ResourceID)
+		rev, verr := verifySelfLanding(ctx, u.client, path, int64(len(data)), sha256.Sum256(data), created.Revision, created.ResourceID, &meta.Mode)
 		if verr == nil && rev > 0 {
 			return rev, nil
 		}
@@ -1105,7 +1105,7 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 		size := int64(len(data))
 		inlineOK := size == 0 || (threshold > 0 && size < threshold) || (threshold == 0 && size <= 48<<10)
 		needsSingle := u.closeSync && !modeSupported && needsModeCreate(meta.Kind, expectedRev, meta.HasMode, meta.Mode)
-		if err != nil || meta.CreatedRev > 0 || needsSingle || !inlineOK || (meta.Kind != staging.PendingNew && meta.Kind != staging.PendingOverwrite) || totalBytes+size > maxBytes {
+		if err != nil || meta.HasCreate() || needsSingle || !inlineOK || (meta.Kind != staging.PendingNew && meta.Kind != staging.PendingOverwrite) || totalBytes+size > maxBytes {
 			rel()
 			fallback = append(fallback, localPath)
 			continue
@@ -1367,7 +1367,7 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 			// newer duplicates while this worker holds the path gate, and
 			// re-repairing on the extra attempt would extend the gate
 			// beyond the single promised retry (the sync path repairs once).
-			if !repaired && created.Revision == 0 {
+			if !repaired && !meta.HasCreate() {
 				if rev, ok := u.resolveConflict(localPath, meta, data, expectedRevision); ok {
 					expectedRevision = rev
 					repaired = true

@@ -1354,17 +1354,17 @@ func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
 
 // RecordCreateIfGeneration attaches a reservation to the staged payload,
 // preserving any newer mode and metadata generation from UpdateMode.
-func (idx *PendingIndex) RecordCreateIfGeneration(remotePath string, putGen uint64, created client.CreateFileResult) error {
+func (idx *PendingIndex) RecordCreateIfGeneration(remotePath string, putGen uint64, createID string, created client.CreateFileResult) error {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	meta := idx.items[remotePath]
-	if meta == nil || meta.PutGen() != putGen || meta.Kind != PendingNew {
+	if meta == nil || meta.PutGen() != putGen || meta.Kind != PendingNew || meta.CreateID != "" && meta.CreateID != createID {
 		return fmt.Errorf("pending create: %s generation %d replaced", remotePath, putGen)
 	}
-	updated := meta.withCreatedFile(created)
+	updated := meta.withCreatedFile(createID, created)
 	if updated == nil {
 		return nil
 	}

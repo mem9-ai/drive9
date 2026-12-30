@@ -7,6 +7,8 @@
 package testbackend
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -217,7 +219,7 @@ func (b *Backend) Node(path string) (Node, bool) {
 	if !ok {
 		return Node{}, false
 	}
-	return Node{Data: append([]byte(nil), n.Data...), IsDir: n.IsDir, Mode: n.Mode, Rev: n.Rev, Mtime: n.Mtime, ResourceID: n.ResourceID, Tags: cloneTags(n.Tags)}, true
+	return Node{Data: append([]byte(nil), n.Data...), IsDir: n.IsDir, Mode: n.Mode, Rev: n.Rev, Mtime: n.Mtime, ResourceID: n.ResourceID, ContentLayout: n.ContentLayout, Tags: cloneTags(n.Tags)}, true
 }
 
 // Snapshot returns a deep copy of all entries (path → node).
@@ -1094,22 +1096,52 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 
 	case q.Has("create"):
-		b.mu.Lock()
-		if b.files[p] != nil {
-			b.mu.Unlock()
-			b.writeErr(w, http.StatusConflict, "already exists")
-			return
-		}
-		rev := b.nextRev
-		b.nextRev++
 		mode := uint32(0o644)
-		reply := map[string]any{"revision": rev}
-		if m, err := strconv.ParseUint(q.Get("mode"), 10, 12); err == nil {
+		m, modeErr := strconv.ParseUint(q.Get("mode"), 10, 12)
+		if modeErr == nil {
 			mode = uint32(m)
-			reply["mode"] = mode
 		}
-		b.files[p] = &Node{Mode: mode, Rev: rev, Mtime: rev}
-		reply["resource_id"] = b.objectIDLocked(b.files[p])
+		var id, layout string
+		if createID := r.Header.Get("X-Dat9-Create-Id"); createID != "" {
+			sum := sha256.Sum256([]byte("drive9:create-id:v1:" + createID))
+			id = "cr_" + hex.EncodeToString(sum[:16])
+			layout = "single"
+			if q.Get("layout") == "extent" {
+				layout = "extent"
+			}
+		}
+		b.mu.Lock()
+		n := b.files[p]
+		if n != nil {
+			if id == "" || n.ResourceID != id || n.ContentLayout != layout || (n.Rev <= 1 && n.Mode != mode) {
+				b.mu.Unlock()
+				b.writeErr(w, http.StatusConflict, "already exists")
+				return
+			}
+		} else {
+			rev := b.nextRev
+			if id != "" {
+				for _, other := range b.files {
+					if other.ResourceID == id {
+						b.mu.Unlock()
+						b.writeErr(w, http.StatusConflict, "create ID already used")
+						return
+					}
+				}
+				rev = 1
+			} else {
+				b.nextRev++
+			}
+			n = &Node{Mode: mode, Rev: rev, Mtime: rev, ResourceID: id, ContentLayout: layout}
+			b.files[p] = n
+		}
+		reply := map[string]any{"revision": n.Rev, "resource_id": b.objectIDLocked(n)}
+		if id != "" || modeErr == nil {
+			reply["mode"] = n.Mode
+		}
+		if id != "" {
+			reply["content_layout"] = n.ContentLayout
+		}
 		b.mu.Unlock()
 		b.writeJSON(w, reply)
 

@@ -3,6 +3,7 @@ package writeback
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3522,17 +3523,19 @@ func TestWriteAndFchmodWithoutV2SetAttr(t *testing.T) {
 			if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/file", Handle: h, HasMode: true, Mode: 0o640, Size: -1}); err != nil {
 				t.Fatal(err)
 			}
-			if err := h.Flush(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if err := h.Release(ctx); err != nil {
-				t.Fatal(err)
-			}
-			wantSetattr := int32(2)
+			var wantErr error = syscall.EOPNOTSUPP
+			wantMode, wantSetattr, wantChmod := uint32(0o600), int32(3), 1
 			if exclusive {
-				wantSetattr = 1 // Explicit fchmod uses the pathname on exclusive mounts.
+				// Exclusive mounts can still apply the explicit chmod by path.
+				wantErr, wantMode, wantSetattr, wantChmod = nil, 0o640, 1, 2
 			}
-			if n, _ := b.Node("/file"); n.Mode != 0o640 || string(n.Data) != "data" || setattr.Load() != wantSetattr || rec.count("CHMOD") != 2 || rec.count("PUT") != 1 {
+			if err := h.Flush(ctx); !errors.Is(err, wantErr) {
+				t.Fatalf("flush = %v, want %v", err, wantErr)
+			}
+			if err := h.Release(ctx); !errors.Is(err, wantErr) {
+				t.Fatalf("release = %v, want %v", err, wantErr)
+			}
+			if n, _ := b.Node("/file"); n.Mode != wantMode || string(n.Data) != "data" || setattr.Load() != wantSetattr || rec.count("CHMOD") != wantChmod || rec.count("PUT") != 1 {
 				t.Fatalf("file = %+v, setattr attempts = %d, requests = %v", n, setattr.Load(), rec.snapshot())
 			}
 		})
@@ -3540,6 +3543,38 @@ func TestWriteAndFchmodWithoutV2SetAttr(t *testing.T) {
 }
 
 func TestCleanFchmodAfterRemoteReplacement(t *testing.T) {
+	t.Run("without-v2-setattr", func(t *testing.T) {
+		ctx := t.Context()
+		b := testbackend.NewBackend()
+		b.Seed("/file", []byte("old"))
+		rec := &methodRecorder{}
+		handler := rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v2/meta/setattr" {
+				http.NotFound(w, r)
+				return
+			}
+			b.ServeHTTP(w, r)
+		}))
+		ch, wb := newUploadStack(t, handler, Options{Policy: PolicyWriteBack})
+		t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+		res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: "/file", Flags: syscall.O_RDWR, Kernel: &gofuse.OpenIn{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Remove("/file")
+		b.Seed("/file", []byte("new"))
+		_, err = ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/file", Handle: res.Handle, HasMode: true, Mode: 0o600, Size: -1})
+		if !errors.Is(err, syscall.EOPNOTSUPP) {
+			t.Errorf("fchmod = %v, want EOPNOTSUPP", err)
+		}
+		if err := res.Handle.Release(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n, ok := b.Node("/file"); !ok || n.Mode != 0o644 || string(n.Data) != "new" || rec.count("CHMOD") != 0 {
+			t.Errorf("replacement = %+v, requests = %v", n, rec.snapshot())
+		}
+	})
+
 	for _, tc := range []struct{ migrated, keepLink bool }{
 		{false, false}, {false, true}, {true, false}, {true, true},
 	} {
@@ -3899,8 +3934,10 @@ func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 			b := testbackend.NewBackend()
 			rec := &methodRecorder{}
 			foreign := "foreign"
+			wantHeads := 1
 			if tc.name == "v1-chmod-retry" {
-				foreign = "" // Same revision and size, only the ID differs.
+				foreign = ""  // Same revision and size, only the ID differs.
+				wantHeads = 2 // Verify before both pathname attempts.
 			}
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1/views/"+layerID)
@@ -3944,7 +3981,7 @@ func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 			}
 			n, _ := b.Node("/file")
 			if !errors.Is(err, client.ErrResourceMismatch) || !q.index.HasPending("/file") ||
-				n.Mode != 0o644 || string(n.Data) != foreign || rec.count("CHMOD") != 1 || rec.count("HEAD") != 1 {
+				n.Mode != 0o644 || string(n.Data) != foreign || rec.count("CHMOD") != 1 || rec.count("HEAD") != wantHeads {
 				t.Fatalf("retry = %v, replacement = %+v, requests = %v", err, n, rec.snapshot())
 			}
 		})
@@ -3978,7 +4015,7 @@ func TestCommitQueueCreateAfterModeUpdate(t *testing.T) {
 	if _, err := q.index.Put("/file", 4, staging.PendingNew); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.index.RecordCreateIfGeneration("/file", entry.PendingIndexGen, entry.created); err == nil {
+	if err := q.index.RecordCreateIfGeneration("/file", entry.PendingIndexGen, entry.createID, entry.created); err == nil {
 		t.Error("accepted the old reservation for a replacement payload")
 	}
 }
@@ -4005,6 +4042,7 @@ func testReservedUploadLostAck(t *testing.T, path string) {
 	}{
 		{"landed", false, 2, nil},
 		{"legacy", false, 3, nil}, // Preflight plus both sides of the read-back.
+		{"legacy-mode-changed-during-read", false, 3, client.ErrConflict},
 		{"landed-spill", true, 2, nil},
 		{"same-size-edit", true, 1, client.ErrConflict},
 		{"replacement", false, 1, client.ErrConflict},
@@ -4025,7 +4063,7 @@ func testReservedUploadLostAck(t *testing.T, path string) {
 			b.SetNodeMode("/file", 0o600)
 			id := b.ObjectID("/file")
 			reservedID := id
-			if tc.name == "legacy" {
+			if strings.HasPrefix(tc.name, "legacy") {
 				reservedID = ""
 			}
 			rec := &methodRecorder{}
@@ -4034,6 +4072,8 @@ func testReservedUploadLostAck(t *testing.T, path string) {
 				case r.URL.Query().Has("create"):
 					_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: reservedID, Mode: new(uint32(0o600))})
 					return
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/fs/file" && tc.name == "legacy-mode-changed-during-read":
+					b.SetNodeMode("/file", 0o644)
 				case r.Method == http.MethodPut:
 					if r.Header.Get("X-Dat9-Expected-Revision") != "1" || r.Header.Get("X-Dat9-Expected-Resource") != reservedID {
 						t.Errorf("lost reservation on PUT: %v", r.Header)
@@ -4140,6 +4180,21 @@ func testReservedUploadLostAck(t *testing.T, path string) {
 	}
 }
 
+func openCreateQueue(t *testing.T, dir string, c *client.Client) (*staging.Staging, *CommitQueue) {
+	t.Helper()
+	st, err := staging.NewStaging(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	if err := st.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	q := NewCommitQueue(c, st.Shadow, st.Pending, st.Journal, 1, 8)
+	t.Cleanup(q.DrainAll)
+	return st, q
+}
+
 func TestCommitQueueResumeCreate(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
@@ -4155,21 +4210,7 @@ func TestCommitQueueResumeCreate(t *testing.T) {
 			b := testbackend.NewBackend()
 			c := newCreateRetryClient(t, b, tc.fallback, http.StatusServiceUnavailable)
 			dir := t.TempDir()
-			openQueue := func() (*staging.Staging, *CommitQueue) {
-				t.Helper()
-				st, err := staging.NewStaging(dir)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(st.Close)
-				if err := st.Recover(); err != nil {
-					t.Fatal(err)
-				}
-				q := NewCommitQueue(c, st.Shadow, st.Pending, st.Journal, 1, 8)
-				t.Cleanup(q.DrainAll)
-				return st, q
-			}
-			st, q := openQueue()
+			st, q := openCreateQueue(t, dir, c)
 			entry := stageQueuedCreate(t, q, []byte("data"), false)
 			if tc.fallback {
 				if err := q.CommitNow(ctx, entry); err == nil {
@@ -4207,7 +4248,7 @@ func TestCommitQueueResumeCreate(t *testing.T) {
 			q.DrainAll()
 			st.Close()
 
-			st, q = openQueue()
+			st, q = openCreateQueue(t, dir, c)
 			entry = q.recoveredEntry("/file")
 			if entry == nil || entry.BaseRev != 0 || entry.PendingIndexGen != gen || entry.created.Revision != n.Rev ||
 				entry.created.ResourceID != n.ResourceID || entry.created.ContentLayout != client.ContentLayoutSingle ||
@@ -4230,6 +4271,17 @@ func TestCommitQueueResumeCreate(t *testing.T) {
 	}
 }
 
+func openCreateUploader(t *testing.T, dir string, c *client.Client) *WriteBackUploader {
+	t.Helper()
+	cache, err := staging.NewWriteBackCache(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := NewWriteBackUploader(c, cache, 1)
+	t.Cleanup(u.DrainAll)
+	return u
+}
+
 func TestWriteBackUploaderResumeCreate(t *testing.T) {
 	for _, backgroundFirst := range []bool{false, true} {
 		t.Run(fmt.Sprintf("background-first=%t", backgroundFirst), func(t *testing.T) {
@@ -4237,17 +4289,7 @@ func TestWriteBackUploaderResumeCreate(t *testing.T) {
 			// A conflict ends uploadOne's retry loop immediately.
 			c := newCreateRetryClient(t, b, false, http.StatusConflict)
 			dir := t.TempDir()
-			openUploader := func() *WriteBackUploader {
-				t.Helper()
-				cache, err := staging.NewWriteBackCache(dir)
-				if err != nil {
-					t.Fatal(err)
-				}
-				u := NewWriteBackUploader(c, cache, 1)
-				t.Cleanup(u.DrainAll)
-				return u
-			}
-			u := openUploader()
+			u := openCreateUploader(t, dir, c)
 			if err := u.cache.PutWithBaseRevAndMode("/file", []byte("data"), 4, staging.PendingNew, 0, 0o600, true); err != nil {
 				t.Fatal(err)
 			}
@@ -4257,7 +4299,7 @@ func TestWriteBackUploaderResumeCreate(t *testing.T) {
 				t.Fatalf("first PUT = %v, want conflict", err)
 			}
 			u.DrainAll()
-			u = openUploader()
+			u = openCreateUploader(t, dir, c)
 			m, ok := u.cache.GetMeta("/file")
 			if !ok || m.CreatedRev != 1 || m.CreatedResourceID != b.ObjectID("/file") || !m.CreatedFile().ModeApplied(0o600) {
 				t.Fatalf("recovered cache reservation = %+v", m)
@@ -4384,6 +4426,159 @@ func TestScopedCloseSyncCreateMode(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Lose only the initial POST reply, before any reservation can be observed.
+func newLostCreateReplyClient(t *testing.T, b *testbackend.Backend, mode uint32) (*client.Client, *methodRecorder) {
+	t.Helper()
+	rec := &methodRecorder{}
+	var firstID atomic.Value
+	ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch rec.tag(r) {
+		case "CREATE":
+			id := r.Header.Get("X-Dat9-Create-Id")
+			if raw, err := hex.DecodeString(id); err != nil || len(raw) != 16 || r.URL.Query().Get("mode") != fmt.Sprint(mode) {
+				t.Errorf("create ID = %q, query = %s", id, r.URL.RawQuery)
+			}
+			if rec.count("CREATE") == 1 {
+				firstID.Store(id)
+				reply := httptest.NewRecorder()
+				b.ServeHTTP(reply, r)
+				if reply.Code != http.StatusOK {
+					t.Errorf("initial create failed: %d", reply.Code)
+				}
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			if id != firstID.Load() {
+				t.Errorf("create ID changed from %q to %q", firstID.Load(), id)
+			}
+		case "PUT":
+			n, ok := b.Node("/file")
+			if !ok || n.Mode != mode || n.ResourceID == "" || r.Header.Get("X-Dat9-Expected-Resource") != n.ResourceID ||
+				r.Header.Get("X-Dat9-Expected-Revision") != fmt.Sprint(n.Rev) {
+				t.Errorf("PUT lost reservation: file=%+v headers=%v", n, r.Header)
+			}
+		}
+		b.ServeHTTP(w, r)
+	})))
+	t.Cleanup(ts.Close)
+	return newTestClient(ts.URL), rec
+}
+
+func TestCloseSyncLostCreateReply(t *testing.T) {
+	for _, mode := range []uint32{0o600, 0} {
+		for _, path := range []string{"inline", "cache-restage", "replacement"} {
+			t.Run(fmt.Sprintf("%04o/%s", mode, path), func(t *testing.T) {
+				ctx := t.Context()
+				b := testbackend.NewBackend()
+				c, rec := newLostCreateReplyClient(t, b, mode)
+				var opts Options
+				if path == "cache-restage" {
+					opts.WriteCacheDir = t.TempDir()
+				}
+				h := openCloseSyncCreate(t, c, mode, opts)
+				data := "private"
+				if err := h.Write(ctx, 0, []byte(data)); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.Flush(ctx); fs.StatusOf(err) != gofuse.Status(syscall.EAGAIN) {
+					t.Fatalf("first flush = %v, want EAGAIN", err)
+				}
+				first, ok := b.Node("/file")
+				if !ok || first.Mode != mode || len(first.Data) != 0 || rec.count("CREATE") != 1 || rec.count("PUT") != 0 {
+					t.Fatalf("after lost reply: file=%+v requests=%v", first, rec.snapshot())
+				}
+				if path == "replacement" {
+					// Even identical mode, revision and size do not prove ownership.
+					b.Seed("/file", nil)
+					b.SetNodeMode("/file", mode)
+					id := b.ObjectID("/file")
+					if err := h.Flush(ctx); fs.StatusOf(err) != gofuse.Status(syscall.EEXIST) {
+						t.Errorf("retry = %v, want EEXIST", err)
+					}
+					if err := h.Release(ctx); fs.StatusOf(err) != gofuse.Status(syscall.EEXIST) {
+						t.Errorf("release = %v, want EEXIST", err)
+					}
+					if n, _ := b.Node("/file"); n.ResourceID != id || len(n.Data) != 0 || rec.count("PUT") != 0 {
+						t.Fatalf("replacement changed: %+v, requests=%v", n, rec.snapshot())
+					}
+					return
+				}
+				if path == "cache-restage" {
+					if err := h.Write(ctx, int64(len(data)), []byte("-edited")); err != nil {
+						t.Fatal(err)
+					}
+					data += "-edited"
+				}
+				if err := h.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if n, _ := b.Node("/file"); n.ResourceID != first.ResourceID || n.Mode != mode || string(n.Data) != data ||
+					rec.count("CREATE") != 2 || rec.count("PUT") != 1 || rec.count("CHMOD") != 0 {
+					t.Fatalf("retry: file=%+v requests=%v", n, rec.snapshot())
+				}
+			})
+		}
+	}
+}
+
+func TestLostCreateReplyAfterRestart(t *testing.T) {
+	for _, path := range []string{"queue", "cache"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := t.Context()
+			b := testbackend.NewBackend()
+			c, rec := newLostCreateReplyClient(t, b, 0o600)
+			dir := t.TempDir()
+			data := []byte("private")
+			if path == "queue" {
+				st, q := openCreateQueue(t, dir, c)
+				q.closeSync = true
+				if err := q.CommitNow(ctx, stageQueuedCreate(t, q, data, false)); err == nil {
+					t.Fatal("lost create reply returned success")
+				}
+				if err := q.index.UpdateMode("/file", 0o640); err != nil {
+					t.Fatal(err)
+				}
+				q.DrainAll()
+				st.Close()
+				_, q = openCreateQueue(t, dir, c)
+				entry := q.recoveredEntry("/file")
+				if entry == nil || entry.createID == "" || entry.created.Revision != 0 || q.batchWriteEligible(entry) {
+					t.Fatalf("recovered create = %+v", entry)
+				}
+				if err := q.CommitNow(ctx, entry); err != nil || q.index.HasPending("/file") {
+					t.Fatalf("resumed commit = %v, pending=%t", err, q.index.HasPending("/file"))
+				}
+			} else {
+				u := openCreateUploader(t, dir, c)
+				u.closeSync = true
+				if err := u.cache.PutWithBaseRevAndMode("/file", data, int64(len(data)), staging.PendingNew, 0, 0o600, true); err != nil {
+					t.Fatal(err)
+				}
+				if err := u.UploadSync(ctx, "/file"); err == nil {
+					t.Fatal("lost create reply returned success")
+				}
+				if err := u.cache.UpdateMode("/file", 0o640); err != nil {
+					t.Fatal(err)
+				}
+				u.DrainAll()
+				u = openCreateUploader(t, dir, c)
+				if m, ok := u.cache.GetMeta("/file"); !ok || m.CreateID == "" || m.CreatedRev != 0 {
+					t.Fatalf("recovered create = %+v", m)
+				}
+				if err := u.UploadSync(ctx, "/file"); err != nil || u.cache.HasMeta("/file") {
+					t.Fatalf("resumed upload = %v, pending=%t", err, u.cache.HasMeta("/file"))
+				}
+			}
+			if n, _ := b.Node("/file"); n.Mode != 0o640 || !bytes.Equal(n.Data, data) || rec.count("CREATE") != 2 || rec.count("PUT") != 1 {
+				t.Fatalf("retry: file=%+v requests=%v", n, rec.snapshot())
+			}
+		})
 	}
 }
 
@@ -4531,11 +4726,16 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 		{"replacement", client.ErrResourceMismatch, 1},
 		{"missing-id", client.ErrResourceMismatch, 1},
 		{"replacement-during-read", client.ErrResourceMismatch, 1},
+		{"legacy-same-bytes-replacement", client.ErrConflict, 1},
 		{"same-size-edit", client.ErrConflict, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
 			var n testbackend.Node
+			reservedID := "original"
+			if tc.name == "legacy-same-bytes-replacement" {
+				reservedID = ""
+			}
 			rec := &methodRecorder{}
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
@@ -4544,10 +4744,10 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 				case r.URL.Path == "/v1/status":
 					_, _ = w.Write([]byte(`{"inline_threshold":50000}`))
 				case r.URL.Query().Has("create"):
-					n = testbackend.Node{Rev: 1, ResourceID: "original", Mode: 0o600}
+					n = testbackend.Node{Rev: 1, ResourceID: reservedID, Mode: 0o600}
 					_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: n.Rev, ResourceID: n.ResourceID, Mode: &n.Mode})
 				case r.Method == http.MethodPut:
-					if r.Header.Get("X-Dat9-Expected-Revision") != "1" || r.Header.Get("X-Dat9-Expected-Resource") != "original" {
+					if r.Header.Get("X-Dat9-Expected-Revision") != "1" || r.Header.Get("X-Dat9-Expected-Resource") != reservedID {
 						t.Errorf("lost reservation on PUT: %v", r.Header)
 					}
 					if n.Rev != 1 {
@@ -4564,6 +4764,7 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 						return
 					}
 					w.Header().Set("X-Dat9-Resource-ID", n.ResourceID)
+					w.Header().Set("X-Dat9-Mode", fmt.Sprint(n.Mode))
 					if tc.name == "stale-head" && rec.count("PUT") == 1 {
 						w.Header().Set("X-Dat9-Revision", "1")
 						return
@@ -4600,6 +4801,8 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 				n.ResourceID = ""
 			case "same-size-edit":
 				n.Data = []byte("foreign")
+			case "legacy-same-bytes-replacement":
+				n = testbackend.Node{Rev: 2, Mode: 0o644, Data: []byte(data)}
 			}
 			mu.Unlock()
 
@@ -4614,7 +4817,7 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 			} else {
 				bh := writebackHandleOf(h)
 				bh.mu.Lock()
-				if !bh.dirty || bh.create == nil || bh.create.created.ResourceID != "original" {
+				if !bh.dirty || bh.create == nil || bh.create.created.ResourceID != reservedID {
 					t.Errorf("rejected retry lost dirty reservation: dirty=%t create=%+v", bh.dirty, bh.create)
 				}
 				bh.mu.Unlock()

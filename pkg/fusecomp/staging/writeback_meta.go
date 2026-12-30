@@ -159,8 +159,10 @@ type WriteBackMeta struct {
 	HasMode          bool        `json:"has_mode,omitempty"`
 	SnapshotID       string      `json:"-"`
 	ParentSnapshotID string      `json:"-"`
-	// The empty inode reserved before publishing a PendingNew payload.
-	// Keep its revision separate from the staged bytes' BaseRev.
+	// Before the reply, keep the original request with its ID so even a
+	// concurrent UpdateMode cannot change a replay. A positive CreatedRev
+	// replaces the request fields with the server's reservation.
+	CreateID          string               `json:"create_id,omitempty"`
 	CreatedRev        int64                `json:"created_rev,omitempty"`
 	CreatedResourceID string               `json:"created_resource_id,omitempty"`
 	CreatedLayout     client.ContentLayout `json:"created_layout,omitempty"`
@@ -217,9 +219,14 @@ type WriteBackMeta struct {
 	LiveChecksum string `json:"-"`
 }
 
-// CreatedFile returns the create reply for the pending upload, if any.
+// HasCreate reports whether this upload must resume a checkpointed create.
+func (m *WriteBackMeta) HasCreate() bool {
+	return m.Kind == PendingNew && (m.CreateID != "" || m.CreatedRev > 0)
+}
+
+// CreatedFile returns the reservation, or the original request at revision zero.
 func (m *WriteBackMeta) CreatedFile() client.CreateFileResult {
-	if m.Kind != PendingNew || m.CreatedRev <= 0 {
+	if !m.HasCreate() {
 		return client.CreateFileResult{}
 	}
 	return client.CreateFileResult{
@@ -231,12 +238,13 @@ func (m *WriteBackMeta) CreatedFile() client.CreateFileResult {
 }
 
 // Recheck persistence on retry, but only sync a changed reservation.
-func (m *WriteBackMeta) withCreatedFile(created client.CreateFileResult) *WriteBackMeta {
-	if m.CreatedRev == created.Revision && m.CreatedResourceID == created.ResourceID && m.CreatedLayout == created.ContentLayout &&
+func (m *WriteBackMeta) withCreatedFile(createID string, created client.CreateFileResult) *WriteBackMeta {
+	if m.CreateID == createID && m.CreatedRev == created.Revision && m.CreatedResourceID == created.ResourceID && m.CreatedLayout == created.ContentLayout &&
 		(m.CreatedMode == created.Mode || m.CreatedMode != nil && created.ModeApplied(*m.CreatedMode)) {
 		return nil
 	}
 	updated := cloneWriteBackMeta(m)
+	updated.CreateID = createID
 	updated.CreatedRev = created.Revision
 	updated.CreatedResourceID = created.ResourceID
 	updated.CreatedLayout = created.ContentLayout
@@ -935,17 +943,17 @@ func (c *WriteBackCache) UpdateMode(remotePath string, mode uint32) error {
 
 // RecordCreateIfGeneration keeps the reservation with the same payload
 // across UpdateMode, without changing the generation used for cleanup.
-func (c *WriteBackCache) RecordCreateIfGeneration(remotePath string, putGen uint64, created client.CreateFileResult) error {
+func (c *WriteBackCache) RecordCreateIfGeneration(remotePath string, putGen uint64, createID string, created client.CreateFileResult) error {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 
 	c.mu.Lock()
 	meta := c.metas[remotePath]
-	if meta == nil || meta.PutGen() != putGen || meta.Kind != PendingNew {
+	if meta == nil || meta.PutGen() != putGen || meta.Kind != PendingNew || meta.CreateID != "" && meta.CreateID != createID {
 		c.mu.Unlock()
 		return fmt.Errorf("writeback create: %s generation %d replaced", remotePath, putGen)
 	}
-	updated := meta.withCreatedFile(created)
+	updated := meta.withCreatedFile(createID, created)
 	c.mu.Unlock()
 	if updated == nil {
 		return nil
@@ -1601,15 +1609,16 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 	pl := c.AcquirePathLock(remotePath)
 	t.LockWait = time.Since(lockStart)
 
+	var inheritedID string
 	var inheritedCreate client.CreateFileResult
 	if kind == PendingNew && baseRev == 0 {
 		c.mu.Lock()
 		prev := c.metas[remotePath]
-		if prev != nil && prev.Kind == PendingNew && prev.CreatedRev > 0 &&
+		if prev != nil && prev.HasCreate() &&
 			(cacheLineage != 0 && prev.CacheLineageGen == cacheLineage ||
 				slices.Contains(cacheAncestors, prev.Generation) ||
 				slices.Contains(cacheAncestors, prev.PutGen())) {
-			inheritedCreate = prev.CreatedFile()
+			inheritedID, inheritedCreate = prev.CreateID, prev.CreatedFile()
 		}
 		c.mu.Unlock()
 	}
@@ -1667,7 +1676,8 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 		lineageTrusted:    lineageTrusted,
 		liveAncestors:     append([]string(nil), liveAncestors...),
 	}
-	if inheritedCreate.Revision > 0 {
+	if inheritedID != "" || inheritedCreate.Revision > 0 {
+		meta.CreateID = inheritedID
 		meta.CreatedRev = inheritedCreate.Revision
 		meta.CreatedResourceID = inheritedCreate.ResourceID
 		meta.CreatedLayout = inheritedCreate.ContentLayout

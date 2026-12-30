@@ -3,6 +3,8 @@ package writeback
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -103,13 +105,24 @@ func verifyEmptyReservation(ctx context.Context, c *client.Client, path string, 
 	return nil
 }
 
-// Checkpoint the create before chmod can fail. A retry resumes at the first
-// unfinished step, even if the server's advertised capabilities have changed.
-func createForUpload(ctx context.Context, c *client.Client, path string, layout client.ContentLayout, mode uint32, empty bool, created *client.CreateFileResult, save func(client.CreateFileResult) error) error {
+// Checkpoint the request before POST and its reply before chmod or PUT.
+// Either response may be lost after the server has committed the operation.
+func createForUpload(ctx context.Context, c *client.Client, path string, layout client.ContentLayout, mode uint32, empty bool, createID *string, created *client.CreateFileResult, save func() error) error {
 	perm := remoteChmodMode(mode)
 	resumed := created.Revision > 0
 	if !resumed {
-		result, err := c.CreateFileWithModeCtx(ctx, path, layout, &perm)
+		if *createID == "" {
+			var id [16]byte
+			_, _ = rand.Read(id[:])
+			*createID = hex.EncodeToString(id[:])
+			*created = client.CreateFileResult{ContentLayout: layout, Mode: &perm}
+		} else if created.Mode != nil {
+			perm, layout = *created.Mode, created.ContentLayout
+		}
+		if err := save(); err != nil {
+			return err
+		}
+		result, err := c.CreateFileWithModeCtx(client.WithCreateID(ctx, *createID), path, layout, &perm)
 		var se *client.StatusError
 		if errors.As(err, &se) && (se.StatusCode == http.StatusBadRequest || se.StatusCode == http.StatusNotFound || se.StatusCode == http.StatusMethodNotAllowed) {
 			// Older servers may reject the create query. Capture the empty
@@ -125,7 +138,7 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 		}
 		*created = result
 	}
-	if err := save(*created); err != nil {
+	if err := save(); err != nil {
 		return err
 	}
 	if created.ModeApplied(perm) {
@@ -149,11 +162,15 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 		return err
 	}
 	created.Mode = &perm
-	return save(*created)
+	return save()
 }
 
-// A coded NOT_FOUND names a missing inode. Only an unsupported setattr
-// endpoint permits falling back to the unfenced pathname operation.
+func setAttrUnsupported(me *client.V2MetaError) bool {
+	return me.Code == client.V2MetaErrCodeViewNotImplemented || me.Code == "" &&
+		(me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusMethodNotAllowed || me.StatusCode == http.StatusNotImplemented)
+}
+
+// Only a fresh reservation can use the legacy pathname fallback.
 func chmodRemote(ctx context.Context, c *client.Client, path string, target client.CreateFileResult, perm uint32, verifyPath bool) error {
 	if target.ResourceID != "" && c.ViewBinding().LayerID == "" {
 		_, err := c.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{
@@ -166,11 +183,11 @@ func chmodRemote(ctx context.Context, c *client.Client, path string, target clie
 		if me.Code == client.V2MetaErrCodeNotFound {
 			return client.ErrResourceMismatch
 		}
-		unsupported := me.Code == client.V2MetaErrCodeViewNotImplemented || me.Code == "" &&
-			(me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusMethodNotAllowed || me.StatusCode == http.StatusNotImplemented)
-		if !unsupported {
+		if !setAttrUnsupported(me) {
 			return err
 		}
+		// The name could have changed during the unsupported inode request.
+		verifyPath = true
 	}
 	return retryPostUploadMode(ctx, func() error {
 		// Only the first pathname chmod immediately after create can
@@ -180,7 +197,7 @@ func chmodRemote(ctx context.Context, c *client.Client, path string, target clie
 				return err
 			}
 		}
-		verifyPath = target.Revision > 0
+		verifyPath = true
 		return c.ChmodCtx(ctx, path, perm)
 	})
 }
