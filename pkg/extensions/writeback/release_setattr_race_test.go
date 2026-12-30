@@ -436,19 +436,37 @@ func TestFchmodDuringStaging(t *testing.T) {
 }
 
 func TestRestagePreservesSiblingChmod(t *testing.T) {
+	type setup int
+	const (
+		existing setup = iota
+		olderWriter
+		olderReader
+		handoff
+		copiedCreate
+		olderSibling
+		beforeAck
+		landFirst
+	)
 	for _, tc := range []struct {
 		name          string
 		first, second pendingGenSource
 		closeSibling  bool
-		olderWriter   bool
-		newFile       bool
+		setup         setup
 	}{
 		{name: "cache/open", first: pendingGenCache, second: pendingGenCache},
 		{name: "cache/closed", first: pendingGenCache, second: pendingGenCache, closeSibling: true},
-		{name: "cache/older-writer-mode", first: pendingGenCache, second: pendingGenCache, closeSibling: true, olderWriter: true},
+		{name: "cache/older-writer-mode", first: pendingGenCache, second: pendingGenCache, closeSibling: true, setup: olderWriter},
 		{name: "queue", first: pendingGenQueue, second: pendingGenQueue},
 		{name: "cache-to-queue", first: pendingGenCache, second: pendingGenQueue},
-		{name: "cache/new-with-older-sibling", first: pendingGenCache, second: pendingGenCache, closeSibling: true, newFile: true},
+		{name: "cache/new-with-older-sibling", first: pendingGenCache, second: pendingGenCache, closeSibling: true, setup: olderReader},
+		{name: "cache/handoff/open", first: pendingGenCache, second: pendingGenCache, setup: handoff},
+		{name: "cache/handoff/closed", first: pendingGenCache, second: pendingGenCache, setup: handoff, closeSibling: true},
+		{name: "queue/handoff/open", first: pendingGenQueue, second: pendingGenQueue, setup: handoff},
+		{name: "queue/handoff/closed", first: pendingGenQueue, second: pendingGenQueue, setup: handoff, closeSibling: true},
+		{name: "queue/copied-create", first: pendingGenQueue, second: pendingGenQueue, setup: copiedCreate},
+		{name: "queue/older-sibling", first: pendingGenQueue, second: pendingGenQueue, setup: olderSibling},
+		{name: "cache/before-ack", first: pendingGenCache, second: pendingGenCache, setup: beforeAck, closeSibling: true},
+		{name: "cache/after-landing", first: pendingGenCache, second: pendingGenCache, setup: landFirst, closeSibling: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -498,17 +516,58 @@ func TestRestagePreservesSiblingChmod(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			checkMode := func() {
+				t.Helper()
+				for _, kind := range []fs.OpKind{fs.OpLookup, fs.OpGetAttr, fs.OpSetAttr} {
+					res, err := ch.Dispatch(ctx, &fs.Op{Kind: kind, Path: path, Size: -1, Mtime: time.Unix(1700000000, 0)})
+					if err != nil || res.Attr == nil || res.Attr.Mode&0o777 != 0o600 {
+						t.Errorf("%v attr = %+v, err = %v, want mode 0600", kind, res.Attr, err)
+					}
+				}
+				if entries := listRoot(t, ch); len(entries) != 1 || entries[0].Attr.Mode&0o777 != 0o600 {
+					t.Errorf("listing = %+v, want one file with mode 0600", entries)
+				}
+			}
 			var writer fs.Handle
-			if tc.newFile {
-				writer = createModeFile(t, ch, path, 0o644)
-			} else {
+			if tc.setup == existing || tc.setup == olderWriter {
 				b.Seed(path, []byte("v0"))
 				writer = openExisting(t, ch, path)
+			} else {
+				writer = createModeFile(t, ch, path, 0o644)
+			}
+			restager := writer
+			switch tc.setup {
+			case handoff:
+				restager = openExisting(t, ch, path)
+				// Run B's entire fchmod between Put and bind on A's first Flush.
+				beforeBind := sync.OnceFunc(func() { chmod(restager, 0o664) })
+				installTestGateHook(t, wb, func(gate string) {
+					if gate == "stage:beforeBind" {
+						beforeBind()
+					}
+				})
+			case copiedCreate:
+				// Default create permissions are implicit. Make 0644 explicit
+				// on A so B copies it before there is an image on the queue.
+				chmod(writer, 0o644)
+				reopened := openExisting(t, ch, path)
+				reopened.mu.Lock()
+				copied := reopened.hasPendingMode && reopened.pendingMode == 0o644 && reopened.modeAppliedImage.gen == 0
+				reopened.mu.Unlock()
+				if !copied {
+					t.Fatal("reopen did not inherit the unstaged create mode")
+				}
+				restager = reopened
+			case olderSibling:
+				restager = openExisting(t, ch, path)
+				chmod(restager, 0o640)
+				chmod(writer, 0o664)
 			}
 			if err := writer.Write(ctx, 0, []byte("v1")); err != nil {
 				t.Fatal(err)
 			}
-			if tc.olderWriter {
+			uploadFirst := tc.setup == landFirst || tc.setup == beforeAck
+			if tc.setup == olderWriter || uploadFirst {
 				chmod(writer, 0o700)
 			}
 			if err := writer.Flush(ctx); err != nil {
@@ -516,19 +575,28 @@ func TestRestagePreservesSiblingChmod(t *testing.T) {
 			}
 			first := staged(tc.first)
 			var older fs.Handle
-			if tc.olderWriter {
-				if !first.HasMode || first.Mode != 0o700 {
-					t.Fatalf("first stage did not carry the writer's chmod: %+v", first)
-				}
+			if (tc.setup == olderWriter || uploadFirst) && (!first.HasMode || first.Mode != 0o700) {
+				t.Fatalf("first stage did not carry the writer's chmod: %+v", first)
+			}
+			if tc.setup == olderWriter {
 				// A writable reopen also copies the old mode from this image.
 				older = openAppend(t, ch, path)
 			}
-			if tc.newFile {
+			if tc.setup == olderReader {
 				// The older descriptor stays open after the latest chmod's owner closes.
 				older = openRO(t, ch, path)
 				chmod(older, 0o700)
 			}
-			sibling := openRO(t, ch, path)
+			if (tc.setup == handoff || tc.setup == olderSibling) && (!first.HasMode || first.Mode != 0o664) {
+				t.Fatalf("first stage did not carry the winning chmod: %+v", first)
+			}
+			var sibling fs.Handle
+			if restager != writer && tc.first == pendingGenCache {
+				// The append fast path opens C on A's image without staging B.
+				sibling = openAppend(t, ch, path)
+			} else {
+				sibling = openRO(t, ch, path)
+			}
 			chmod(sibling, 0o600)
 			if m := staged(tc.first); m.ImageGen() != first.ImageGen() || !m.HasMode || m.Mode != 0o600 {
 				t.Fatalf("fchmod did not update the first image: %+v", m)
@@ -536,30 +604,75 @@ func TestRestagePreservesSiblingChmod(t *testing.T) {
 			if tc.closeSibling {
 				release(sibling)
 			}
+			checkMode()
+			var acknowledge func()
+			if uploadFirst {
+				// Cache retirement precedes the path-locked acknowledgement.
+				// Exercise restaging on both sides of that boundary.
+				ack := wb.uploader.OnSuccess
+				if tc.setup == beforeAck {
+					wb.uploader.OnSuccess = func(meta staging.WriteBackMeta, rev int64, gens StagingGens) {
+						acknowledge = func() { ack(meta, rev, gens) }
+					}
+				}
+				if err := wb.uploader.UploadSync(ctx, path); err != nil {
+					t.Fatal(err)
+				}
+				wb.uploader.OnSuccess = ack
+				if n, ok := b.Node(path); !ok || n.Mode&0o777 != 0o600 || string(n.Data) != "v1" || wb.wbCache.HasMeta(path) {
+					t.Fatalf("expected first image to land at 0600 and retire, got %+v", n)
+				}
+				h := writebackHandleOf(writer)
+				h.mu.Lock()
+				if tc.setup == landFirst && (h.hasPendingMode || h.modeAppliedImage.gen != 0) {
+					t.Error("landing left the writer's applied mode armed")
+				}
+				if tc.setup == beforeAck && (!h.isNew || h.modeAppliedImage.gen != first.ImageGen()) {
+					t.Error("expected an unacknowledged create carrying the original mode")
+				}
+				h.mu.Unlock()
+			}
 
-			if err := writer.Write(ctx, 0, []byte("v2")); err != nil {
+			if err := restager.Write(ctx, 0, []byte("v2")); err != nil {
 				t.Fatal(err)
 			}
-			flush := writer.Flush
+			flush := restager.Flush
 			if tc.first != tc.second {
 				// Interactive fsync moves even a small cache image to the queue.
-				flush = writer.Sync
+				flush = restager.Sync
 			}
 			if err := flush(ctx); err != nil {
 				t.Fatal(err)
+			}
+			if tc.setup == beforeAck {
+				acknowledge()
 			}
 			second := staged(tc.second)
 			if tc.first == tc.second && second.ImageGen() == first.ImageGen() {
 				t.Fatal("second flush did not replace the first image")
 			}
-			if !second.HasMode || second.Mode != 0o600 {
+			if uploadFirst {
+				if second.Kind != staging.PendingOverwrite || second.HasMode {
+					t.Errorf("restage should preserve remote permissions: %+v", second)
+				}
+			} else if !second.HasMode || second.Mode != 0o600 {
 				t.Errorf("restaged mode = %+v, want 0600", second)
+			}
+			checkMode()
+			if restager != writer && tc.second == pendingGenCache {
+				// Both writers own a cache flush. Land it once before either closes.
+				if err := wb.uploader.UploadSync(ctx, path); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if !tc.closeSibling {
 				release(sibling)
 			}
 			if older != nil {
 				release(older)
+			}
+			if restager != writer {
+				release(restager)
 			}
 			release(writer)
 			resume()

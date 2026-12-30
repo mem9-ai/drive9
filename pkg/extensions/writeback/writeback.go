@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -2713,26 +2714,21 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		for h := w.handleFor(op.Path); h != nil; {
 			h.mu.Lock()
 			closed := h.closed
-			unlinked := h.unlinked
-			isNew := h.isNew
-			size := h.baseSize
-			if h.buf != nil {
-				size = h.buf.Size()
+			if !closed && !h.unlinked && h.isNew {
+				size := h.baseSize
+				if h.buf != nil {
+					size = h.buf.Size()
+				}
+				mode, hasMode := h.attrModeLocked()
+				h.mu.Unlock()
+				return modeResult(modeOr644(mode, hasMode), size), nil
 			}
-			mode, hasMode := h.pendingMode, h.hasPendingMode
 			h.mu.Unlock()
 			if closed {
 				if nextH := w.handleFor(op.Path); nextH != h {
 					h = nextH
 					continue
 				}
-				break
-			}
-			if !unlinked && isNew {
-				if !hasMode {
-					mode = 0o644
-				}
-				return fs.Result{Attr: &fs.Attr{Kind: fs.KindFile, Mode: mode, Size: size}}, nil
 			}
 			break
 		}
@@ -4415,7 +4411,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				migrated := h.extent != nil
 				done := h.releaseDoneLocked()
 				unlinked := h.unlinked
-				mode, hasMode := h.pendingMode, h.hasPendingMode
+				mode, hasMode := h.attrModeLocked()
 				h.mu.Unlock()
 				if !namedHandle && (closed || releasing) {
 					if err := waitReleaseDone(ctx, done); err != nil {
@@ -4584,7 +4580,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				unlinked := h.unlinked
 				migrated := h.extent != nil
 				isNew := h.isNew
-				mode, hasMode := h.pendingMode, h.hasPendingMode
+				mode, hasMode := h.attrModeLocked()
 				size := h.baseSize
 				if h.buf != nil {
 					size = h.buf.Size()
@@ -5231,9 +5227,13 @@ func (h *bufferingHandle) clearPendingMode(seq uint64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.modeSeq == seq {
-		h.pendingMode, h.hasPendingMode = 0, false
-		h.retryMode = false
+		h.clearPendingModeLocked()
 	}
+}
+
+func (h *bufferingHandle) clearPendingModeLocked() {
+	h.pendingMode, h.hasPendingMode = 0, false
+	h.modeAppliedImage, h.retryMode = stagedImageID{}, false
 }
 
 var errChmodRetargeted = errors.New("chmod handle retargeted")
@@ -7777,6 +7777,11 @@ func (w *Writeback) acknowledgeUploadedCreateWithResource(path string, rev int64
 		if h.resourceID == "" && image.gen != 0 && h.modeImage == image {
 			h.resourceID = resourceID
 		}
+		// Retire only permissions carried by this landing. A later chmod
+		// may already belong to a replacement image or still need a retry.
+		if image.gen != 0 && h.modeAppliedImage == image {
+			h.clearPendingModeLocked()
+		}
 		switch {
 		case h.isNew:
 			h.landed = true
@@ -7823,11 +7828,6 @@ func (w *Writeback) acknowledgeUploadedCreateWithResource(path string, rev int64
 			}
 		}
 		if source == pendingGenCache && cacheGeneration != 0 && h.stagedCacheGen == cacheGeneration {
-			// The close-sync create applied its initial permissions. Do not
-			// carry them into the next overwrite as an explicit chmod.
-			if w.opts.Policy == PolicyCloseSync && h.modeSeq == 0 {
-				h.pendingMode, h.hasPendingMode = 0, false
-			}
 			h.recordLandedGenLocked(h.stagedCacheWgen)
 		}
 		h.mu.Unlock()
@@ -7910,6 +7910,21 @@ func (w *Writeback) pendingAttr(path string) (fs.Attr, bool) {
 		return attrFromPendingMeta(meta)
 	}
 	return fs.Attr{}, false
+}
+
+// Once bound, the image reflects chmods by all descriptors. Only a mode
+// this handle has yet to publish takes precedence over it.
+func (h *bufferingHandle) useStagedModeLocked() bool {
+	return h.modeImage.gen != 0 && (!h.hasPendingMode || h.modeAppliedImage == h.modeImage)
+}
+
+func (h *bufferingHandle) attrModeLocked() (uint32, bool) {
+	if !h.unlinked && h.useStagedModeLocked() {
+		if attr, ok := h.w.pendingAttr(h.path); ok {
+			return attr.Mode, true
+		}
+	}
+	return h.pendingMode, h.hasPendingMode
 }
 
 // pendingMeta returns the staged image's metadata from either pending
@@ -8068,7 +8083,7 @@ func (w *Writeback) pendingListAttr(p string) (size int64, mode uint32, hasMode,
 			if h.buf != nil && h.dirty {
 				size = h.buf.Size()
 			}
-			if h.hasPendingMode {
+			if h.hasPendingMode && !h.useStagedModeLocked() {
 				mode, hasMode = h.pendingMode&0o7777, true
 			} else if h.isNew && !hasMode {
 				mode, hasMode = 0o644, true
@@ -10174,7 +10189,7 @@ func (w *Writeback) openLiveUnlandedHandle(ctx context.Context, op *fs.Op) (fs.R
 		if src.buf != nil {
 			size = src.buf.Size()
 		}
-		mode, hasMode = src.pendingMode, src.hasPendingMode
+		mode, hasMode = src.pendingMode, src.hasPendingMode && !src.useStagedModeLocked()
 		srcObjGen = src.objGen
 		if srcObjGen == 0 {
 			srcObjGen = w.nextObjGen.Add(1)
@@ -10425,7 +10440,7 @@ func (h *bufferingHandle) stageModeLocked() (uint32, bool, uint64) {
 	// setHandleMode edits the image before advancing the epoch. Take the
 	// cutoff first so bindStagedImage catches any chmod the read misses.
 	seq := h.w.mutEpoch.Load()
-	if prev.gen == 0 || h.hasPendingMode && h.modeAppliedImage != prev {
+	if !h.useStagedModeLocked() {
 		return h.pendingMode, h.hasPendingMode, seq
 	}
 	var meta *staging.WriteBackMeta
@@ -10436,7 +10451,12 @@ func (h *bufferingHandle) stageModeLocked() (uint32, bool, uint64) {
 		meta, _ = h.w.wbCache.GetMeta(h.path)
 	}
 	if meta == nil || meta.ImageGen() != prev.gen || meta.Kind == staging.PendingConflict || meta.LayerClean || !meta.HasMode {
-		return h.pendingMode, h.hasPendingMode, seq
+		// The image may have landed with a newer sibling chmod before
+		// its acknowledgement. Our applied copy cannot authorize a replay.
+		if h.hasPendingMode {
+			h.clearPendingModeLocked()
+		}
+		return 0, false, seq
 	}
 	if h.hasPendingMode {
 		// A sibling may have superseded our applied mode. Keep retries in sync.
@@ -10447,67 +10467,60 @@ func (h *bufferingHandle) stageModeLocked() (uint32, bool, uint64) {
 
 // Capture co-open handles before the mode snapshot. Even a sibling that
 // closes during Put can have acknowledged a chmod on the unlanded file.
-func (h *bufferingHandle) stageSiblings(path string, source pendingGenSource) []*bufferingHandle {
+func (h *bufferingHandle) stageSiblings(path string, source pendingGenSource) map[*bufferingHandle]struct{} {
 	h.mu.Lock()
 	obj := h.objGen
 	shareCache := source == pendingGenCache && obj != 0 && !h.appendParticipant()
 	h.mu.Unlock()
 
-	w := h.w
-	w.regMu.Lock()
-	var siblings []*bufferingHandle
-	for sib := range w.liveByPath[path] {
-		if sib != h {
-			siblings = append(siblings, sib)
-		}
-	}
-	// Content ancestry also spans co-open handles at hardlink aliases.
-	if shareCache {
-		for sib := range w.liveByObj[obj] {
-			if _, seen := w.liveByPath[path][sib]; !seen && sib != h {
-				siblings = append(siblings, sib)
-			}
-		}
-	}
-	w.regMu.Unlock()
+	siblings := make(map[*bufferingHandle]struct{})
+	h.addStageSiblings(siblings, path, obj, shareCache)
 	return siblings
 }
 
-// bindStagedImage runs under the staging path lock. With multiple handles,
-// keep new chmods out until every descriptor points at the new image. An
-// earlier setHandleMode holds its own mu through the metadata edit, so the
-// scan observes it without nesting handle locks or waiting on chmodInFlight.
-func (h *bufferingHandle) bindStagedImage(path string, id stagedImageID, snapshotSeq uint64, siblings []*bufferingHandle) error {
+func (h *bufferingHandle) addStageSiblings(siblings map[*bufferingHandle]struct{}, path string, obj uint64, shareCache bool) {
+	w := h.w
+	w.regMu.Lock()
+	maps.Copy(siblings, w.liveByPath[path])
+	// Content ancestry also spans co-open handles at hardlink aliases.
+	if shareCache {
+		maps.Copy(siblings, w.liveByObj[obj])
+	}
+	w.regMu.Unlock()
+	delete(siblings, h)
+}
+
+// bindStagedImage runs under the staging path lock. Keep new chmods out
+// through the handoff. An earlier setHandleMode holds its own mu through
+// the edit, so the scan needs neither nested handle locks nor chmodInFlight.
+func (h *bufferingHandle) bindStagedImage(path string, id stagedImageID, snapshotSeq uint64, siblings map[*bufferingHandle]struct{}) error {
 	w := h.w
 	w.notifyTestGate("stage:beforeBind")
-	if len(siblings) != 0 {
-		done := make(chan struct{})
-		w.modeBindings.Store(path, done)
-		defer close(done)
-		defer w.modeBindings.Delete(path)
-	}
+	done := make(chan struct{})
+	w.modeBindings.Store(path, done)
+	defer close(done)
+	defer w.modeBindings.Delete(path)
+
 	h.mu.Lock()
 	obj, resource, prev := h.objGen, h.resourceID, h.modeImage
 	shareCache := id.source == pendingGenCache && obj != 0 && !h.appendParticipant()
 	h.mu.Unlock()
+	// A reader may have opened the new image during Put.
+	h.addStageSiblings(siblings, path, obj, shareCache)
 
+	var matched []*bufferingHandle
 	seq := snapshotSeq
 	var mode uint32
 	var applied stagedImageID
 	var byInode bool
-	for _, sib := range siblings {
+	for sib := range siblings {
 		sib.mu.Lock()
-		sameObject := obj != 0 && sib.objGen == obj || prev.gen != 0 && sib.modeImage == prev
+		sameObject := obj != 0 && sib.objGen == obj || prev.gen != 0 && sib.modeImage == prev || sib.modeImage == id
 		if resource != "" && sib.resourceID != "" {
 			sameObject = resource == sib.resourceID
 		}
 		if sameObject && sib.path == path && !sib.unlinked {
-			// The replacement carries or supersedes modes applied to prev.
-			// Don't leave one looking unapplied if this sibling writes next.
-			if prev.gen != 0 && sib.modeAppliedImage == prev && sib.modeSeq <= snapshotSeq {
-				sib.pendingMode, sib.hasPendingMode = 0, false
-			}
-			sib.modeImage = id
+			matched = append(matched, sib)
 			if sib.hasPendingMode && sib.modeSeq > seq {
 				seq, mode = sib.modeSeq, sib.pendingMode
 				applied, byInode = sib.modeAppliedImage, sib.pendingModeByInode
@@ -10519,33 +10532,44 @@ func (h *bufferingHandle) bindStagedImage(path string, id stagedImageID, snapsho
 		sib.mu.Unlock()
 	}
 
+	retryMode := false
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.modeImage = id
 	if seq > snapshotSeq && seq > h.modeSeq {
 		// Keep the winner on the writer too, including across failed stages.
 		h.deferModeLocked(mode, byInode)
 		h.modeSeq, h.modeAppliedImage = seq, applied
 	}
-	if !h.hasPendingMode {
-		return nil
-	}
-	if h.modeSeq > snapshotSeq && h.modeAppliedImage != id {
+	if h.hasPendingMode && h.modeSeq > snapshotSeq && h.modeAppliedImage != id {
 		updated, err := w.updateModeIfImage(path, id, h.pendingMode)
 		if err != nil {
+			h.mu.Unlock()
 			return err
 		}
 		if !updated {
-			if id.source == pendingGenCache && !w.wbCache.HasMeta(path) {
-				// The uploader retires the pair before taking pathLocks to
-				// acknowledge the landing. Retry only the chmod on clean close.
-				h.retryMode = true
-				return nil
+			if id.source != pendingGenCache || w.wbCache.HasMeta(path) {
+				h.mu.Unlock()
+				return syscall.EAGAIN
 			}
-			return syscall.EAGAIN
+			// The uploader retires the pair before taking pathLocks to
+			// acknowledge the landing. Retry only the chmod on clean close.
+			h.retryMode, retryMode = true, true
 		}
 	}
-	h.modeAppliedImage, h.retryMode = id, false
+	if !retryMode && h.hasPendingMode {
+		h.modeAppliedImage, h.retryMode = id, false
+	}
+	h.mu.Unlock()
+
+	// Only after success does the image (or the writer's retry) own the
+	// winner. Retire every sibling copy, including inherited create modes
+	// and older chmods, so a later write reads the image's current mode.
+	for _, sib := range matched {
+		sib.mu.Lock()
+		sib.modeImage = id
+		sib.clearPendingModeLocked()
+		sib.mu.Unlock()
+	}
 	return nil
 }
 
