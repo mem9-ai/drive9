@@ -352,6 +352,7 @@ func (w *FS) streamFlushBatch(
 			buf.inFlightPendingSize = floor
 		}
 		truncMutSnap := w.snapshotDirectMutLocked(realIno)
+		truncContentSnap := w.snapshotContentMutLocked(realIno, buf)
 		w.mu.Unlock()
 
 		w.inFlightOps.Add(1)
@@ -368,7 +369,7 @@ func (w *FS) streamFlushBatch(
 			w.deleteOpenAttrLocked(realIno)
 			if w.inodes[realIno] == buf {
 				buf.restoreInFlightTruncateLocked(false)
-				if w.directMutIntervenedLocked(realIno, truncMutSnap) {
+				if w.contentMutIntervenedLocked(realIno, buf, truncContentSnap) {
 					clearBufBaseAttrLocked(buf)
 				}
 			}
@@ -384,7 +385,8 @@ func (w *FS) streamFlushBatch(
 			w.mu.Unlock()
 			return false
 		}
-		staleTruncReply := w.directMutIntervenedLocked(realIno, truncMutSnap)
+		staleTruncAttrReply := w.directMutIntervenedLocked(realIno, truncMutSnap)
+		staleTruncContentReply := w.contentMutIntervenedLocked(realIno, buf, truncContentSnap)
 		buf.inFlightHasTruncate = false
 		buf.inFlightTruncateFloor = 0
 		if detachPending {
@@ -398,18 +400,17 @@ func (w *FS) streamFlushBatch(
 			needTruncRefresh bool
 			truncSyncNow     bool
 		)
-		if staleTruncReply {
-			w.deleteOpenAttrLocked(realIno)
+		if staleTruncContentReply {
 			clearBufBaseAttrLocked(buf)
 		} else {
 			updateBufCommittedAttrLocked(buf, tAttr)
-			if tAttr.Kind == inofs.KindRegular {
-				w.setOpenAttrLocked(realIno, tAttr)
-			} else {
-				w.deleteOpenAttrLocked(realIno)
-			}
 		}
-		if tAttr.Revision > 0 || staleTruncReply {
+		if !staleTruncAttrReply && tAttr.Kind == inofs.KindRegular {
+			w.setOpenAttrLocked(realIno, tAttr)
+		} else {
+			w.deleteOpenAttrLocked(realIno)
+		}
+		if tAttr.Revision > 0 || staleTruncContentReply {
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
 				buf.stagedDirtyGen = 0
@@ -509,6 +510,7 @@ func (w *FS) streamFlushBatch(
 	needPreRefresh := w.stage != nil
 	stagedSynced := buf.stagedSynced
 	streamMutSnap := w.snapshotDirectMutLocked(realIno)
+	streamContentSnap := w.snapshotContentMutLocked(realIno, buf)
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -578,18 +580,18 @@ func (w *FS) streamFlushBatch(
 			errSyncNow     bool
 		)
 		w.mu.Lock()
-		staleReply := w.directMutIntervenedLocked(realIno, streamMutSnap)
+		staleContentReply := w.contentMutIntervenedLocked(realIno, buf, streamContentSnap)
 		w.deleteOpenAttrLocked(realIno)
 		buf.clearInFlightMetaLocked()
 		buf.intervals.restoreUnder(&buf.inFlight)
 		buf.intervalGen++
-		if staleReply {
+		if staleContentReply {
 			clearBufBaseAttrLocked(buf)
 		} else if hasCommittedAttr {
 			updateBufCommittedAttrLocked(buf, committedAttr)
 		}
 		w.recordInodeFlushCommitLocked(realIno)
-		if committedAttr.Revision > 0 || staleReply {
+		if committedAttr.Revision > 0 || staleContentReply {
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
 				buf.stagedDirtyGen = 0
@@ -621,7 +623,8 @@ func (w *FS) streamFlushBatch(
 		postSyncNow     bool
 	)
 	w.mu.Lock()
-	staleReply := w.directMutIntervenedLocked(realIno, streamMutSnap)
+	staleAttrReply := w.directMutIntervenedLocked(realIno, streamMutSnap)
+	staleContentReply := w.contentMutIntervenedLocked(realIno, buf, streamContentSnap)
 	buf.inFlight.clear()
 	buf.clearInFlightMetaLocked()
 	buf.streamFailCount = 0
@@ -641,22 +644,19 @@ func (w *FS) streamFlushBatch(
 			delete(w.inodes, realIno)
 			w.syncInoPinLocked(realIno)
 		}
-		if !staleReply && hasCommittedAttr && committedAttr.Kind == inofs.KindRegular {
+		if !staleAttrReply && hasCommittedAttr && committedAttr.Kind == inofs.KindRegular {
 			w.setOpenAttrLocked(realIno, committedAttr)
 		} else {
 			w.deleteOpenAttrLocked(realIno)
 		}
 	} else {
-		if staleReply {
-			w.deleteOpenAttrLocked(realIno)
+		if staleContentReply {
 			clearBufBaseAttrLocked(buf)
 		} else if hasCommittedAttr {
 			updateBufCommittedAttrLocked(buf, committedAttr)
-			if committedAttr.Kind == inofs.KindRegular {
-				w.setOpenAttrLocked(realIno, committedAttr)
-			} else {
-				w.deleteOpenAttrLocked(realIno)
-			}
+		}
+		if !staleAttrReply && hasCommittedAttr && committedAttr.Kind == inofs.KindRegular {
+			w.setOpenAttrLocked(realIno, committedAttr)
 		} else {
 			w.deleteOpenAttrLocked(realIno)
 		}

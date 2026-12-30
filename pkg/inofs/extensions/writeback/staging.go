@@ -1342,10 +1342,12 @@ func (w *FS) Recover(ctx context.Context) error {
 
 	w.mu.Lock()
 	mutTok := w.beginDirectMutLocked(0)
+	contentTok := w.beginContentMutLocked(0)
 	w.mu.Unlock()
 	defer func() {
 		w.mu.Lock()
 		w.endDirectMutLocked(0, mutTok, nil)
+		w.endContentMutLocked(0, contentTok)
 		w.mu.Unlock()
 	}()
 
