@@ -16,7 +16,7 @@ Omit `--space` for the default space. To select another space on the same worksp
 
 On success, stdout contains only `space` and `remote_prefix`. The prefix ends in `/`. On failure, stop on the nonzero exit status and read stderr. Do not guess a region or construct a workspace ID from an API key.
 
-The following examples use `$prefix` for the returned `remote_prefix`. Replace `shop` with a repository name of 1–63 lowercase ASCII letters, digits, dots, underscores or hyphens. Start with a letter or digit. Avoid consecutive dots and trailing dots. The suffixes `.git` and `.wiki` are reserved for Git and the associated wiki. Reuse the prefix for as many repositories as needed.
+The following examples use `$prefix` for the returned `remote_prefix`. Replace `shop` with a repository name of 1–63 lowercase ASCII letters, digits, dots, underscores or hyphens. Start with a letter or digit. Avoid consecutive dots and trailing dots. Repository names cannot end in `.git` or `.wiki`. Workspace Git v1 does not support wikis. Reuse the prefix for as many repositories as needed.
 
 ## Push a branch
 
@@ -51,6 +51,6 @@ After a disconnect, set `remote` to the destination you pushed to (for example, 
 
 ## Credentials and troubleshooting
 
-Setup adds a workspace-specific include to the user's global Git config. It enables HTTP path matching and resets earlier credential helpers for that prefix. The helper calls `POST /v1/git/access` on the current Drive9 HTTPS origin for each lookup. Git receives the username `drive9` and a temporary repository ticket. The helper ignores store and erase. Never paste credentials into remotes, task descriptions or logs.
+Setup adds a workspace-specific include to the user's global Git config. It sets the username to `drive9` for that prefix, enables HTTP path matching and resets earlier credential helpers for that prefix. The helper calls `POST /v1/git/access` on the current Drive9 HTTPS origin for each lookup. Git receives the username `drive9` and a temporary repository ticket. The helper ignores store and erase. Never paste credentials into remotes, task descriptions or logs.
 
 Use a trusted Git configuration. The helper refuses to request a ticket when it detects a later conflicting helper. Check repository-local and command-line credential settings if that happens. A later empty helper can remove the installed helper, and `credential.useHttpPath=false` prevents Git from passing the repository path. Run setup in the affected checkout to check for workspace-wide overrides. Keep credential tracing off. Rerun setup if the executable moves. Without environment overrides, switching contexts changes which credential is presented at the next lookup. Refresh expired authorization for 401. For 403, check the active workspace and repository grant. If storage is unavailable, retain the remote and contact the operator before retrying.

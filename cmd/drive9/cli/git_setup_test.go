@@ -197,9 +197,26 @@ printf 'username=drive9\npassword=fake\n\n'
 		t.Error("inherited store received ticket")
 	}
 	for _, u := range []string{"https://example.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa2/shop.git", "https://elsewhere.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/shop.git", "http://example.invalid/git/gaaaaaaaaaaaaaaaaaaaaaaaaaa/shop.git"} {
+		if got := run("", "config", "--get-urlmatch", "credential.username", u); got != "alice\n" {
+			t.Errorf("unrelated username changed: %q", got)
+		}
 		if got := run("", "config", "--get-urlmatch", "credential.helper", u); got != "store\n" {
 			t.Errorf("changed unrelated helper %q", got)
 		}
+	}
+	for key, value := range map[string]string{"username": "alice", "useHttpPath": "false"} {
+		setting := "credential." + d.Prefix + "shop.git." + key
+		run("", "config", "--global", setting, value)
+		if err := installGitHelper(d, exe); err != nil {
+			t.Fatal(err)
+		}
+		if checkGitHelperChain(d.Prefix, "shop", exe) == nil {
+			t.Fatalf("missed earlier specific %s", key)
+		}
+		if err := checkGitHelperChain(d.Prefix, "other", exe); err != nil {
+			t.Fatal(err)
+		}
+		run("", "config", "--global", "--unset", setting)
 	}
 	run("", "init", "-q")
 	run("", "config", "--local", "credential.username", "alice")
