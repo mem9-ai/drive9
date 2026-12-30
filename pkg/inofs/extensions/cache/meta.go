@@ -740,6 +740,9 @@ func (m *metaCache) warmDirEntriesIfUnchanged(
 	}
 	revAdvanced := m.warmDirEntriesLocked(dirIno, entries, now, func(ino uint64) bool {
 		if activeWrites != nil {
+			if _, all := activeWrites[0]; all {
+				return false
+			}
 			if _, active := activeWrites[ino]; active {
 				return false
 			}
@@ -818,6 +821,9 @@ func (m *metaCache) putDirIfUnchanged(
 	}
 	revAdvanced := m.installDirLocked(dirIno, entries, now, func(ino uint64) bool {
 		if activeWrites != nil {
+			if _, all := activeWrites[0]; all {
+				return false
+			}
 			if _, active := activeWrites[ino]; active {
 				return false
 			}

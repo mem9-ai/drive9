@@ -58,12 +58,14 @@ type FS struct {
 	dirParent            map[uint64]uint64
 	dirRenameWaitTimeout time.Duration
 
-	inoMutMu       sync.Mutex
-	inoExtGen      map[uint64]uint64
-	inoActiveWrite map[uint64]int
-	inoWriteSeq    map[uint64]uint64
-	activeWrites   atomic.Int64
-	extResetGen    atomic.Uint64
+	inoMutMu           sync.Mutex
+	inoExtGen          map[uint64]uint64
+	inoActiveWrite     map[uint64]int
+	inoWriteSeq        map[uint64]uint64
+	activeTruncCreates int
+	truncCreateSeq     uint64
+	activeWrites       atomic.Int64
+	extResetGen        atomic.Uint64
 
 	bgMu         sync.Mutex
 	bgStopped    bool
@@ -179,19 +181,21 @@ func (c *FS) spawnBGWithSem(sem chan struct{}, fn func(context.Context)) bool {
 }
 
 type inodeWriteToken struct {
-	extGen     uint64
-	resetGen   uint64
-	seq        uint64
-	overlapped bool
+	extGen         uint64
+	resetGen       uint64
+	seq            uint64
+	truncCreateSeq uint64
+	overlapped     bool
 }
 
 type inodeReadFence struct {
-	extGen       uint64
-	writeSeq     uint64
-	extResetGen  uint64
-	readInoGen   uint64
-	readResetGen uint64
-	maxRev       int64
+	extGen         uint64
+	writeSeq       uint64
+	extResetGen    uint64
+	truncCreateSeq uint64
+	readInoGen     uint64
+	readResetGen   uint64
+	maxRev         int64
 }
 
 func (c *FS) bumpInodeExtGen(ino uint64) {
@@ -241,6 +245,51 @@ func (c *FS) endInodeExtWrite(ino uint64) {
 	c.inoMutMu.Unlock()
 }
 
+func (c *FS) beginTruncCreate(existingIno uint64) {
+	c.inoMutMu.Lock()
+	c.activeTruncCreates++
+	c.truncCreateSeq++
+	if existingIno != 0 {
+		if _, exists := c.inoExtGen[existingIno]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
+			c.extResetGen.Add(1)
+			clear(c.inoExtGen)
+		}
+		c.inoExtGen[existingIno]++
+		c.inoActiveWrite[existingIno]++
+	}
+	c.activeWrites.Add(1)
+	c.inoMutMu.Unlock()
+}
+
+func (c *FS) endTruncCreate(existingIno, createdIno uint64) {
+	c.inoMutMu.Lock()
+	if c.activeTruncCreates > 0 {
+		c.activeTruncCreates--
+	}
+	c.truncCreateSeq++
+	if existingIno != 0 {
+		if c.inoActiveWrite[existingIno] > 1 {
+			c.inoActiveWrite[existingIno]--
+		} else {
+			delete(c.inoActiveWrite, existingIno)
+		}
+		if _, exists := c.inoExtGen[existingIno]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
+			c.extResetGen.Add(1)
+			clear(c.inoExtGen)
+		}
+		c.inoExtGen[existingIno]++
+	}
+	if createdIno != 0 && createdIno != existingIno {
+		if _, exists := c.inoExtGen[createdIno]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
+			c.extResetGen.Add(1)
+			clear(c.inoExtGen)
+		}
+		c.inoExtGen[createdIno]++
+	}
+	c.activeWrites.Add(-1)
+	c.inoMutMu.Unlock()
+}
+
 func (c *FS) bumpResetGen() {
 	c.inoMutMu.Lock()
 	c.extResetGen.Add(1)
@@ -259,23 +308,25 @@ func (c *FS) beginInodeWrite(ino uint64) inodeWriteToken {
 	c.inoActiveWrite[ino]++
 	c.activeWrites.Add(1)
 	return inodeWriteToken{
-		extGen:     c.inoExtGen[ino],
-		resetGen:   c.extResetGen.Load(),
-		seq:        seq,
-		overlapped: c.inoActiveWrite[ino] > 1,
+		extGen:         c.inoExtGen[ino],
+		resetGen:       c.extResetGen.Load(),
+		seq:            seq,
+		truncCreateSeq: c.truncCreateSeq,
+		overlapped:     c.inoActiveWrite[ino] > 1 || c.activeTruncCreates > 0,
 	}
 }
 
 func (c *FS) snapshotInodeReadFence(ino uint64) (inodeReadFence, bool) {
 	c.inoMutMu.Lock()
-	if c.inoActiveWrite[ino] > 0 {
+	if c.inoActiveWrite[ino] > 0 || c.activeTruncCreates > 0 {
 		c.inoMutMu.Unlock()
 		return inodeReadFence{}, true
 	}
 	fence := inodeReadFence{
-		extGen:      c.inoExtGen[ino],
-		writeSeq:    c.inoWriteSeq[ino],
-		extResetGen: c.extResetGen.Load(),
+		extGen:         c.inoExtGen[ino],
+		writeSeq:       c.inoWriteSeq[ino],
+		extResetGen:    c.extResetGen.Load(),
+		truncCreateSeq: c.truncCreateSeq,
 	}
 	c.inoMutMu.Unlock()
 
@@ -287,9 +338,11 @@ func (c *FS) snapshotInodeReadFence(ino uint64) (inodeReadFence, bool) {
 func (c *FS) isInodeReadFenceValid(ino uint64, fence inodeReadFence) bool {
 	c.inoMutMu.Lock()
 	valid := c.inoActiveWrite[ino] == 0 &&
+		c.activeTruncCreates == 0 &&
 		c.inoExtGen[ino] == fence.extGen &&
 		c.inoWriteSeq[ino] == fence.writeSeq &&
-		c.extResetGen.Load() == fence.extResetGen
+		c.extResetGen.Load() == fence.extResetGen &&
+		c.truncCreateSeq == fence.truncCreateSeq
 	c.inoMutMu.Unlock()
 	if !valid {
 		return false
@@ -305,7 +358,7 @@ func (c *FS) isWriteActive(ino uint64) bool {
 		return false
 	}
 	c.inoMutMu.Lock()
-	active := c.inoActiveWrite[ino] > 0
+	active := c.activeTruncCreates > 0 || c.inoActiveWrite[ino] > 0
 	c.inoMutMu.Unlock()
 	return active
 }
@@ -316,10 +369,13 @@ func (c *FS) snapshotActiveWrites() map[uint64]struct{} {
 	}
 	c.inoMutMu.Lock()
 	defer c.inoMutMu.Unlock()
-	if len(c.inoActiveWrite) == 0 {
+	if len(c.inoActiveWrite) == 0 && c.activeTruncCreates == 0 {
 		return nil
 	}
-	out := make(map[uint64]struct{}, len(c.inoActiveWrite))
+	out := make(map[uint64]struct{}, len(c.inoActiveWrite)+1)
+	if c.activeTruncCreates > 0 {
+		out[0] = struct{}{}
+	}
 	for ino, n := range c.inoActiveWrite {
 		if n > 0 {
 			out[ino] = struct{}{}
@@ -336,7 +392,7 @@ func (c *FS) endInodeWriteError(ino uint64) {
 		delete(c.inoActiveWrite, ino)
 	}
 	c.activeWrites.Add(-1)
-	if len(c.inoExtGen) >= maxTrackedExtInvGens {
+	if _, exists := c.inoExtGen[ino]; !exists && len(c.inoExtGen) >= maxTrackedExtInvGens {
 		c.extResetGen.Add(1)
 		clear(c.inoExtGen)
 	}
@@ -346,7 +402,10 @@ func (c *FS) endInodeWriteError(ino uint64) {
 
 func (c *FS) isInodeClean(ino uint64, tok inodeWriteToken) bool {
 	c.inoMutMu.Lock()
-	clean := c.inoExtGen[ino] == tok.extGen && c.extResetGen.Load() == tok.resetGen
+	clean := c.inoExtGen[ino] == tok.extGen &&
+		c.extResetGen.Load() == tok.resetGen &&
+		c.activeTruncCreates == 0 &&
+		c.truncCreateSeq == tok.truncCreateSeq
 	c.inoMutMu.Unlock()
 	return clean
 }
@@ -381,7 +440,10 @@ func (c *FS) commitWriteThrough(
 		c.activeWrites.Add(-1)
 	}
 	concurrentLocal := tok.overlapped || c.inoWriteSeq[ino] != tok.seq || c.inoActiveWrite[ino] > 1
-	concurrentExt = c.inoExtGen[ino] != tok.extGen || c.extResetGen.Load() != tok.resetGen
+	concurrentExt = c.inoExtGen[ino] != tok.extGen ||
+		c.extResetGen.Load() != tok.resetGen ||
+		c.activeTruncCreates > 0 ||
+		c.truncCreateSeq != tok.truncCreateSeq
 
 	if attr.Revision > 0 {
 		c.meta.observeRev(ino, attr.Revision)
@@ -1289,24 +1351,61 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 }
 
 func (c *FS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+	trunc := int(flags)&os.O_TRUNC != 0 && int(flags)&os.O_EXCL == 0
+	var existingIno uint64
 	c.cacheGen.Add(1)
+	if trunc {
+		if ino, res := c.meta.getDentry(parent, name, time.Now()); res == lookupHitPositive {
+			existingIno = ino
+		}
+		c.beginTruncCreate(existingIno)
+		if existingIno != 0 {
+			c.meta.invalidateAttr(existingIno)
+		}
+	}
 	c.meta.bumpDirMutGen(parent)
 	attr, innerFile, err := c.Inner.Create(ctx, parent, name, mode, flags)
 	if err != nil {
 		c.meta.invalidateDentry(parent, name)
 		c.meta.invalidateDirListingOnly(parent)
+		if trunc {
+			if existingIno != 0 {
+				c.meta.invalidateAttr(existingIno)
+				c.data.invalidateInode(existingIno)
+			}
+			c.endTruncCreate(existingIno, 0)
+		}
 		c.cacheGen.Add(1)
 		return inofs.Attr{}, nil, err
 	}
 	now := time.Now()
-	c.bumpInodeExtGen(attr.Ino)
+	if !trunc {
+		c.bumpInodeExtGen(attr.Ino)
+	}
 	c.meta.bumpDirMutGen(parent)
 	c.meta.bumpInoAttrMut(attr.Ino)
 	c.meta.touchParentAttr(parent, 0, now)
 	c.meta.putDentryPositive(parent, name, attr.Ino, now)
 	c.meta.dirAddChild(parent, name, attr, now)
+	if trunc {
+		c.meta.invalidateAttr(attr.Ino)
+	}
 	c.data.invalidateInode(attr.Ino)
-	c.putAttrIfNewer(attr, now)
+	if trunc && existingIno != 0 && existingIno != attr.Ino {
+		c.meta.invalidateAttr(existingIno)
+		c.data.invalidateInode(existingIno)
+	}
+	if trunc {
+		c.endTruncCreate(existingIno, attr.Ino)
+	}
+	if !c.isWriteActive(attr.Ino) {
+		c.putAttrIfNewer(attr, now)
+	} else {
+		if c.meta.observeRev(attr.Ino, attr.Revision) {
+			c.data.invalidateInode(attr.Ino)
+		}
+		c.meta.invalidateAttr(attr.Ino)
+	}
 	c.cacheGen.Add(1)
 	return attr, &cachedFile{
 		fs:         c,
@@ -1674,21 +1773,13 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 		buf, hit, stale := c.data.getRef(ino, blkIdx, knownRev, now)
 		if stale {
 			c.data.invalidateInode(ino)
-			for j := range i {
-				if results[j].buf != nil {
-					results[j].buf.Release()
-				}
-				results[j] = blockResult{}
+			releaseResults()
+			if err := ctx.Err(); err != nil {
+				return 0, err
 			}
-			fence, writeActive = c.snapshotInodeReadFence(ino)
-			if writeActive {
-				return c.Inner.ReadAt(ctx, ino, off, dst)
-			}
-			misses = misses[:0]
-			for j := range numBlocks {
-				misses = append(misses, j)
-			}
-			break
+			// Never reuse an earlier revision's clipped numBlocks after L1
+			// reveals a newer revision; fetch the full requested range cleanly.
+			return c.Inner.ReadAt(ctx, ino, off, dst)
 		}
 		if hit {
 			c.recordCacheHit("read", true)
@@ -1824,16 +1915,12 @@ func (c *FS) readBlocksSequential(
 		if stale {
 			c.data.invalidateInode(ino)
 			if checkFence {
-				if blkIdx > firstBlock {
-					if ctxErr := ctx.Err(); ctxErr != nil {
-						return 0, ctxErr
-					}
-					return c.Inner.ReadAt(ctx, ino, off, dst)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return 0, ctxErr
 				}
-				fence, writeActive = c.snapshotInodeReadFence(ino)
-				if writeActive {
-					return c.Inner.ReadAt(ctx, ino, off, dst)
-				}
+				// Never reuse an earlier revision's clipped lastBlock or mix
+				// pre-invalidation blocks after L1 reveals a newer revision.
+				return c.Inner.ReadAt(ctx, ino, off, dst)
 			}
 		} else if hit {
 			if !writeActive {

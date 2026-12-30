@@ -3987,6 +3987,15 @@ type stagedWriteSegmentsFS struct {
 	onAfterWriteSegments  func(ctx context.Context, ino uint64, segs []inofs.WriteSegment, attr inofs.Attr)
 	onBeforeWriteSegments func(ctx context.Context, ino uint64, segs []inofs.WriteSegment)
 	onBeforeReadAt        func(ctx context.Context, ino uint64, off int64, dstLen int)
+	onAfterCreate         func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr)
+}
+
+func (f *stagedWriteSegmentsFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+	attr, file, err := f.mem.Create(ctx, parent, name, mode, flags)
+	if err == nil && f.onAfterCreate != nil {
+		f.onAfterCreate(ctx, parent, name, flags, attr)
+	}
+	return attr, file, err
 }
 
 func (f *stagedWriteSegmentsFS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int, error) {
@@ -4773,6 +4782,260 @@ func TestCacheReadAtWriteStartingAfterFirstBlockAcquiredNeverMixesVersions(t *te
 			t.Fatalf("ReadAt returned clipped/stale bytes after growth: len=%d, want %d of 'B'", len(res.data), len(payloadB))
 		}
 	})
+
+	t.Run("clipped_sequential_stale_resident_l1_refetches_full_range", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		c := New(mem, Config{
+			Exclusive:               true,
+			AttrTTL:                 time.Hour,
+			EntryTTL:                time.Hour,
+			DirTTL:                  time.Hour,
+			BlockSize:               blockSize,
+			ParallelReadConcurrency: 4,
+			ReadaheadBlocks:         -1,
+		})
+		t.Cleanup(func() { _ = c.Stop(ctx) })
+
+		attr1, fh, err := mem.Create(ctx, inofs.RootIno, "clipped_stale_seq.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		seedA := bytes.Repeat([]byte{'A'}, blockSize)
+		szA := int64(len(seedA))
+		attr1, err = mem.WriteSegments(ctx, attr1.Ino, []inofs.WriteSegment{{Offset: 0, Data: seedA}}, &szA)
+		if err != nil {
+			t.Fatalf("seed WriteSegments: %v", err)
+		}
+
+		// Warm BOTH rev-1 attr (Size=4096) and resident rev-1 block 0 in L1.
+		if _, err := c.GetAttr(ctx, attr1.Ino); err != nil {
+			t.Fatalf("warm GetAttr: %v", err)
+		}
+		blk0 := make([]byte, blockSize)
+		if n, err := c.ReadAt(ctx, attr1.Ino, 0, blk0); err != nil || n != blockSize {
+			t.Fatalf("warm ReadAt = (%d, %v)", n, err)
+		}
+		if !c.data.hasBlock(attr1.Ino, 0) {
+			t.Fatal("expected block 0 resident in L1")
+		}
+
+		// Advance backend to rev-2 with 8 KiB of 'B'.
+		payloadB := bytes.Repeat([]byte{'B'}, 2*blockSize)
+		szB := int64(len(payloadB))
+		attr2, err := mem.WriteSegments(ctx, attr1.Ino, []inofs.WriteSegment{{Offset: 0, Data: payloadB}}, &szB)
+		if err != nil {
+			t.Fatalf("backend WriteSegments 'B': %v", err)
+		}
+
+		// Case A: simulate concurrent rev-2 observation before resident rev-1 L1
+		// block 0 is invalidated while ReadAt clips lastBlock=0 from rev-1 attr.
+		c.meta.observeRev(attr1.Ino, attr2.Revision)
+		got := make([]byte, 2*blockSize)
+		n, err := c.ReadAt(ctx, attr1.Ino, 0, got)
+		if err != nil || n != len(payloadB) || !bytes.Equal(got[:n], payloadB) {
+			t.Fatalf("ReadAt clipped sequential stale L1 = (len=%d, err=%v), want %d bytes of 'B'", n, err, len(payloadB))
+		}
+
+		// Case B: simulate ReadAt clipping lastBlock=0 under rev-1, then concurrent
+		// GetAttr installing rev-2 in attrMap before invalidating resident rev-1 L1.
+		c.meta.resetAll()
+		c.data.resetL1()
+		c.meta.putAttrIfNewer(attr1, time.Now())
+		c.data.put(attr1.Ino, 0, attr1.Revision, attr1.Size, seedA, time.Now())
+		fenceRev1, active := c.snapshotInodeReadFence(attr1.Ino)
+		if active {
+			t.Fatal("unexpected active write")
+		}
+		c.meta.putAttrIfNewer(attr2, time.Now())
+		got2 := make([]byte, 2*blockSize)
+		n, err = c.readBlocksSequential(ctx, attr1.Ino, 0, got2, 0, 0, blockSize, fenceRev1, true)
+		if err != nil || n != len(payloadB) || !bytes.Equal(got2[:n], payloadB) {
+			t.Fatalf("readBlocksSequential clipped stale L1 = (len=%d, err=%v), want %d bytes of 'B'", n, err, len(payloadB))
+		}
+	})
+
+	t.Run("clipped_parallel_stale_resident_l1_refetches_full_range", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		c := New(mem, Config{
+			Exclusive:               true,
+			AttrTTL:                 time.Hour,
+			EntryTTL:                time.Hour,
+			DirTTL:                  time.Hour,
+			BlockSize:               blockSize,
+			ParallelReadConcurrency: 4,
+			ReadaheadBlocks:         -1,
+		})
+		t.Cleanup(func() { _ = c.Stop(ctx) })
+
+		attr1, fh, err := mem.Create(ctx, inofs.RootIno, "clipped_stale_par.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+		seedA := bytes.Repeat([]byte{'A'}, 2*blockSize)
+		szA := int64(len(seedA))
+		attr1, err = mem.WriteSegments(ctx, attr1.Ino, []inofs.WriteSegment{{Offset: 0, Data: seedA}}, &szA)
+		if err != nil {
+			t.Fatalf("seed WriteSegments: %v", err)
+		}
+
+		// Warm rev-1 attr (Size=8192) and resident rev-1 blocks 0 & 1 in L1.
+		if _, err := c.GetAttr(ctx, attr1.Ino); err != nil {
+			t.Fatalf("warm GetAttr: %v", err)
+		}
+		warmBuf := make([]byte, 2*blockSize)
+		if n, err := c.ReadAt(ctx, attr1.Ino, 0, warmBuf); err != nil || n != len(seedA) {
+			t.Fatalf("warm ReadAt = (%d, %v)", n, err)
+		}
+		if !c.data.hasBlock(attr1.Ino, 0) || !c.data.hasBlock(attr1.Ino, 1) {
+			t.Fatal("expected blocks 0 and 1 resident in L1")
+		}
+
+		// Advance backend to rev-2 with 12 KiB of 'B'.
+		payloadB := bytes.Repeat([]byte{'B'}, 3*blockSize)
+		szB := int64(len(payloadB))
+		attr2, err := mem.WriteSegments(ctx, attr1.Ino, []inofs.WriteSegment{{Offset: 0, Data: payloadB}}, &szB)
+		if err != nil {
+			t.Fatalf("backend WriteSegments 'B': %v", err)
+		}
+
+		// Observe rev-2 before rev-1 L1 blocks are invalidated while rev-1 attr
+		// (Size=8192) clips the 12 KiB parallel read to numBlocks=2.
+		c.meta.observeRev(attr1.Ino, attr2.Revision)
+		got := make([]byte, 3*blockSize)
+		n, err := c.ReadAt(ctx, attr1.Ino, 0, got)
+		if err != nil || n != len(payloadB) || !bytes.Equal(got[:n], payloadB) {
+			t.Fatalf("ReadAt clipped parallel stale L1 = (len=%d, err=%v), want %d bytes of 'B'", n, err, len(payloadB))
+		}
+	})
+}
+
+func TestCacheReadAtDuringInFlightCreateOTruncNeverReturnsTornPrefix(t *testing.T) {
+	const blockSize = 4096
+
+	for _, concurrency := range []int{4, 1} {
+		for _, coldDentry := range []bool{false, true} {
+			name := fmt.Sprintf("c%d_coldDentry_%v", concurrency, coldDentry)
+			t.Run(name+"_post_admission_inflight_create_otrunc", func(t *testing.T) {
+				ctx := context.Background()
+				mem := inofs.NewMemFS()
+				tailMissEntered := make(chan struct{})
+				releaseTailMiss := make(chan struct{})
+				createTruncated := make(chan struct{})
+				releaseCreate := make(chan struct{})
+				var missOnce, releaseMissOnce, createOnce, releaseCreateOnce sync.Once
+				unblockMiss := func() { releaseMissOnce.Do(func() { close(releaseTailMiss) }) }
+				unblockCreate := func() { releaseCreateOnce.Do(func() { close(releaseCreate) }) }
+				t.Cleanup(func() {
+					unblockMiss()
+					unblockCreate()
+				})
+
+				const fname = "create_trunc.bin"
+				backend := &stagedWriteSegmentsFS{
+					BaseFS: inofs.BaseFS{Inner: mem},
+					mem:    mem,
+					onBeforeReadAt: func(_ context.Context, _ uint64, off int64, _ int) {
+						if off == blockSize {
+							missOnce.Do(func() {
+								close(tailMissEntered)
+								<-releaseTailMiss
+							})
+						}
+					},
+					onAfterCreate: func(_ context.Context, _ uint64, n string, flags uint32, _ inofs.Attr) {
+						if n == fname && int(flags)&os.O_TRUNC != 0 {
+							createOnce.Do(func() {
+								close(createTruncated)
+								<-releaseCreate
+							})
+						}
+					},
+				}
+
+				c := New(backend, Config{
+					Exclusive:               true,
+					AttrTTL:                 time.Hour,
+					EntryTTL:                time.Hour,
+					DirTTL:                  time.Hour,
+					BlockSize:               blockSize,
+					ParallelReadConcurrency: concurrency,
+					ReadaheadBlocks:         -1,
+				})
+				t.Cleanup(func() { _ = c.Stop(ctx) })
+
+				// Seed 8 KiB of 'A' directly on backend, then warm ONLY block 0 in L1.
+				attr, fh, err := mem.Create(ctx, inofs.RootIno, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+				if err != nil {
+					t.Fatalf("seed Create: %v", err)
+				}
+				_ = fh.Release(ctx)
+				seedA := bytes.Repeat([]byte{'A'}, 2*blockSize)
+				szA := int64(len(seedA))
+				if _, err := mem.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{Offset: 0, Data: seedA}}, &szA); err != nil {
+					t.Fatalf("seed WriteSegments: %v", err)
+				}
+				if _, err := c.Lookup(ctx, inofs.RootIno, fname); err != nil {
+					t.Fatalf("warm Lookup: %v", err)
+				}
+				blk0 := make([]byte, blockSize)
+				if n, err := c.ReadAt(ctx, attr.Ino, 0, blk0); err != nil || n != blockSize {
+					t.Fatalf("warm block 0 ReadAt = (%d, %v)", n, err)
+				}
+				if coldDentry {
+					c.meta.invalidateDentry(inofs.RootIno, fname)
+				}
+
+				type readRes struct {
+					n   int
+					err error
+				}
+				readCh := make(chan readRes, 1)
+				go func() {
+					buf := make([]byte, 2*blockSize)
+					n, rerr := c.ReadAt(ctx, attr.Ino, 0, buf)
+					readCh <- readRes{n: n, err: rerr}
+				}()
+				<-tailMissEntered
+
+				// Start Create(O_TRUNC) after block 0 was retained from L1; hold its
+				// response after the backend already truncated the file to 0.
+				createErr := make(chan error, 1)
+				go func() {
+					_, cf, cerr := c.Create(ctx, inofs.RootIno, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+					if cf != nil {
+						_ = cf.Release(ctx)
+					}
+					createErr <- cerr
+				}()
+				<-createTruncated
+
+				// Also verify a fresh ReadAt starting while Create(O_TRUNC) is in flight
+				// bypasses cached L1/attr and observes the truncated 0-byte file.
+				freshBuf := make([]byte, 2*blockSize)
+				freshN, freshErr := c.ReadAt(ctx, attr.Ino, 0, freshBuf)
+				if freshErr != nil || freshN != 0 {
+					unblockMiss()
+					unblockCreate()
+					t.Fatalf("in-flight fresh ReadAt = (%d, %v), want (0, nil)", freshN, freshErr)
+				}
+
+				// Now unblock the pre-Create read's block-1 miss while Create is still in flight.
+				unblockMiss()
+				res := <-readCh
+				unblockCreate()
+				if cerr := <-createErr; cerr != nil {
+					t.Fatalf("Create(O_TRUNC) failed: %v", cerr)
+				}
+				if res.err != nil || res.n != 0 {
+					t.Fatalf("ReadAt overlapping in-flight Create(O_TRUNC) = (%d, %v), want (0, nil) (not torn 4KiB prefix)", res.n, res.err)
+				}
+			})
+		}
+	}
 }
 
 func TestCacheExpiredAttrMaxRevDoesNotAuthorizeStaleL2OrMislabelFetch(t *testing.T) {

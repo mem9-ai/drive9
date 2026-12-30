@@ -35,6 +35,7 @@ type toctouHookFS struct {
 	onCopyFileRange func(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64, base func() (int64, error)) (int64, error)
 	onWriteAt       func(ctx context.Context, ino uint64, off int64, data []byte, base func() (int, error)) (int, error)
 	onBeforeReadAt  func(ctx context.Context, ino uint64, off int64, dstLen int)
+	onAfterCreate   func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr)
 	pinOnReadLookup atomic.Bool
 }
 
@@ -208,6 +209,20 @@ func (h *toctouHookFS) WriteAt(ctx context.Context, ino uint64, off int64, data 
 		return fn(ctx, ino, off, data, base)
 	}
 	return base()
+}
+
+func (h *toctouHookFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
+	attr, file, err := h.mem.Create(ctx, parent, name, mode, flags)
+	if err == nil {
+		h.recordPinIfRequested(ctx, attr.Ino)
+		h.mu.Lock()
+		fn := h.onAfterCreate
+		h.mu.Unlock()
+		if fn != nil {
+			fn(ctx, parent, name, flags, attr)
+		}
+	}
+	return attr, file, err
 }
 
 func (h *toctouHookFS) WriteSegments(ctx context.Context, ino uint64, segments []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
@@ -1629,6 +1644,109 @@ func TestWritebackCleanReadDelegatingToCacheNeverMixesVersions(t *testing.T) {
 			if !bytes.Equal(res.data, payloadB) {
 				t.Fatalf("wb.ReadAt returned mixed/stale bytes: len=%d blk0=%q blk1=%q, want 8KiB of 'B'",
 					len(res.data), res.data[:1], res.data[blockSize:blockSize+1])
+			}
+		})
+
+		t.Run(mode+"_passthrough_create_otrunc_inflight", func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			c := cache.New(hook, cache.Config{
+				Exclusive:               true,
+				AttrTTL:                 time.Hour,
+				EntryTTL:                time.Hour,
+				DirTTL:                  time.Hour,
+				BlockSize:               blockSize,
+				ParallelReadConcurrency: concurrency,
+				ReadaheadBlocks:         -1,
+			})
+			t.Cleanup(func() { _ = c.Stop(context.Background()) })
+
+			wb, err := New(c, Config{Policy: PolicyWriteSync})
+			if err != nil {
+				t.Fatalf("new PolicyWriteSync writeback FS: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+			const fname = "wb_sync_create_trunc.bin"
+			attr0, f0, err := hook.mem.Create(ctx, inofs.RootIno, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("seed create: %v", err)
+			}
+			seedA := bytes.Repeat([]byte{'A'}, 2*blockSize)
+			if _, err := f0.WriteAt(ctx, 0, seedA); err != nil {
+				t.Fatalf("seed write: %v", err)
+			}
+			_ = f0.Release(ctx)
+
+			if _, err := wb.GetAttr(ctx, attr0.Ino); err != nil {
+				t.Fatalf("warm GetAttr: %v", err)
+			}
+			blk0 := make([]byte, blockSize)
+			if n, err := wb.ReadAt(ctx, attr0.Ino, 0, blk0); err != nil || n != blockSize {
+				t.Fatalf("warm block 0 ReadAt = (%d, %v)", n, err)
+			}
+
+			tailMissEntered := make(chan struct{})
+			releaseTailMiss := make(chan struct{})
+			createTruncated := make(chan struct{})
+			releaseCreate := make(chan struct{})
+			var missOnce, releaseMissOnce, createOnce, releaseCreateOnce sync.Once
+			unblockMiss := func() { releaseMissOnce.Do(func() { close(releaseTailMiss) }) }
+			unblockCreate := func() { releaseCreateOnce.Do(func() { close(releaseCreate) }) }
+			t.Cleanup(func() {
+				unblockMiss()
+				unblockCreate()
+			})
+
+			hook.mu.Lock()
+			hook.onBeforeReadAt = func(_ context.Context, ino uint64, off int64, _ int) {
+				if ino == attr0.Ino && off == blockSize {
+					missOnce.Do(func() {
+						close(tailMissEntered)
+						<-releaseTailMiss
+					})
+				}
+			}
+			hook.onAfterCreate = func(_ context.Context, _ uint64, n string, flags uint32, _ inofs.Attr) {
+				if n == fname && int(flags)&os.O_TRUNC != 0 {
+					createOnce.Do(func() {
+						close(createTruncated)
+						<-releaseCreate
+					})
+				}
+			}
+			hook.mu.Unlock()
+
+			type readRes struct {
+				n   int
+				err error
+			}
+			readCh := make(chan readRes, 1)
+			go func() {
+				buf := make([]byte, 2*blockSize)
+				n, rerr := wb.ReadAt(ctx, attr0.Ino, 0, buf)
+				readCh <- readRes{n: n, err: rerr}
+			}()
+			<-tailMissEntered
+
+			createErr := make(chan error, 1)
+			go func() {
+				_, cf, cerr := wb.Create(ctx, inofs.RootIno, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC))
+				if cf != nil {
+					_ = cf.Release(ctx)
+				}
+				createErr <- cerr
+			}()
+			<-createTruncated
+
+			unblockMiss()
+			res := <-readCh
+			unblockCreate()
+			if cerr := <-createErr; cerr != nil {
+				t.Fatalf("wb.Create(O_TRUNC) failed: %v", cerr)
+			}
+			if res.err != nil || res.n != 0 {
+				t.Fatalf("wb.ReadAt overlapping in-flight pass-through Create(O_TRUNC) = (%d, %v), want (0, nil)", res.n, res.err)
 			}
 		})
 	}
