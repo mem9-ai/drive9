@@ -123,6 +123,12 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 			return err
 		}
 		result, err := c.CreateFileWithModeCtx(client.WithCreateID(ctx, *createID), path, layout, &perm)
+		// A keyed POST creates revision 1. A replay can echo a later
+		// writer's revision before we've sent any content. Even an empty
+		// upload must not claim that revision or chmod the edited file.
+		if err == nil && *createID != "" && result.Revision > 1 {
+			return client.ErrConflict
+		}
 		var se *client.StatusError
 		if errors.As(err, &se) && (se.StatusCode == http.StatusBadRequest || se.StatusCode == http.StatusNotFound || se.StatusCode == http.StatusMethodNotAllowed) {
 			// Older servers may reject the create query. Capture the empty

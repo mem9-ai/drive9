@@ -2,6 +2,8 @@ package extent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
+
 	"github.com/mem9-ai/drive9/pkg/client"
 )
 
@@ -362,31 +365,13 @@ func (b *Bridge) removeEntry(ctx meta.Context, parent meta.Ino, name string) sys
 	}
 	path := childPath(pp, name)
 	// Fresh, never-committed files have no server-side name yet.
-	st, err := b.client().StatCtx(ctxOf(ctx), path)
+	_, err := b.client().StatCtx(ctxOf(ctx), path)
 	if err == nil || !client.IsNotFound(err) {
 		if err := b.client().RemoveAllCtx(ctxOf(ctx), path); err != nil {
 			return errnoOf(err)
 		}
 	}
-	ino := inoFor(path)
-	b.mu.Lock()
-	delete(b.paths, ino)
-	delete(b.sizes, ino)
-	delete(b.buffered, ino)
-	delete(b.revs, ino)
-	delete(b.pubSizes, ino)
-	delete(b.revAt, ino)
-	delete(b.pending, ino)
-	delete(b.truncs, ino)
-	delete(b.truncSeq, ino)
-	delete(b.modes, ino)
-	for i, e := range b.paths {
-		if strings.HasPrefix(e, path+"/") {
-			delete(b.paths, i)
-		}
-	}
-	b.mu.Unlock()
-	_ = st
+	b.forgetFullPath(path)
 	return 0
 }
 
@@ -1204,35 +1189,26 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 			return fmt.Errorf("target %s no longer holds our upload", path)
 		}
 	}
+	// A successful stat after a lost POST cannot prove ownership. Replay
+	// the same keyed create before deciding whether we may PATCH the name.
+	mode, hasMode := b.ModeOf(ino)
+	reserve := b.hasCreateID(ino) || hasMode && mode != 0o644 && (fresh || b.needsFreshIdentity(ino))
+	if (fresh || reserve) && !b.client().WarmCompletionIdentity(ctx) {
+		return fmt.Errorf("create %s: server does not advertise completion_identity_v1, so the landed object cannot be attributed to this descriptor", path)
+	}
+	if reserve {
+		created, err := b.createEmptyExtent(ctx, ino, path)
+		if err != nil {
+			return err
+		}
+		st = &client.StatResult{Revision: created.Revision, ResourceID: created.ResourceID, ContentLayout: created.ContentLayout}
+		fresh = false
+	}
 	if !fresh && b.needsFreshIdentity(ino) {
 		return fmt.Errorf("fresh create of %s has no attributable identity for the current occupant", path)
 	}
 	if !fresh && st.ContentLayout != client.ContentLayoutExtent {
 		return fmt.Errorf("target %s is not extent layout", path)
-	}
-
-	if fresh {
-		if !b.client().WarmCompletionIdentity(ctx) {
-			return fmt.Errorf("create %s: server does not advertise completion_identity_v1, so the landed object cannot be attributed to this descriptor", path)
-		}
-		// A sequential session cannot establish initial permissions. Reserve
-		// the inode first so the very first PATCH is fenced by its identity.
-		if mode, ok := b.ModeOf(ino); ok && mode != 0o644 {
-			created, err := b.createEmptyExtent(ctx, ino, path)
-			if err != nil {
-				return err
-			}
-			if created.ContentLayout != client.ContentLayoutExtent || created.ResourceID == "" || created.Revision <= 0 {
-				return fmt.Errorf("create %s: missing extent layout, identity or revision", path)
-			}
-			b.mu.Lock()
-			b.layoutPending[ino] = true
-			b.layoutPendingID[ino] = created.ResourceID
-			b.mu.Unlock()
-			b.recordLandedRevisionWithSize(ino, created.Revision, 0)
-			st = &client.StatResult{Revision: created.Revision, ResourceID: created.ResourceID, ContentLayout: created.ContentLayout}
-			fresh = false
-		}
 	}
 	if fresh {
 		landed := ""
@@ -1280,8 +1256,7 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 	b.mu.Lock()
 	delete(b.commitErr, ino)
 	delete(b.verifyBase, ino)
-	delete(b.layoutPending, ino)
-	delete(b.freshCreate, ino)
+	b.clearFreshCreateLocked(ino)
 	if b.truncSeq[ino] == snapTruncSeq {
 		delete(b.truncs, ino)
 	}
@@ -1375,6 +1350,11 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 	if err == nil {
 		b.recordLandedRevisionWithSize(ino, landedRev, size)
 		return landedRev, nil
+	}
+	// The first PATCH may only replace our empty reservation. Never
+	// rebase it onto an intervening edit, even on the same inode.
+	if b.hasCreateID(ino) {
+		return 0, err
 	}
 	if errors.Is(err, client.ErrResourceMismatch) {
 		b.abandonIno(ino)
@@ -1569,15 +1549,90 @@ func (b *Bridge) flushPendingLocked(ctx context.Context, ino meta.Ino) error {
 }
 
 func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path string) (client.CreateFileResult, error) {
+	b.mu.Lock()
+	id := b.createIDs[ino]
+	if id == "" {
+		var key [16]byte
+		_, _ = rand.Read(key[:])
+		id = hex.EncodeToString(key[:])
+		b.createIDs[ino] = id
+	}
+	retry, pending := b.pendingCreateMode[ino]
+	b.mu.Unlock()
+	if pending {
+		return retry.target, b.applyCreateMode(ctx, ino, path, retry)
+	}
+
 	var requested *uint32
 	if mode, ok := b.ModeOf(ino); ok && mode != 0o644 {
 		requested = &mode
 	}
-	created, err := b.client().CreateFileWithModeCtx(ctx, path, client.ContentLayoutExtent, requested)
-	if err == nil && requested != nil && !created.ModeApplied(*requested) {
-		err = b.client().ChmodCtx(ctx, path, *requested)
+	created, err := b.client().CreateFileWithModeCtx(client.WithCreateID(ctx, id), path, client.ContentLayoutExtent, requested)
+	if err != nil {
+		return created, err
+	}
+	// A replay returns the current revision. Only revision 1 is ours.
+	if created.Revision > 1 {
+		return client.CreateFileResult{}, client.ErrConflict
+	}
+	if created.ContentLayout == client.ContentLayoutExtent {
+		if created.ResourceID == "" || created.Revision <= 0 {
+			return created, fmt.Errorf("create %s: missing extent identity or revision", path)
+		}
+		b.mu.Lock()
+		b.layoutPending[ino] = true
+		b.layoutPendingID[ino] = created.ResourceID
+		b.mu.Unlock()
+		b.recordLandedRevisionWithSize(ino, created.Revision, 0)
+	}
+	if requested != nil && !created.ModeApplied(*requested) {
+		retry = createModeRetry{target: created, mode: *requested}
+		b.mu.Lock()
+		b.pendingCreateMode[ino] = retry
+		b.mu.Unlock()
+		err = b.applyCreateMode(ctx, ino, path, retry)
 	}
 	return created, err
+}
+
+func (b *Bridge) applyCreateMode(ctx context.Context, ino meta.Ino, path string, retry createModeRetry) error {
+	err := retry.apply(ctx, b.client(), path)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err != nil {
+		b.commitErr[ino] = err
+		return err
+	}
+	delete(b.pendingCreateMode, ino)
+	return nil
+}
+
+func (retry createModeRetry) apply(ctx context.Context, c *client.Client, path string) error {
+	target := retry.target
+	if target.ResourceID != "" && c.ViewBinding().LayerID == "" {
+		_, err := c.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{
+			NodeID: target.ResourceID, ExpectedRevision: target.Revision, Mode: &retry.mode,
+		})
+		var me *client.V2MetaError
+		if !errors.As(err, &me) {
+			return err
+		}
+		unsupported := me.Code == client.V2MetaErrCodeViewNotImplemented ||
+			me.Code == "" && (client.IsV2MetaUnsupported(err) || me.StatusCode == http.StatusMethodNotAllowed)
+		if !unsupported {
+			return err
+		}
+	}
+	// The name may have changed while setattr was in flight or
+	// between finalization attempts.
+	st, err := c.StatCtx(ctx, path)
+	if err != nil {
+		return err
+	}
+	if st.IsDir || st.Size != 0 || st.Revision != target.Revision || target.ResourceID != "" && st.ResourceID != target.ResourceID {
+		return client.ErrConflict
+	}
+	return c.ChmodCtx(ctx, path, retry.mode)
 }
 
 func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path string, size int64, snapTruncSeq uint64) error {
@@ -1592,12 +1647,8 @@ func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path
 	}
 	if nativeExtent {
 		b.mu.Lock()
-		if createdID != "" {
-			b.layoutPendingID[ino] = createdID
-		}
 		delete(b.verifyBase, ino)
 		b.mu.Unlock()
-		b.recordLandedRevisionWithSize(ino, rev, 0)
 		if size > 0 {
 			if _, perr := b.commitWithRetry(ctx, ino, path, nil, size, rev); perr != nil {
 				return perr
@@ -1631,8 +1682,7 @@ func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path
 	}
 	b.mu.Lock()
 	delete(b.verifyBase, ino)
-	delete(b.layoutPending, ino)
-	delete(b.freshCreate, ino)
+	b.clearFreshCreateLocked(ino)
 	if b.truncSeq[ino] == snapTruncSeq {
 		delete(b.truncs, ino)
 	}
@@ -1660,6 +1710,9 @@ func (b *Bridge) flushTruncateOnly(ctx context.Context, ino meta.Ino, size int64
 	b.mu.Unlock()
 	if !tracked {
 		return nil
+	}
+	if b.hasCreateID(ino) {
+		return b.publishPureSparseExtent(ctx, ino, path, size, snapTruncSeq)
 	}
 	st, err := b.client().StatCtx(ctx, path)
 	if err != nil {
@@ -2059,7 +2112,10 @@ func (b *Bridge) takeEmptyPlaceholderFull(full string) bool {
 // ForgetPath drops every cached mapping for a mount-local path (the name
 // changed or vanished underneath the engine, or its last handle closed).
 func (b *Bridge) ForgetPath(local string) {
-	full := b.fullPath(local)
+	b.forgetFullPath(b.fullPath(local))
+}
+
+func (b *Bridge) forgetFullPath(full string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	// The registered owner of this pathname — a replacement incarnation,
@@ -2083,7 +2139,7 @@ func (b *Bridge) ForgetPath(local string) {
 	b.forgetInoLocked(ino)
 	for i, p := range b.paths {
 		if strings.HasPrefix(p, full+"/") {
-			delete(b.paths, i)
+			b.forgetInoLocked(i)
 		}
 	}
 }
@@ -2202,9 +2258,8 @@ func (b *Bridge) abandonIno(ino meta.Ino) {
 	defer b.mu.Unlock()
 	b.releaseDroppedPendingLocked(ino)
 	delete(b.closedRetained, ino)
-	delete(b.freshCreate, ino)
+	b.clearFreshCreateLocked(ino)
 	delete(b.verifyBase, ino)
-	delete(b.layoutPending, ino)
 	delete(b.layoutPendingID, ino)
 	delete(b.truncs, ino)
 	delete(b.truncSeq, ino)
@@ -2242,6 +2297,19 @@ func (b *Bridge) MarkFreshCreate(ino meta.Ino) {
 	b.mu.Lock()
 	b.freshCreate[ino] = true
 	b.mu.Unlock()
+}
+
+func (b *Bridge) hasCreateID(ino meta.Ino) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.createIDs[ino] != ""
+}
+
+func (b *Bridge) clearFreshCreateLocked(ino meta.Ino) {
+	delete(b.freshCreate, ino)
+	delete(b.createIDs, ino)
+	delete(b.pendingCreateMode, ino)
+	delete(b.layoutPending, ino)
 }
 
 // waitStagedSlice blocks until the store has delivered all blocks of the
@@ -2339,8 +2407,7 @@ func (b *Bridge) forgetInoLocked(ino meta.Ino) {
 	b.releaseDroppedPendingLocked(ino)
 	delete(b.closedRetained, ino)
 	delete(b.layoutPendingID, ino)
-	delete(b.layoutPending, ino)
-	delete(b.freshCreate, ino)
+	b.clearFreshCreateLocked(ino)
 	delete(b.verifyBase, ino)
 	delete(b.commitErr, ino)
 	delete(b.paths, ino)
@@ -2824,7 +2891,11 @@ func (b *Bridge) flushFile(ctx context.Context, ino meta.Ino, finalize bool) err
 	size, has := b.sizes[ino]
 	path, mapped := b.paths[ino]
 	wasFresh := b.freshCreate[ino]
+	retryCreate := b.createIDs[ino] != ""
 	b.mu.Unlock()
+	if !finalize && has && mapped && size == 0 && retryCreate {
+		return b.materializeEmptyLocked(ctx, ino)
+	}
 	if finalize && has && mapped && size == 0 {
 		_, statErr := b.client().StatCtx(ctx, path)
 		if statErr != nil && !client.IsNotFound(statErr) {
@@ -2833,41 +2904,29 @@ func (b *Bridge) flushFile(ctx context.Context, ino meta.Ino, finalize bool) err
 			}
 			return statErr
 		}
-		if statErr != nil && client.IsNotFound(statErr) {
+		// A name alone confirms neither a lost create nor a failed chmod.
+		if statErr != nil || retryCreate {
 			created, err := b.createEmptyExtent(ctx, ino, path)
-			rev, createdID := created.Revision, created.ResourceID
-			nativeExtent := created.ContentLayout == client.ContentLayoutExtent
 			if err != nil {
 				b.recordCommitErr(ino, err)
 				return err
 			}
-			if nativeExtent {
-				b.mu.Lock()
-				if createdID != "" {
-					b.layoutPendingID[ino] = createdID
+			if created.ContentLayout != client.ContentLayoutExtent {
+				b.markEmptyPlaceholder(path, created.Revision, created.ResourceID)
+				if created.ResourceID != "" {
+					b.setVerifyBase(ino, created.Revision, created.ResourceID)
 				}
-				delete(b.freshCreate, ino)
-				delete(b.commitErr, ino)
-				delete(b.modes, ino)
-				delete(b.mtimes, ino)
-				b.mu.Unlock()
-				b.recordLandedRevisionWithSize(ino, rev, 0)
-			} else {
-				b.markEmptyPlaceholder(path, rev, createdID)
-				b.mu.Lock()
-				if createdID != "" {
-					b.verifyBase[ino] = verifyBase{rev: rev, resID: createdID}
-				}
-				delete(b.freshCreate, ino)
-				delete(b.commitErr, ino)
-				delete(b.modes, ino)
-				delete(b.mtimes, ino)
-				b.mu.Unlock()
-				b.recordLandedRevisionWithSize(ino, rev, 0)
+				b.recordLandedRevisionWithSize(ino, created.Revision, 0)
 			}
+			b.mu.Lock()
+			b.clearFreshCreateLocked(ino)
+			delete(b.commitErr, ino)
+			delete(b.modes, ino)
+			delete(b.mtimes, ino)
+			b.mu.Unlock()
 		} else if wasFresh {
 			b.mu.Lock()
-			delete(b.freshCreate, ino)
+			b.clearFreshCreateLocked(ino)
 			delete(b.commitErr, ino)
 			b.mu.Unlock()
 		}
@@ -2908,21 +2967,19 @@ func (b *Bridge) nameMaterialized(ctx context.Context, fullPath string) bool {
 // fsync must not report success while the name exists only locally (or, with
 // no staging directory, nowhere at all).
 //
-// The name is created with an absence-CAS create, and its identity is
-// captured immediately afterward as the publication binding (verifyBase):
-// every later commit this descriptor makes CASes on that identity, so a
-// replacement taking the name is detected and the write is abandoned instead
-// of mutating a foreign object.
-//
-// Residual: the create and the recording Stat are separate requests, so a
-// replacement landing between them would be bound as ours. Closing that
-// window needs the server to echo the created object's resource identity —
-// no client-side observation can attribute an anonymous create.
+// Bind later writes to the identity echoed by the keyed create.
 func (b *Bridge) MaterializeEmpty(ctx context.Context, ino meta.Ino) error {
+	unlock := b.lockCommit(ino)
+	defer unlock()
+	return b.materializeEmptyLocked(ctx, ino)
+}
+
+func (b *Bridge) materializeEmptyLocked(ctx context.Context, ino meta.Ino) error {
 	b.mu.Lock()
 	size, has := b.sizes[ino]
 	path, mapped := b.paths[ino]
 	pending := len(b.pending[ino])
+	retryCreate := b.createIDs[ino] != ""
 	b.mu.Unlock()
 	if !has || !mapped || pending > 0 || size != 0 {
 		return nil
@@ -2939,7 +2996,7 @@ func (b *Bridge) MaterializeEmpty(ctx context.Context, ino meta.Ino) error {
 	//     (Mknod never touches the server, so two clients can race the same
 	//     path). Binding it would make every later write publish against a
 	//     stranger's object, so refuse rather than adopt.
-	if b.nameMaterialized(ctx, path) {
+	if !retryCreate && b.nameMaterialized(ctx, path) {
 		if b.publicationIdentity(ino) != "" || !b.isFreshCreate(ino) {
 			b.mu.Lock()
 			if len(b.pending[ino]) == 0 && !b.needsFreshIdentityLocked(ino) {
@@ -2965,19 +3022,22 @@ func (b *Bridge) MaterializeEmpty(ctx context.Context, ino meta.Ino) error {
 	rev, createdID := created.Revision, created.ResourceID
 	nativeExtent := created.ContentLayout == client.ContentLayoutExtent
 	if err != nil {
+		b.recordCommitErr(ino, err)
 		return fmt.Errorf("materialize empty file %s: %w", path, err)
 	}
 	if createdID == "" {
 		return fmt.Errorf("materialize empty file %s: server did not echo the created object's identity", path)
 	}
 	b.setVerifyBase(ino, rev, createdID)
-	b.recordLandedRevisionWithSize(ino, rev, 0)
 	if !nativeExtent {
+		b.recordLandedRevisionWithSize(ino, rev, 0)
 		b.markEmptyPlaceholder(path, rev, createdID)
 	}
 	b.mu.Lock()
 	if nativeExtent {
-		delete(b.freshCreate, ino)
+		b.clearFreshCreateLocked(ino)
+	} else {
+		delete(b.createIDs, ino)
 	}
 	if len(b.pending[ino]) == 0 && !b.needsFreshIdentityLocked(ino) {
 		if _, hasTrunc := b.truncs[ino]; !hasTrunc {

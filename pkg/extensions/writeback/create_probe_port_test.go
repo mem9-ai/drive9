@@ -4527,6 +4527,121 @@ func TestCloseSyncLostCreateReply(t *testing.T) {
 	}
 }
 
+func TestLostCreateReplyWithInterveningEdit(t *testing.T) {
+	for _, path := range []string{"inline", "queue", "cache", "empty"} {
+		t.Run(path, func(t *testing.T) {
+			ctx := t.Context()
+			var mu sync.Mutex
+			var id string
+			var n testbackend.Node
+			rec := &methodRecorder{}
+			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch rec.tag(r) {
+				case "CREATE":
+					key := r.Header.Get("X-Dat9-Create-Id")
+					if n.Rev == 0 {
+						id = key
+						n = testbackend.Node{Rev: 1, ResourceID: "original", Mode: 0o600}
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					if key == "" || key != id {
+						t.Errorf("replayed create ID %q, want %q", key, id)
+					}
+					_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: n.Rev, ResourceID: n.ResourceID, Mode: &n.Mode})
+				case "PUT":
+					n.Data, _ = io.ReadAll(r.Body)
+					n.Rev++
+				case "HEAD":
+					if n.Rev == 0 {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					w.Header().Set("X-Dat9-Resource-ID", n.ResourceID)
+					w.Header().Set("X-Dat9-Revision", fmt.Sprint(n.Rev))
+					w.Header().Set("Content-Length", fmt.Sprint(len(n.Data)))
+				case "GET":
+					_, _ = w.Write([]byte(`{"inline_threshold":50000}`))
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusForbidden)
+				}
+			})))
+			t.Cleanup(ts.Close)
+			c := newTestClient(ts.URL)
+			data := []byte("private")
+			edit := func(err error) {
+				t.Helper()
+				if err == nil || rec.count("CREATE") != 1 {
+					t.Fatalf("lost reply = %v, requests = %v", err, rec.snapshot())
+				}
+				mu.Lock()
+				n.Rev, n.Data = 2, []byte("foreign")
+				mu.Unlock()
+			}
+			var err error
+			switch path {
+			case "inline":
+				h := openCloseSyncCreate(t, c, 0o600, Options{})
+				defer func() { _ = h.Release(ctx) }()
+				if err := h.Write(ctx, 0, data); err != nil {
+					t.Fatal(err)
+				}
+				edit(h.Flush(ctx))
+				err = h.Flush(ctx)
+				bh := writebackHandleOf(h)
+				bh.mu.Lock()
+				if !bh.dirty || bh.create == nil || bh.create.created.Revision != 0 {
+					t.Errorf("dirty=%t create=%+v", bh.dirty, bh.create)
+				}
+				bh.mu.Unlock()
+			case "queue", "empty":
+				_, q := openCreateQueue(t, t.TempDir(), c)
+				q.closeSync = true
+				if path == "empty" {
+					data = nil
+				}
+				entry := stageQueuedCreate(t, q, data, false)
+				edit(q.CommitNow(ctx, entry))
+				if path == "queue" {
+					if err := q.Enqueue(entry); err != nil {
+						t.Fatal(err)
+					}
+					q.DrainAll()
+					err = q.PathTerminalFailure("/file")
+				} else {
+					err = q.CommitNow(ctx, entry)
+				}
+				if m, ok := q.index.GetMeta("/file"); !ok || m.CreatedRev != 0 || !q.shadows.Has("/file") {
+					t.Errorf("pending reservation = %+v", m)
+				}
+			case "cache":
+				u := openCreateUploader(t, t.TempDir(), c)
+				u.closeSync = true
+				if err := u.cache.PutWithBaseRevAndMode("/file", data, int64(len(data)), staging.PendingNew, 0, 0o600, true); err != nil {
+					t.Fatal(err)
+				}
+				edit(u.UploadSync(ctx, "/file"))
+				err = u.UploadSync(ctx, "/file")
+				if m, ok := u.cache.GetMeta("/file"); !ok || m.CreatedRev != 0 {
+					t.Errorf("pending reservation = %+v", m)
+				}
+			}
+			if !errors.Is(err, client.ErrConflict) {
+				t.Errorf("retry = %v, want conflict", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if n.Rev != 2 || string(n.Data) != "foreign" || n.ResourceID != "original" ||
+				rec.count("CREATE") != 2 || rec.count("PUT") != 0 || rec.count("CHMOD") != 0 {
+				t.Fatalf("file = %+v, requests = %v", n, rec.snapshot())
+			}
+		})
+	}
+}
+
 func TestLostCreateReplyAfterRestart(t *testing.T) {
 	for _, path := range []string{"queue", "cache"} {
 		t.Run(path, func(t *testing.T) {

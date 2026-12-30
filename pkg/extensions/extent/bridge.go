@@ -108,6 +108,10 @@ type Bridge struct {
 	// any pathname occupant (an unbound fresh descriptor must not PATCH
 	// whoever happens to hold the name).
 	freshCreate map[meta.Ino]bool
+	// Keep the same key across lost replies and the exact chmod target
+	// across failures, including a requested mode of 0000.
+	createIDs         map[meta.Ino]string
+	pendingCreateMode map[meta.Ino]createModeRetry
 	// layoutPendingID is the resource identity of OUR landed upload for
 	// an inode, carried forward as X-Dat9-Expected-Resource on PATCH commits.
 	layoutPendingID map[meta.Ino]string
@@ -193,6 +197,11 @@ type pendingWrite struct {
 	size     int64  // visible length
 }
 
+type createModeRetry struct {
+	target client.CreateFileResult
+	mode   uint32
+}
+
 // NewBridge builds the meta.Meta implementation.
 func NewBridge(cfg Config) *Bridge {
 	if cfg.RemoteRoot == "" {
@@ -238,6 +247,8 @@ func NewBridge(cfg Config) *Bridge {
 		layoutPending:     make(map[meta.Ino]bool),
 		layoutPendingID:   make(map[meta.Ino]string),
 		freshCreate:       make(map[meta.Ino]bool),
+		createIDs:         make(map[meta.Ino]string),
+		pendingCreateMode: make(map[meta.Ino]createModeRetry),
 		commitErr:         make(map[meta.Ino]error),
 		closedRetained:    make(map[meta.Ino]struct{}),
 		verifyBase:        make(map[meta.Ino]verifyBase),
@@ -305,6 +316,8 @@ func (b *Bridge) ResetForGeneration(cl *client.Client) {
 	b.layoutPending = make(map[meta.Ino]bool)
 	b.layoutPendingID = make(map[meta.Ino]string)
 	b.freshCreate = make(map[meta.Ino]bool)
+	b.createIDs = make(map[meta.Ino]string)
+	b.pendingCreateMode = make(map[meta.Ino]createModeRetry)
 	b.commitErr = make(map[meta.Ino]error)
 	b.closedRetained = make(map[meta.Ino]struct{})
 	b.onRetireClosed = nil
