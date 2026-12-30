@@ -25,6 +25,10 @@ func runMountSupervise(args []string) error {
 }
 
 func runMountSuperviseWith(args []string, run func(mountsupervisor.Config) error) error {
+	pipe := mountstate.TakeReadyPipe()
+	if pipe != nil {
+		defer func() { _ = pipe.Close() }()
+	}
 	fs := flag.NewFlagSet("mount supervise", flag.ContinueOnError)
 	mountPoint := fs.String("mountpoint", "", "mount point")
 	logPath := fs.String("log", "", "log file path")
@@ -138,6 +142,7 @@ func runMountSuperviseWith(args []string, run func(mountsupervisor.Config) error
 	// Stop-token clearing is done inside mountsupervisor after exclusive lock
 	// so a concurrent umount intent cannot be erased by a non-owner process.
 	return run(mountsupervisor.Config{
+		ReadyPipe:           pipe,
 		MountPoint:          *mountPoint,
 		Executable:          exe,
 		WorkerArgs:          workerArgs,

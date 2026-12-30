@@ -523,7 +523,7 @@ func TestWaitForSupervisedMountReadyIgnoresStaleState(t *testing.T) {
 	}
 
 	waitCh := make(chan error) // never closes
-	err = waitForSupervisedMountReady(mp, cmd.Process, waitCh, "/dev/null", 300*time.Millisecond)
+	err = waitForSupervisedMountReady(mp, cmd.Process, waitCh, "/dev/null", 300*time.Millisecond, nil)
 	if err == nil {
 		t.Fatal("stale healthy state must not satisfy ready for a different supervisor PID")
 	}
@@ -653,7 +653,7 @@ exit 5
 	}
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- cmd.Wait() }()
-	err := waitForSupervisedMountReady(mp, cmd.Process, waitCh, "/dev/null", 800*time.Millisecond)
+	err := waitForSupervisedMountReady(mp, cmd.Process, waitCh, "/dev/null", 800*time.Millisecond, nil)
 	if err == nil || !strings.Contains(err.Error(), "before becoming ready") || ctx.Err() != nil {
 		t.Fatalf("parent result %v (context %v)", err, ctx.Err())
 	}
@@ -724,7 +724,7 @@ func TestParentReturnsTerminalSupervisorStateDuringLeaseWait(t *testing.T) {
 			}
 			wait := make(chan error, 1)
 			go func() { wait <- cmd.Wait() }()
-			err := waitForSupervisedMountReady(mp, cmd.Process, wait, "/dev/null", 10*time.Second)
+			err := waitForSupervisedMountReady(mp, cmd.Process, wait, "/dev/null", 10*time.Second, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.state) || ctx.Err() != nil {
 				t.Fatalf("parent result %v (context %v)", err, ctx.Err())
 			}

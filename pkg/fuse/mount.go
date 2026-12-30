@@ -902,6 +902,10 @@ func (cfg MountConfig) serverMountPoint() (string, error) {
 }
 
 func mountWithConfig(cfg MountConfig) error {
+	readyPipe := mountstate.TakeReadyPipe()
+	if readyPipe != nil {
+		defer func() { _ = readyPipe.Close() }()
+	}
 	// filepath.Abs("") would silently select the worker's current directory.
 	if cfg.MountPoint == "" {
 		return fmt.Errorf("fuse: empty mountpoint")
@@ -1127,6 +1131,7 @@ func mountWithConfig(cfg MountConfig) error {
 		}
 		ForceUnmount(cfg.MountPoint)
 	}()
+	mountstate.NotifyReady(readyPipe, os.Getpid())
 	<-serveDone
 	if shutdownTriggered.Load() {
 		shutdownOutcome.wait()

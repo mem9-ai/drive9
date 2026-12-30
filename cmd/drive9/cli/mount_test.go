@@ -3589,3 +3589,31 @@ func TestMountCmdRejectsInvalidReadAheadKB(t *testing.T) {
 		}
 	}
 }
+
+func TestBackgroundMountWaitsPastPIDFile(t *testing.T) {
+	for _, signal := range []int{123, 321, 0} {
+		ready := make(chan int, 1)
+		wait := make(chan error, 1)
+		calls := 0
+		deps := backgroundMountReadyDeps{
+			ready: ready,
+			readProcessState: func(string) (mountstate.ProcessState, string, error) {
+				calls++
+				if calls == 1 {
+					if signal > 0 {
+						ready <- signal
+					}
+					close(ready)
+					if signal != 123 {
+						wait <- errors.New("worker failed")
+					}
+				}
+				return mountstate.ProcessState{PID: 123}, "", nil
+			},
+		}
+		err := waitForBackgroundMountReadyWithDeps(t.TempDir(), 123, wait, "", time.Second, deps)
+		if (err == nil) != (signal == 123) || (err == nil && calls < 2) {
+			t.Errorf("signal=%d calls=%d err=%v", signal, calls, err)
+		}
+	}
+}

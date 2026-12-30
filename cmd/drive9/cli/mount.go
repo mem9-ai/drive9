@@ -69,6 +69,7 @@ var (
 )
 
 type mountBackgroundRequest struct {
+	ReadyPipe  bool
 	Args       []string
 	MountPoint string
 	Server     string
@@ -906,6 +907,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 			})
 		}
 		return startMountBackground(mountBackgroundRequest{
+			ReadyPipe:  resolved == MountModeFUSE,
 			Args:       append([]string(nil), replayArgs...),
 			MountPoint: mountPoint,
 			Server:     serverVal,
@@ -1257,13 +1259,14 @@ func startMountSupervisedBackgroundImpl(req mountSuperviseStartRequest) error {
 	cmd.Stderr = logFile
 	// Detach supervisor session for background mode only.
 	configureMountBackgroundCommand(cmd)
-	if err := cmd.Start(); err != nil {
+	ready, err := mountstate.StartWithReady(cmd, req.MountKind == "" || req.MountKind == mountstate.MountKindFUSE)
+	if err != nil {
 		return fmt.Errorf("drive9 mount: start supervised mount: %w", err)
 	}
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- cmd.Wait() }()
 
-	if err := waitForSupervisedMountReady(req.MountPoint, cmd.Process, waitCh, logPath, defaultMountBackgroundReadyTimeout); err != nil {
+	if err := waitForSupervisedMountReady(req.MountPoint, cmd.Process, waitCh, logPath, defaultMountBackgroundReadyTimeout, ready); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "drive9: mount supervised in background (supervisor pid: %d, log: %s)\n", cmd.Process.Pid, logPath)
@@ -1326,7 +1329,9 @@ func applyScrubbedMountEnv(scrubbed []string) {
 	}
 }
 
-func waitForSupervisedMountReady(mountPoint string, child *os.Process, waitCh <-chan error, logPath string, timeout time.Duration) error {
+func waitForSupervisedMountReady(mountPoint string, child *os.Process, waitCh <-chan error, logPath string, timeout time.Duration, ready <-chan int) error {
+	pipeEnabled := ready != nil
+	var announced int
 	start := time.Now()
 	deadline := start.Add(timeout)
 	// Capture child identity once (Darwin ProcessCreationTime shells out to ps).
@@ -1356,8 +1361,16 @@ func waitForSupervisedMountReady(mountPoint string, child *os.Process, waitCh <-
 					}
 				}
 			}
-			if supervisedReadyStateMatches(st, supervisorPID, supCreation) && probeMountReadyForCLI(mountPoint) {
-				return nil
+			if (!pipeEnabled || announced > 0) && supervisedReadyStateMatches(st, supervisorPID, supCreation) {
+				// New supervisors notify after the worker probe and state transition.
+				// Re-probe only legacy mounts or a replacement generation.
+				if !pipeEnabled || st.WorkerPID != announced {
+					if probeMountReadyForCLI(mountPoint) {
+						return nil
+					}
+				} else if st.State == mountstate.SupervisorStateRunning {
+					return nil
+				}
 			}
 		}
 		if time.Now().After(deadline) {
@@ -1367,7 +1380,12 @@ func waitForSupervisedMountReady(mountPoint string, child *os.Process, waitCh <-
 			cleanupSupervisedReadyTimeout(mountPoint, supervisorPID, supCreation)
 			return fmt.Errorf("drive9 mount: timed out waiting for supervised mount to become ready after %s (log: %s)", time.Since(start).Round(time.Millisecond), logPath)
 		}
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case announced = <-ready:
+			ready = nil
+		case <-time.After(200 * time.Millisecond):
+			// Still inspect terminal states, stop tokens and lease extensions.
+		}
 	}
 }
 
@@ -1555,7 +1573,8 @@ func startMountBackgroundImpl(req mountBackgroundRequest) error {
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	configureMountBackgroundCommand(cmd)
-	if err := cmd.Start(); err != nil {
+	ready, err := mountstate.StartWithReady(cmd, req.ReadyPipe)
+	if err != nil {
 		return fmt.Errorf("drive9 mount: start background mount: %w", err)
 	}
 
@@ -1564,7 +1583,7 @@ func startMountBackgroundImpl(req mountBackgroundRequest) error {
 		waitCh <- cmd.Wait()
 	}()
 
-	if err := waitForBackgroundMountReady(req.MountPoint, cmd.Process.Pid, waitCh, logPath, defaultMountBackgroundReadyTimeout); err != nil {
+	if err := waitForBackgroundMountReadyWithDeps(req.MountPoint, cmd.Process.Pid, waitCh, logPath, defaultMountBackgroundReadyTimeout, backgroundMountReadyDeps{ready: ready}); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "drive9: mount running in background (pid: %d, log: %s)\n", cmd.Process.Pid, logPath)
@@ -1704,16 +1723,8 @@ func mountBackgroundLogPath(mountPoint string) (string, error) {
 	return filepath.Join(dir, "mount-"+hex.EncodeToString(sum[:8])+".log"), nil
 }
 
-func waitForBackgroundMountReady(mountPoint string, pid int, waitCh <-chan error, logPath string, timeout time.Duration) error {
-	return waitForBackgroundMountReadyWithDeps(mountPoint, pid, waitCh, logPath, timeout, backgroundMountReadyDeps{
-		readProcessState: mountstate.ReadProcessState,
-		terminate:        terminateProcess,
-		now:              time.Now,
-		sleep:            time.Sleep,
-	})
-}
-
 type backgroundMountReadyDeps struct {
+	ready            <-chan int
 	readProcessState func(string) (mountstate.ProcessState, string, error)
 	terminate        func(int, time.Duration) error
 	now              func() time.Time
@@ -1735,6 +1746,7 @@ func waitForBackgroundMountReadyWithDeps(mountPoint string, pid int, waitCh <-ch
 	}
 	stateMountPoint := backgroundMountStatePoint(mountPoint)
 	deadline := deps.now().Add(timeout)
+	announced := deps.ready == nil
 	for {
 		select {
 		case err := <-waitCh:
@@ -1747,7 +1759,7 @@ func waitForBackgroundMountReadyWithDeps(mountPoint string, pid int, waitCh <-ch
 
 		state, _, err := deps.readProcessState(stateMountPoint)
 		if err == nil {
-			if state.PID == pid {
+			if state.PID == pid && announced {
 				return nil
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -1761,7 +1773,16 @@ func waitForBackgroundMountReadyWithDeps(mountPoint string, pid int, waitCh <-ch
 			_ = stopBackgroundMountProcess(pid, waitCh, deps, 5*time.Second)
 			return fmt.Errorf("drive9 mount: timed out waiting for background mount to become ready after %s (log: %s)", timeout, logPath)
 		}
-		deps.sleep(50 * time.Millisecond)
+		if deps.ready != nil {
+			select {
+			case announcedPID := <-deps.ready:
+				announced = announcedPID == pid
+				deps.ready = nil
+			case <-time.After(50 * time.Millisecond):
+			}
+		} else {
+			deps.sleep(50 * time.Millisecond)
+		}
 	}
 }
 

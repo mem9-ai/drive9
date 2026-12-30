@@ -62,6 +62,7 @@ type Config struct {
 	AdoptWorkerCreation uint64
 	// ReadyNotify is closed once the first worker is ready (optional).
 	ReadyNotify chan<- struct{}
+	ReadyPipe   *os.File
 	// Now/Sleep allow tests to inject clocks.
 	Now   func() time.Time
 	Sleep func(time.Duration)
@@ -87,6 +88,7 @@ type supervisor struct {
 	stopRequested     bool
 	workerCmd         *exec.Cmd
 	workerWait        chan exitResult
+	readyPID          <-chan int
 	restarts          []time.Time
 	permanentFails    int
 	backoff           time.Duration
@@ -276,10 +278,15 @@ func (s *supervisor) loop() error {
 
 	readyOnce := sync.Once{}
 	notifyReady := func() {
-		if s.cfg.ReadyNotify == nil {
-			return
-		}
-		readyOnce.Do(func() { close(s.cfg.ReadyNotify) })
+		readyOnce.Do(func() {
+			if s.cfg.ReadyNotify != nil {
+				close(s.cfg.ReadyNotify)
+			}
+			s.mu.Lock()
+			pid := s.state.WorkerPID
+			s.mu.Unlock()
+			mountstate.NotifyReady(s.cfg.ReadyPipe, pid)
+		})
 	}
 
 	recoverLayerLease := s.adopted || (s.cfg.RecoverLayerLease && s.cfg.LayerID != "" && !s.cfg.LayerReadOnly)
@@ -727,7 +734,8 @@ func (s *supervisor) spawnWorker() error {
 	cmd.Stderr = s.cfg.Stderr
 	cmd.Stdin = nil
 	// Worker must NOT setsid — remain child of supervisor.
-	if err := cmd.Start(); err != nil {
+	readyPID, err := mountstate.StartWithReady(cmd, s.cfg.ReadyPipe != nil)
+	if err != nil {
 		return err
 	}
 	waitCh := make(chan exitResult, 1)
@@ -748,6 +756,7 @@ func (s *supervisor) spawnWorker() error {
 	s.mu.Lock()
 	s.workerCmd = cmd
 	s.workerWait = waitCh
+	s.readyPID = readyPID
 	s.state.WorkerPID = cmd.Process.Pid
 	s.state.WorkerCreation = creation
 	if s.cfg.LayerID != "" && !s.cfg.LayerReadOnly && !s.workerReady && s.state.LayerWorkerStartupUntil.IsZero() {
@@ -782,6 +791,8 @@ func (s *supervisor) waitForLayerLease(sigCh <-chan os.Signal, delay time.Durati
 
 func (s *supervisor) waitWorkerReady(sigCh <-chan os.Signal) error {
 	deadline := s.cfg.Now().Add(workerReadyTimeout)
+	ready := s.readyPID
+	canProbe := ready == nil
 	for s.cfg.Now().Before(deadline) {
 		select {
 		case <-sigCh:
@@ -800,6 +811,16 @@ func (s *supervisor) waitWorkerReady(sigCh <-chan os.Signal) error {
 			s.requestStop("stop token during ready")
 			s.stopWorker()
 			return errors.New("stop during ready")
+		}
+		if !canProbe {
+			// Keep processing stops and exits even if no worker ever signals.
+			select {
+			case pid := <-ready:
+				ready = nil
+				canProbe = pid > 0 && pid == s.state.WorkerPID
+			case <-time.After(200 * time.Millisecond):
+			}
+			continue
 		}
 		if err := s.probeReady(s.cfg.MountPoint); err == nil {
 			// Probe passed: publish supervisor-owned process state and treat as ready.
