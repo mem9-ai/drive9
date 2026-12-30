@@ -26,14 +26,24 @@ type dentryEntry struct {
 	key       dentryKey
 	positive  bool
 	childIno  uint64
+	nodeID    string
 	dirGen    uint64
 	expiresAt time.Time
+}
+
+// Name is already the map key. A Published child keeps its stable ID for
+// the original metadata TTL even when no batch hint could be charged.
+type dirChild struct {
+	Ino    uint64
+	Kind   inofs.NodeKind
+	Attr   *inofs.Attr
+	nodeID string
 }
 
 type dirEntryCache struct {
 	dirIno    uint64
 	dirGen    uint64
-	entries   map[string]inofs.DirEntry
+	entries   map[string]dirChild
 	expiresAt time.Time
 }
 
@@ -51,7 +61,9 @@ type dirPrefetchFence struct {
 }
 
 type metaCache struct {
-	cfg Config
+	cfg      Config
+	resolver inofs.NodeIDResolver
+	data     *dataCache
 
 	mu      sync.Mutex
 	nextGen uint64
@@ -226,6 +238,16 @@ func (m *metaCache) getAttr(ino uint64, now time.Time) (inofs.Attr, bool) {
 	return item.attr, true
 }
 
+// An explicit batch may have advanced the inode after an observation left
+// Remote, even when the previous Attr has already expired or been evicted.
+func (m *metaCache) stalePublishedAttr(a inofs.Attr) bool {
+	if m.cfg.PublishedSnapshot == nil {
+		return false
+	}
+	_, live, ok := m.cfg.PublishedSnapshot(a.Ino)
+	return ok && !inofs.PublishedAttrMatches(live, a)
+}
+
 // putAttrIfNewer caches attr unless a strictly newer revision is already
 // cached. Returns true if a cached revision advanced so callers invalidate
 // stale data blocks for that inode.
@@ -236,6 +258,9 @@ func (m *metaCache) putAttrIfNewer(attr inofs.Attr, now time.Time) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.stalePublishedAttr(attr) {
+		return false
+	}
 	revAdvanced := false
 	if elem, ok := m.attrMap[attr.Ino]; ok {
 		item := elem.Value.(*attrEntry)
@@ -322,7 +347,29 @@ const (
 func (m *metaCache) getDentry(parent uint64, name string, now time.Time) (uint64, lookupResult) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	ino, _, hit := m.getDentryLocked(parent, name, now, false)
+	return ino, hit
+}
 
+func (m *metaCache) matchesPublishedLocked(prior uint64, id string, a inofs.Attr, now time.Time) bool {
+	owner, ok := m.data.matchesPublishedHint(prior, id, a)
+	if !ok {
+		return false
+	}
+	if owner == 0 {
+		owner = prior
+	}
+	if el := m.attrMap[owner]; el != nil {
+		old := el.Value.(*attrEntry)
+		if !now.After(old.expiresAt) && !inofs.PublishedAttrMatches(old.attr, a) {
+			return false
+		}
+	}
+	return true
+}
+
+// checkPage consults a live listing for conflicts independently of Lookup caching.
+func (m *metaCache) getDentryLocked(parent uint64, name string, now time.Time, checkPage bool) (uint64, string, lookupResult) {
 	curGen := m.dirGens[parent]
 	key := dentryKey{parent: parent, name: name}
 	if elem, ok := m.dentMap[key]; ok {
@@ -333,9 +380,9 @@ func (m *metaCache) getDentry(parent uint64, name string, now time.Time) (uint64
 		} else {
 			m.dentLRU.MoveToFront(elem)
 			if item.positive {
-				return item.childIno, lookupHitPositive
+				return item.childIno, item.nodeID, lookupHitPositive
 			}
-			return 0, lookupHitNegative
+			return 0, "", lookupHitNegative
 		}
 	}
 
@@ -348,16 +395,16 @@ func (m *metaCache) getDentry(parent uint64, name string, now time.Time) (uint64
 		} else if name != "." && name != ".." {
 			m.dirLRU.MoveToFront(elem)
 			if child, exists := dir.entries[name]; exists {
-				if m.posEntryEnabled() {
-					return child.Ino, lookupHitPositive
+				if checkPage || m.posEntryEnabled() {
+					return child.Ino, child.nodeID, lookupHitPositive
 				}
-			} else if m.negEntryEnabled(name) {
-				return 0, lookupHitNegative
+			} else if checkPage || m.negEntryEnabled(name) {
+				return 0, "", lookupHitNegative
 			}
 		}
 	}
 
-	return 0, lookupMiss
+	return 0, "", lookupMiss
 }
 
 func (m *metaCache) peekChildForInvalidation(parent uint64, name string) (uint64, bool) {
@@ -414,12 +461,17 @@ func (m *metaCache) peekFreshChild(parent uint64, name string, now time.Time) (u
 }
 
 func (m *metaCache) putDentryPositive(parent uint64, name string, childIno uint64, now time.Time) {
-	if !m.posEntryEnabled() || name == "." || name == ".." {
+	if name == "." || name == ".." || (!m.posEntryEnabled() && m.cfg.PreparePublishedPage == nil) {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.putDentryLocked(parent, name, true, childIno, now.Add(m.cfg.EntryTTL))
+	if m.cfg.PreparePublishedPage != nil {
+		m.bumpDirMutGenLocked(parent)
+	}
+	if m.posEntryEnabled() {
+		m.putDentryLocked(parent, name, true, childIno, now.Add(m.cfg.EntryTTL))
+	}
 }
 
 func (m *metaCache) putDentryNegative(parent uint64, name string, now time.Time) {
@@ -432,6 +484,14 @@ func (m *metaCache) putDentryNegative(parent uint64, name string, now time.Time)
 	m.putDentryLocked(parent, name, false, 0, now.Add(m.cfg.NegativeTTL))
 }
 
+func (m *metaCache) publishedID(ino uint64) string {
+	if m.resolver == nil || ino == 0 {
+		return ""
+	}
+	id, _ := m.resolver.ResolveNodeID(ino)
+	return id
+}
+
 func (m *metaCache) putDentryLocked(parent uint64, name string, positive bool, childIno uint64, expiresAt time.Time) {
 	key := dentryKey{parent: parent, name: name}
 	dirGen := m.dirGens[parent]
@@ -439,6 +499,7 @@ func (m *metaCache) putDentryLocked(parent uint64, name string, positive bool, c
 		item := elem.Value.(*dentryEntry)
 		item.positive = positive
 		item.childIno = childIno
+		item.nodeID = m.publishedID(childIno)
 		item.dirGen = dirGen
 		item.expiresAt = expiresAt
 		m.dentLRU.MoveToFront(elem)
@@ -448,6 +509,7 @@ func (m *metaCache) putDentryLocked(parent uint64, name string, positive bool, c
 		key:       key,
 		positive:  positive,
 		childIno:  childIno,
+		nodeID:    m.publishedID(childIno),
 		dirGen:    dirGen,
 		expiresAt: expiresAt,
 	}
@@ -494,8 +556,8 @@ func (m *metaCache) getDir(dirIno uint64, now time.Time) ([]inofs.DirEntry, bool
 	m.dirLRU.MoveToFront(elem)
 
 	out := make([]inofs.DirEntry, 0, len(dir.entries))
-	for _, entry := range dir.entries {
-		cp := entry
+	for name, entry := range dir.entries {
+		cp := inofs.DirEntry{Name: name, Ino: entry.Ino, Kind: entry.Kind, Attr: entry.Attr}
 		if ae, ok := m.attrMap[entry.Ino]; ok {
 			item := ae.Value.(*attrEntry)
 			if !now.After(item.expiresAt) {
@@ -565,10 +627,82 @@ func (m *metaCache) putDir(dirIno uint64, entries []inofs.DirEntry, now time.Tim
 	return m.installDirLocked(dirIno, entries, now, nil)
 }
 
-func (m *metaCache) putDirIfUnchanged(dirIno uint64, entries []inofs.DirEntry, fence dirPrefetchFence, now time.Time) ([]uint64, bool) {
+// Published sources are frozen. Reject a page that contradicts live proof
+// instead of inferring a new namespace from request order.
+func (m *metaCache) validPageLocked(parent uint64, entries []inofs.DirEntry, fence dirPrefetchFence, now time.Time) bool {
+	if m.resetGen != fence.resetGen || m.attrResetGen != fence.attrResetGen {
+		return false
+	}
+	for _, e := range entries {
+		ino, priorID, hit := m.getDentryLocked(parent, e.Name, now, true)
+		if hit == lookupHitNegative || e.Attr != nil && m.stalePublishedAttr(*e.Attr) {
+			return false
+		}
+		if hit == lookupHitPositive && ino != e.Ino {
+			// Branch numbers can change after eviction of the original NodeID mapping.
+			if m.resolver == nil {
+				return false
+			}
+			if _, live := m.resolver.ResolveNodeID(ino); live {
+				return false
+			}
+			id, live := m.resolver.ResolveNodeID(e.Ino)
+			a := inofs.Attr{Kind: e.Kind, Size: -1}
+			if e.Attr != nil {
+				a = *e.Attr
+			}
+			if !live || (priorID != "" && priorID != id) || !m.matchesPublishedLocked(ino, id, a, now) {
+				return false
+			}
+		}
+		if el := m.attrMap[e.Ino]; e.Attr != nil && el != nil {
+			item := el.Value.(*attrEntry)
+			if !now.After(item.expiresAt) && !inofs.PublishedAttrMatches(item.attr, *e.Attr) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Sharing a fetch does not make its first receiver the authority for later streams.
+func (m *metaCache) deliverPage(parent uint64, page inofs.DirPage, fence dirPrefetchFence) (inofs.DirPage, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.resetGen != fence.resetGen || m.dirMutResetGen != fence.dirMutReset || m.dirMutGen[dirIno] != fence.dirMutGen {
+	now := time.Now()
+	if m.dirMutResetGen != fence.dirMutReset || !m.validPageLocked(parent, page.Entries, fence, now) {
+		return inofs.DirPage{}, inofs.ErrAgain
+	}
+	copied := false
+	for i, e := range page.Entries {
+		if e.Attr == nil {
+			if el := m.attrMap[e.Ino]; el != nil && !now.After(el.Value.(*attrEntry).expiresAt) {
+				if !copied {
+					page.Entries = append([]inofs.DirEntry(nil), page.Entries...)
+					copied = true
+				}
+				a := el.Value.(*attrEntry).attr
+				page.Entries[i].Attr = &a
+			}
+		}
+	}
+	return page, nil
+}
+
+func (m *metaCache) putDirIfUnchanged(dirIno uint64, entries []inofs.DirEntry, fence dirPrefetchFence, now time.Time, complete bool) ([]uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cfg.PreparePublishedPage != nil {
+		if !m.validPageLocked(dirIno, entries, fence, now) {
+			return nil, false
+		}
+		// A late subset cannot prove that a concurrently seen child is absent.
+		complete = complete && m.dirMutResetGen == fence.dirMutReset && m.dirMutGen[dirIno] == fence.dirMutGen
+		m.bumpDirMutGenLocked(dirIno)
+		if !complete {
+			return m.warmDirEntriesLocked(dirIno, entries, now, nil), true
+		}
+	} else if m.resetGen != fence.resetGen || m.dirMutResetGen != fence.dirMutReset || m.dirMutGen[dirIno] != fence.dirMutGen {
 		return nil, false
 	}
 	revAdvanced := m.installDirLocked(dirIno, entries, now, func(ino uint64) bool {
@@ -585,13 +719,14 @@ func (m *metaCache) installDirLocked(dirIno uint64, entries []inofs.DirEntry, no
 	}
 
 	ttl := m.cfg.DirTTL
-	children := make(map[string]inofs.DirEntry, len(entries))
+	children := make(map[string]dirChild, len(entries))
 	for _, entry := range entries {
 		if entry.Name == "." || entry.Name == ".." {
 			continue
 		}
-		cp := entry
-		if entry.Attr != nil && (childAttrAllowed == nil || childAttrAllowed(entry.Ino)) {
+		cp := dirChild{Ino: entry.Ino, Kind: entry.Kind, nodeID: m.publishedID(entry.Ino)}
+		// Do not duplicate Published permissions beyond the lifetime of the attr cache.
+		if m.cfg.PreparePublishedPage == nil && entry.Attr != nil && (childAttrAllowed == nil || childAttrAllowed(entry.Ino)) {
 			attrCopy := *entry.Attr
 			if ae, ok := m.attrMap[entry.Ino]; ok {
 				item := ae.Value.(*attrEntry)
@@ -653,9 +788,8 @@ func (m *metaCache) dirAddChild(parentIno uint64, name string, attr inofs.Attr, 
 		return
 	}
 	attrCopy := attr
-	dir.entries[name] = inofs.DirEntry{
+	dir.entries[name] = dirChild{
 		Ino:  attr.Ino,
-		Name: name,
 		Kind: attr.Kind,
 		Attr: &attrCopy,
 	}
@@ -682,7 +816,7 @@ func (m *metaCache) markDirEmpty(dirIno uint64, now time.Time) {
 	dir := &dirEntryCache{
 		dirIno:    dirIno,
 		dirGen:    m.dirGens[dirIno],
-		entries:   make(map[string]inofs.DirEntry),
+		entries:   make(map[string]dirChild),
 		expiresAt: now.Add(m.cfg.DirTTL),
 	}
 	if elem, ok := m.dirMap[dirIno]; ok {

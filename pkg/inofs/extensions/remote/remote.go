@@ -121,6 +121,7 @@ func New(cfg Config) (*FS, error) {
 		caps:          defaultCapabilities(),
 		rootID:        "root",
 	}
+	f.nodes.published = f.isPublishedView()
 	if cfg.Capabilities != nil {
 		f.applyCapabilities(cfg.Capabilities)
 	}
@@ -227,6 +228,11 @@ func (f *FS) internObservedOptions(v2attr client.V2MetaAttr, parentHint uint64, 
 
 func (f *FS) internObservedWithPins(v2attr client.V2MetaAttr, parentHint uint64, expectZeroMode bool, pins int) inofs.Attr {
 	attr, prevRev := f.nodes.internWithPins(v2attr, parentHint, expectZeroMode, pins)
+	f.observeRevision(attr, prevRev)
+	return attr
+}
+
+func (f *FS) observeRevision(attr inofs.Attr, prevRev int64) {
 	if attr.Revision > 0 {
 		if prevRev > 0 && attr.Revision > prevRev {
 			f.invalidateReadPlans(attr.Ino)
@@ -234,7 +240,6 @@ func (f *FS) internObservedWithPins(v2attr client.V2MetaAttr, parentHint uint64,
 			f.invalidateReadPlansOlderThan(attr.Ino, attr.Revision)
 		}
 	}
-	return attr
 }
 
 // PinIno implements inofs.InodePinner, incrementing the pin count on ino so
@@ -655,14 +660,16 @@ func (f *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	return inofs.Attr{}, f.mutationError(lastErr)
 }
 
-// ReadDirPage implements inofs.DirStreamFS for cursor-paginated directory reads.
-func (f *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+// ErrPublishedCursor marks a protocol violation that must stop this traversal.
+var ErrPublishedCursor = publishedProtocolError("published readdir repeated a cursor")
+
+func (f *FS) fetchDirPage(ctx context.Context, ino uint64, cursor string, limit int, names map[string]bool) (*client.V2MetaReadDirResponse, error) {
 	if limit < 0 {
-		return inofs.DirPage{}, inofs.ErrInvalid
+		return nil, inofs.ErrInvalid
 	}
 	dirID, ok := f.nodes.nodeID(ino)
 	if !ok {
-		return inofs.DirPage{}, inofs.ErrStale
+		return nil, inofs.ErrStale
 	}
 	if limit == 0 {
 		limit = defaultReadDirPageLimit
@@ -678,14 +685,123 @@ func (f *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	if err != nil {
 		mapped := f.mapError(err)
 		f.recordOp("list", err, start, 0)
-		return inofs.DirPage{}, mapped
+		return nil, mapped
 	}
-	if err := f.validatePublishedReadDirResponse(resp); err != nil {
+	if err := f.validatePublishedReadDirResponse(resp, names); err != nil {
 		mapped := f.mapError(err)
 		f.recordOp("list", err, start, 0)
-		return inofs.DirPage{}, mapped
+		return nil, mapped
+	}
+	if f.isPublishedView() {
+		if _, err := f.publishedDirPage(ino, resp, false); err != nil {
+			f.recordOp("list", err, start, 0)
+			return nil, err
+		}
+	}
+	if resp.NextCursor != "" && resp.NextCursor == cursor {
+		if f.isPublishedView() {
+			f.recordOp("list", ErrPublishedCursor, start, 0)
+			return nil, ErrPublishedCursor
+		}
+		resp.NextCursor = ""
 	}
 	f.recordOp("list", nil, start, 0)
+	return resp, nil
+}
+
+func (f *FS) publishedDirPage(ino uint64, resp *client.V2MetaReadDirResponse, commit bool) (inofs.DirPage, error) {
+	// Check and intern under the same lock. A competing stream may have
+	// committed a different identity since the page was fetched.
+	t := f.nodes
+	var entries []inofs.DirEntry
+	var prev []int64
+	if commit {
+		entries = make([]inofs.DirEntry, len(resp.Entries))
+		prev = make([]int64, len(entries))
+	}
+	apply := func(matches inofs.PublishedNameCheck) error {
+		if matches != nil {
+			for _, e := range resp.Entries {
+				if !matches(e.Name, e.NodeID, publishedEntryAttr(e)) {
+					return inofs.ErrAgain
+				}
+			}
+		}
+
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if err := t.checkPublishedNamesLocked(ino, resp.Entries); err != nil || !commit {
+			return err
+		}
+		for i, item := range resp.Entries {
+			e := &entries[i]
+			e.Name, e.Kind = item.Name, v2KindToInofs(item.Kind)
+			if item.Attr == nil {
+				// A name alone cannot renew permissions or prefetch content.
+				e.Ino = t.internNameLocked(client.V2MetaAttr{NodeID: item.NodeID, Kind: item.Kind}, ino)
+			} else {
+				a, old := t.internWithPinsLocked(*item.Attr, ino, false, 0)
+				if item.Attr.Revision == 0 {
+					a.Revision = 0
+				}
+				e.Ino, e.Attr, prev[i] = a.Ino, &a, old
+			}
+			t.setDentryHintLocked(ino, item.Name, e.Ino)
+		}
+
+		return nil
+	}
+	var err error
+	if guard := f.cfg.WithPublishedPage; guard != nil {
+		err = guard(ino, apply)
+	} else {
+		err = apply(nil)
+	}
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	for i, e := range entries {
+		if e.Attr != nil {
+			f.observeRevision(*e.Attr, prev[i])
+		}
+	}
+	return inofs.DirPage{Entries: entries, NextCursor: resp.NextCursor}, nil
+}
+
+// PreparePublishedPage delays interning until a traversal accepts the cursor.
+func (f *FS) PreparePublishedPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, inofs.PublishedPageAction, error) {
+	resp, err := f.fetchDirPage(ctx, ino, cursor, limit, nil)
+	if err != nil {
+		return inofs.DirPage{}, nil, err
+	}
+	preview := inofs.DirPage{NextCursor: resp.NextCursor, Entries: make([]inofs.DirEntry, len(resp.Entries))}
+	for i, e := range resp.Entries {
+		preview.Entries[i].Name = e.Name
+	}
+	return preview, func(commit bool, aliases map[string]inofs.Attr) (inofs.DirPage, error) {
+		page, err := f.publishedDirPage(ino, resp, commit)
+		if err != nil || commit {
+			return page, err
+		}
+		if aliases != nil {
+			err = checkPublishedAliases(resp.Entries, aliases)
+		}
+		return preview, err
+	}, nil
+}
+
+// ReadDirPage implements inofs.DirStreamFS for cursor-paginated directory reads.
+func (f *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	resp, err := f.fetchDirPage(ctx, ino, cursor, limit, nil)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	if f.isPublishedView() {
+		if ctx.Err() != nil {
+			return inofs.DirPage{}, ctx.Err()
+		}
+		return f.publishedDirPage(ino, resp, true)
+	}
 	entries := make([]inofs.DirEntry, 0, len(resp.Entries))
 	for _, item := range resp.Entries {
 		var v2attr client.V2MetaAttr
@@ -714,17 +830,37 @@ func (f *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 			Attr: &attrCopy,
 		})
 	}
-	nextCursor := resp.NextCursor
-	if nextCursor == cursor {
-		nextCursor = ""
-	}
-	return inofs.DirPage{
-		Entries:    entries,
-		NextCursor: nextCursor,
-	}, nil
+	return inofs.DirPage{Entries: entries, NextCursor: resp.NextCursor}, nil
 }
 
 func (f *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	if f.isPublishedView() {
+		var all client.V2MetaReadDirResponse
+		seen := make(map[string]bool)
+		names := make(map[string]bool)
+		for cursor := ""; ; {
+			page, err := f.fetchDirPage(ctx, ino, cursor, defaultReadDirPageLimit, names)
+			if err != nil {
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			cursor = page.NextCursor
+			if seen[cursor] {
+				return nil, ErrPublishedCursor
+			}
+			all.Entries = append(all.Entries, page.Entries...)
+			if cursor == "" {
+				if err := checkPublishedAliases(all.Entries, make(map[string]inofs.Attr)); err != nil {
+					return nil, err
+				}
+				accepted, err := f.publishedDirPage(ino, &all, true)
+				return accepted.Entries, err
+			}
+			seen[cursor] = true
+		}
+	}
 	var (
 		entries []inofs.DirEntry
 		cursor  string
@@ -1373,21 +1509,7 @@ func (f *FS) fallbackBatchCreateItem(ctx context.Context, item inofs.BatchCreate
 
 func (f *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, error) {
 	out := make(map[uint64][]byte, len(inos))
-	if len(inos) == 0 {
-		return out, nil
-	}
-
-	caps := f.currentCaps()
-	maxItems := caps.MaxBatchReadItems
-	if maxItems <= 0 || maxItems > defaultMaxBatchReadItems {
-		maxItems = defaultMaxBatchReadItems
-	}
-
-	type idPair struct {
-		ino    uint64
-		nodeID string
-	}
-	pairs := make([]idPair, 0, len(inos))
+	files := make([]inofs.PublishedRead, 0, len(inos))
 	seen := make(map[uint64]struct{}, len(inos))
 	for _, ino := range inos {
 		if _, dup := seen[ino]; dup {
@@ -1398,83 +1520,78 @@ func (f *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, e
 		if !ok {
 			continue
 		}
-		pairs = append(pairs, idPair{ino: ino, nodeID: nodeID})
+		files = append(files, inofs.PublishedRead{Ino: ino, NodeID: nodeID})
 	}
 
-	for offset := 0; offset < len(pairs); offset += maxItems {
-		end := min(offset+maxItems, len(pairs))
-		chunk := pairs[offset:end]
-		nodeIDs := make([]string, len(chunk))
-		byID := make(map[string]uint64, len(chunk))
-		for i, p := range chunk {
-			nodeIDs[i] = p.nodeID
-			byID[p.nodeID] = p.ino
-		}
+	return out, f.batchRead(ctx, files, false, nil, out)
+}
 
-		start := time.Now()
-		resp, err := f.cfg.Client.V2MetaBatchRead(ctx, client.V2MetaBatchReadRequest{
-			View:    f.cfg.View,
-			NodeIDs: nodeIDs,
-		})
-		var totalBytes uint64
-		if err == nil {
-			if verr := f.validatePublishedBatchReadResponse(resp); verr != nil {
-				err = verr
-			}
-		}
-		if err == nil && f.isPublishedView() {
-			decoded := make([][]byte, len(resp.Items))
-			for i, item := range resp.Items {
-				if item.Status != client.V2MetaBatchStatusOK {
+// PublishedBatchRead delivers each proven shard before issuing the next RPC.
+// Skipped and unrequested files cannot acquire a negative result.
+func (f *FS) PublishedBatchRead(ctx context.Context, files []inofs.PublishedRead, demand bool, deliver func([]inofs.PublishedResult)) error {
+	if !f.isPublishedView() || !f.publishedVerified.Load() || deliver == nil {
+		return publishedProtocolError("unverified published batch")
+	}
+	return f.batchRead(ctx, files, demand, deliver, nil)
+}
+
+func (f *FS) batchRead(ctx context.Context, files []inofs.PublishedRead, demand bool, deliver func([]inofs.PublishedResult), out map[uint64][]byte) error {
+	strict := deliver != nil
+	var partialErr error
+	caps := f.currentCaps()
+	maxItems := caps.MaxBatchReadItems
+	if maxItems <= 0 || maxItems > defaultMaxBatchReadItems {
+		maxItems = defaultMaxBatchReadItems
+	}
+
+	maxBytes := int64(caps.MaxBatchReadBytes)
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxBatchReadBytes
+	}
+	for offset := 0; offset < len(files); {
+		n := min(maxItems, len(files)-offset)
+		ids := make([]string, 0, n)
+		byID := make(map[string]int, n)
+		left := maxBytes
+		for offset < len(files) && len(ids) < maxItems {
+			i := offset
+			p := files[i]
+			if strict {
+				id, a, ok := f.PublishedSnapshot(p.Ino)
+				if !ok || p.NodeID != id || p.Revision <= 0 || p.Revision != a.Revision || a.Kind != inofs.KindRegular || p.Size < 0 || p.Size != a.Size || p.Size > maxBytes {
+					offset++
 					continue
 				}
-				data, decErr := base64.StdEncoding.DecodeString(item.InlineDataBase64)
-				if decErr != nil {
-					err = publishedProtocolError("decode published batch-read inline data")
+				if p.Size > left {
 					break
 				}
-				decoded[i] = data
+				left -= p.Size
 			}
-			if err == nil {
-				for i, item := range resp.Items {
-					if item.Attr != nil {
-						attr := *item.Attr
-						if attr.NodeID == "" {
-							attr.NodeID = item.NodeID
-						}
-						if attr.Revision == 0 && item.Revision > 0 {
-							attr.Revision = item.Revision
-						}
-						if updated, prevRev, ok := f.nodes.updateExistingV2Attr(attr); ok && updated.Revision > 0 {
-							if prevRev > 0 && updated.Revision > prevRev {
-								f.invalidateReadPlans(updated.Ino)
-							} else {
-								f.invalidateReadPlansOlderThan(updated.Ino, updated.Revision)
-							}
-						}
-					}
-					if item.Status != client.V2MetaBatchStatusOK {
-						continue
-					}
-					ino, ok := byID[item.NodeID]
-					if !ok {
-						continue
-					}
-					data := decoded[i]
-					out[ino] = data
-					totalBytes += uint64(len(data))
-					if item.Attr == nil && item.Revision > 0 {
-						f.invalidateReadPlansOlderThan(ino, item.Revision)
-						f.nodes.updateRevision(ino, item.Revision, int64(len(data)))
-					}
-				}
-			}
+			ids = append(ids, p.NodeID)
+			byID[p.NodeID] = i
+			offset++
+		}
+		if len(ids) == 0 || (strict && left == maxBytes) {
+			continue
+		}
+		start := time.Now()
+		req := client.V2MetaBatchReadRequest{View: f.cfg.View, NodeIDs: ids}
+		var resp *client.V2MetaBatchReadResponse
+		var err error
+		if strict {
+			resp, err = f.cfg.Client.V2MetaPublishedBatchRead(ctx, req, demand)
+		} else {
+			resp, err = f.cfg.Client.V2MetaBatchRead(ctx, req)
+		}
+		var totalBytes uint64
+		if err == nil && f.isPublishedView() {
+			totalBytes, err = f.acceptPublishedBatch(resp, byID, files, deliver, out)
 		} else if err == nil {
 			for _, item := range resp.Items {
 				if item.Status != client.V2MetaBatchStatusOK {
 					continue
 				}
-				ino, ok := byID[item.NodeID]
+				index, ok := byID[item.NodeID]
 				if !ok {
 					continue
 				}
@@ -1482,6 +1599,7 @@ func (f *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, e
 				if decErr != nil {
 					continue
 				}
+				ino := files[index].Ino
 				out[ino] = data
 				totalBytes += uint64(len(data))
 				if item.Revision > 0 {
@@ -1490,12 +1608,148 @@ func (f *FS) BatchRead(ctx context.Context, inos []uint64) (map[uint64][]byte, e
 				}
 			}
 		}
+
 		f.recordOp("read", err, start, totalBytes)
 		if err != nil {
-			return out, f.mapError(err)
+			mapped := f.mapError(err)
+			if strict && ctx.Err() == nil && client.CanFallbackPublishedBatch(mapped) {
+				// Only undelivered members fall back. Other shards still have a chance.
+				partialErr = mapped
+				continue
+			}
+			return mapped
 		}
 	}
-	return out, nil
+	return partialErr
+}
+
+func (f *FS) acceptPublishedBatch(resp *client.V2MetaBatchReadResponse, byID map[string]int, files []inofs.PublishedRead, deliver func([]inofs.PublishedResult), out map[uint64][]byte) (uint64, error) {
+	if err := f.validatePublishedBatchReadResponse(resp); err != nil {
+		return 0, err
+	}
+	decoded := make([][]byte, len(resp.Items))
+	var seen map[string]bool
+	if deliver == nil {
+		seen = make(map[string]bool, len(byID))
+	}
+	for i, item := range resp.Items {
+		index, requested := byID[item.NodeID]
+		if deliver == nil && requested {
+			if seen[item.NodeID] {
+				return 0, publishedProtocolError("duplicate published batch member")
+			}
+			seen[item.NodeID] = true
+		}
+		if item.Status != client.V2MetaBatchStatusOK {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(item.InlineDataBase64)
+		if err != nil {
+			return 0, publishedProtocolError("decode published batch-read inline data")
+		}
+		// Explicit calls update node attributes. Validate the entire response
+		// before a malformed length can become cached EOF.
+		if deliver == nil && requested {
+			size, rev := int64(len(raw)), item.Revision
+			if a := item.Attr; a != nil {
+				if a.Size != size || a.Kind != client.V2MetaKindFile || (rev > 0 && a.Revision > 0 && a.Revision != rev) {
+					return 0, publishedProtocolError("invalid published batch-read attributes")
+				}
+				rev = max(rev, a.Revision)
+			}
+			if live, ok := f.nodes.attrOf(files[index].Ino); ok && rev > 0 && live.Revision == rev && live.Size != size {
+				return 0, publishedProtocolError("published batch-read changed size at the same revision")
+			}
+		}
+		decoded[i] = raw
+	}
+	var totalBytes uint64
+	if deliver != nil {
+		if len(resp.Items) != len(byID) {
+			return 0, publishedProtocolError("incomplete published batch")
+		}
+		results := make([]inofs.PublishedResult, len(resp.Items))
+		for i, item := range resp.Items {
+			index, ok := byID[item.NodeID]
+			if !ok {
+				return 0, publishedProtocolError("unexpected or duplicate published batch member")
+			}
+			delete(byID, item.NodeID)
+			a := item.Attr
+			if a != nil && (a.NodeID != item.NodeID || a.Kind != client.V2MetaKindFile) || item.Status != client.V2MetaBatchStatusOK && item.InlineDataBase64 != "" {
+				return 0, publishedProtocolError("invalid published batch member")
+			}
+			r := &results[i]
+			r.PublishedRead = files[index]
+			switch item.Status {
+			case client.V2MetaBatchStatusNotFound:
+				r.Err = inofs.ErrNotFound
+			case client.V2MetaBatchStatusAccessDenied:
+				r.Err = inofs.ErrAccess
+			case client.V2MetaBatchStatusOK:
+				totalBytes += uint64(len(decoded[i]))
+				if item.Revision != r.Revision || int64(len(decoded[i])) != r.Size || a != nil && (a.Size != r.Size || a.Revision != r.Revision) {
+					r.Err = inofs.ErrAgain
+				} else {
+					r.Data = decoded[i]
+				}
+			default:
+				r.Err = inofs.ErrAgain
+			}
+		}
+		deliver(results)
+		return totalBytes, nil
+	}
+	for i, item := range resp.Items {
+		index, ok := byID[item.NodeID]
+		if !ok {
+			continue
+		}
+		ino := files[index].Ino
+		if item.Attr != nil {
+			attr := *item.Attr
+			if attr.Revision == 0 && item.Revision > 0 {
+				attr.Revision = item.Revision
+			}
+			updated, prior, accepted := f.nodes.updateExistingV2Attr(ino, attr)
+			if !accepted {
+				continue
+			}
+			f.observeRevision(updated, prior.Revision)
+			if notify := f.cfg.OnPublishedRevision; notify != nil && (updated.Revision != prior.Revision || updated.Mode != prior.Mode) {
+				notify(updated)
+			}
+		}
+		if item.Status != client.V2MetaBatchStatusOK {
+			continue
+		}
+		data := decoded[i]
+		if item.Attr == nil && item.Revision > 0 {
+			accepted, advanced := f.nodes.updateRevision(ino, item.Revision, int64(len(data)))
+			if !accepted {
+				continue
+			}
+			f.invalidateReadPlansOlderThan(ino, item.Revision)
+			if advanced && f.cfg.OnPublishedRevision != nil {
+				if a, ok := f.nodes.attrOf(ino); ok {
+					f.cfg.OnPublishedRevision(a)
+				}
+			}
+		}
+		out[ino] = data
+		totalBytes += uint64(len(data))
+	}
+
+	return totalBytes, nil
+}
+
+// PublishedSnapshot reads the local identity and content metadata without an RPC.
+func (f *FS) PublishedSnapshot(ino uint64) (string, inofs.Attr, bool) {
+	if !f.isPublishedView() || !f.publishedVerified.Load() {
+		return "", inofs.Attr{}, false
+	}
+	m, ok := f.nodes.metaOf(ino)
+	return m.nodeID, inofs.Attr{Ino: ino, Kind: m.kind, Size: m.size, Mode: m.mode, Revision: m.revision, StorageType: m.storageType, ContentLayout: m.contentLayout}, ok
 }
 
 // ResolveNodeID implements inofs.NodeIDResolver, exposing the persistent server

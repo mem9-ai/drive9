@@ -9,6 +9,8 @@ import (
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/cache"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/remote"
 )
 
 const (
@@ -58,6 +60,12 @@ func projectionDirEntry(name string, attr inofs.Attr) inofs.DirEntry {
 // ReadDirPage implements DirStreamFS, including merged Main/Published paging
 // for the mount root and real Main ancestors of the live binding path.
 func (r *Router) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit int) (inofs.DirPage, error) {
+	return r.ReadDirPageInStream(ctx, ino, cursor, limit, nil, nil)
+}
+
+// ReadDirPageInStream checks the continuation against this handle's history
+// before publishing a page shared with other handles.
+func (r *Router) ReadDirPageInStream(ctx context.Context, ino uint64, cursor string, limit int, seen, names map[string]bool) (inofs.DirPage, error) {
 	if limit <= 0 {
 		limit = defaultPublishedDirPageLimit
 	}
@@ -79,7 +87,7 @@ func (r *Router) ReadDirPage(ctx context.Context, ino uint64, cursor string, lim
 			}
 			return inofs.DirPage{Entries: []inofs.DirEntry{projectionDirEntry(name, attr)}}, nil
 		}
-		return r.readBranchDirPage(ctx, target, branch, cursor, limit)
+		return r.readBranchDirPage(ctx, target, branch, cursor, limit, seen, names, false)
 	}
 	if r.main == nil {
 		return inofs.DirPage{}, inofs.ErrNoSys
@@ -104,6 +112,12 @@ func (r *Router) ReadDirPage(ctx context.Context, ino uint64, cursor string, lim
 }
 
 func (r *Router) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
+	if inofs.IsPublishedIno(ino) {
+		if _, target, branch, ok := r.mappingSnapshot(ino); ok && branch != 0 {
+			page, err := r.readBranchDirPage(ctx, target, branch, "", defaultPublishedDirPageLimit, make(map[string]bool), make(map[string]bool), true)
+			return page.Entries, err
+		}
+	}
 	var entries []inofs.DirEntry
 	cursor := ""
 	for {
@@ -126,20 +140,25 @@ type dirPageKey struct {
 }
 
 type dirPageFlight struct {
-	done  chan struct{}
-	page  inofs.DirPage
-	err   error
-	retry bool
+	done   chan struct{}
+	page   inofs.DirPage
+	accept inofs.PublishedPageAction
+	err    error
+	retry  bool
 }
 
 // Only share overlapping reads of the same immutable target. The leader runs
 // inline so a FUSE interrupt can still cancel its HTTP request.
-func (t *Target) readPage(ctx context.Context, ds inofs.DirStreamFS, key dirPageKey) (inofs.DirPage, error) {
+func (t *Target) readPage(ctx context.Context, ds inofs.DirStreamFS, key dirPageKey) (*dirPageFlight, error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			return inofs.DirPage{}, err
+			return nil, err
 		}
 		t.router.mu.Lock()
+		if t.closing.Load() {
+			t.router.mu.Unlock()
+			return nil, inofs.ErrStale
+		}
 		if f := t.pages[key]; f != nil {
 			t.router.mu.Unlock()
 			select {
@@ -148,7 +167,7 @@ func (t *Target) readPage(ctx context.Context, ds inofs.DirStreamFS, key dirPage
 				select {
 				case <-f.done:
 				default:
-					return inofs.DirPage{}, ctx.Err()
+					return nil, ctx.Err()
 				}
 			case <-f.done:
 			}
@@ -156,12 +175,12 @@ func (t *Target) readPage(ctx context.Context, ds inofs.DirStreamFS, key dirPage
 				continue
 			}
 			if f.err != nil {
-				return inofs.DirPage{}, f.err
+				return nil, f.err
 			}
 			if err := ctx.Err(); err != nil {
-				return inofs.DirPage{}, err
+				return nil, err
 			}
-			return f.page, nil
+			return f, nil
 		}
 		if t.pages == nil {
 			t.pages = make(map[dirPageKey]*dirPageFlight)
@@ -176,38 +195,103 @@ func (t *Target) readPage(ctx context.Context, ds inofs.DirStreamFS, key dirPage
 			close(f.done)
 			t.router.mu.Unlock()
 		}()
-		f.page, f.err = ds.ReadDirPage(ctx, key.ino, key.cursor, key.limit)
+		if c, ok := ds.(*cache.FS); ok {
+			f.page, f.accept, f.err = c.PreparePublishedPage(ctx, key.ino, key.cursor, key.limit)
+		} else {
+			f.page, f.err = ds.ReadDirPage(ctx, key.ino, key.cursor, key.limit)
+		}
 		// A late interrupt must not turn a server 499/504 into a retry.
 		if cause := ctx.Err(); cause != nil && errors.Is(f.err, cause) {
 			var pe *client.PublishedError
 			f.retry = !errors.As(f.err, &pe) || pe.StatusCode == 0
 		}
-		return f.page, f.err
+		return f, f.err
 	}
 }
 
-func (r *Router) readBranchDirPage(ctx context.Context, target *Target, branch uint64, cursor string, limit int) (inofs.DirPage, error) {
+func (r *Router) readBranchDirPage(ctx context.Context, target *Target, branch uint64, cursor string, limit int, seen, names map[string]bool, full bool) (inofs.DirPage, error) {
 	if err := target.ensureStarted(ctx); err != nil {
 		return inofs.DirPage{}, err
 	}
 	var page inofs.DirPage
 	if ds, ok := inofs.As[inofs.DirStreamFS](target.branch); ok {
-		p, err := target.readPage(ctx, ds, dirPageKey{ino: branch, cursor: cursor, limit: limit})
-		if err != nil {
-			return inofs.DirPage{}, err
+		// A full listing cannot publish a prefix if a subsequent page fails.
+		var pages []*dirPageFlight
+		for {
+			f, err := target.readPage(ctx, ds, dirPageKey{ino: branch, cursor: cursor, limit: limit})
+			if err != nil {
+				return inofs.DirPage{}, err
+			}
+			if err := ctx.Err(); err != nil {
+				return inofs.DirPage{}, err
+			}
+			next := f.page.NextCursor
+			if next != "" && (next == cursor || seen[next]) {
+				return inofs.DirPage{}, remote.ErrPublishedCursor
+			}
+			for _, entry := range f.page.Entries {
+				if names[entry.Name] {
+					return inofs.DirPage{}, remote.ErrPublishedDirEntry
+				}
+				if full {
+					names[entry.Name] = true
+				}
+			}
+			pages = append(pages, f)
+			if !full || next == "" {
+				page.NextCursor = next
+				break
+			}
+			seen[next] = true
+			cursor = next
 		}
-		page = p
-	} else {
-		if cursor != "" {
-			return inofs.DirPage{}, nil
+		// Check the entire walk before its first page can displace a later name.
+		if len(pages) > 1 {
+			aliases := make(map[string]inofs.Attr)
+			for _, f := range pages {
+				if f.accept != nil {
+					if _, err := f.accept(false, aliases); err != nil {
+						return inofs.DirPage{}, err
+					}
+				}
+			}
 		}
-		entries, err := target.branch.ReadDir(ctx, branch)
-		if err != nil {
-			return inofs.DirPage{}, err
+		for _, f := range pages {
+			if target.closing.Load() {
+				return inofs.DirPage{}, inofs.ErrStale
+			}
+			if err := ctx.Err(); err != nil {
+				return inofs.DirPage{}, err
+			}
+			p := f.page
+			if f.accept != nil {
+				var err error
+				p, err = f.accept(true, nil)
+				if err != nil {
+					return inofs.DirPage{}, err
+				}
+			}
+			// Transfer branch pins before interning the next page can evict this one.
+			entries, err := r.globalizeBranchEntries(ctx, target, p.Entries)
+			if err != nil {
+				return inofs.DirPage{}, err
+			}
+			if page.Entries == nil {
+				page.Entries = entries
+			} else {
+				page.Entries = append(page.Entries, entries...)
+			}
 		}
-		page = inofs.DirPage{Entries: entries}
+		return page, nil
 	}
-	entries, err := r.globalizeBranchEntries(ctx, target, page.Entries)
+	if cursor != "" {
+		return inofs.DirPage{}, nil
+	}
+	entries, err := target.branch.ReadDir(ctx, branch)
+	if err != nil {
+		return inofs.DirPage{}, err
+	}
+	entries, err = r.globalizeBranchEntries(ctx, target, entries)
 	if err != nil {
 		return inofs.DirPage{}, err
 	}

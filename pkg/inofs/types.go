@@ -264,15 +264,58 @@ func (l FileLock) EffectiveOwner() uint64 {
 	return uint64(l.PID)
 }
 
+// PublishedNameCheck compares a page entry with its branch's live evidence.
+type PublishedNameCheck = func(name, id string, attr Attr) bool
+
+// PublishedPageAction validates one pending page or commits it after the
+// traversal accepts its cursor. An aggregate shares aliases across its pages.
+type PublishedPageAction = func(commit bool, aliases map[string]Attr) (DirPage, error)
+
+// PublishedAttrMatches checks an incoming directory observation against a
+// live attribute for the same node. An unknown revision cannot widen access.
+func PublishedAttrMatches(old, next Attr) bool {
+	if old.Kind != next.Kind {
+		return false
+	}
+	if next.Size < 0 {
+		return true
+	} // name only
+	if (old.Revision == 0 || next.Revision == 0) && (next.Mode&07777)&^old.Mode != 0 {
+		return false
+	}
+	if next.Revision > 0 && next.Revision < old.Revision || next.Revision <= old.Revision && next.Size != old.Size {
+		return false
+	}
+	return next.Revision != old.Revision || (next.Mode&07777 == old.Mode&07777 &&
+		(next.StorageType == "" || old.StorageType == "" || next.StorageType == old.StorageType) &&
+		(next.ContentLayout == "" || old.ContentLayout == "" || next.ContentLayout == old.ContentLayout))
+}
+
+// PublishedRead identifies one expected version within a Published target.
+type PublishedRead struct {
+	Ino      uint64
+	NodeID   string
+	Revision int64
+	Size     int64
+}
+
+// PublishedResult is valid only during delivery of a verified batch shard.
+// ErrAgain marks a member that needs an ordinary read.
+type PublishedResult struct {
+	PublishedRead
+	Data []byte
+	Err  error
+}
+
 // BatchCreateItem describes one node creation in a BatchCreate RPC.
 type BatchCreateItem struct {
-	ParentIno uint64
-	Name      string
-	Kind      NodeKind
-	Mode      uint32
-	UID       uint32
-	GID       uint32
-	Exclusive bool
+	ParentIno     uint64
+	Name          string
+	Kind          NodeKind
+	Mode          uint32
+	UID           uint32
+	GID           uint32
+	Exclusive     bool
 	Data          []byte
 	Target        string
 	Mtime         *time.Time

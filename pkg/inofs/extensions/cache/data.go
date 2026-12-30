@@ -60,6 +60,7 @@ type inflightKey struct {
 }
 
 type cachedBlock struct {
+	users     int // Published FDs and copies in progress, under dataCache.mu
 	key       blockKey
 	revision  int64
 	buf       *blockBuf
@@ -68,6 +69,7 @@ type cachedBlock struct {
 }
 
 type inflightFetch struct {
+	published *inofs.PublishedRead
 	done      chan struct{}
 	doneFlag  bool
 	remaining int
@@ -90,15 +92,17 @@ type dataCache struct {
 	cfg  Config
 	pool *blockBufPool
 
-	mu        sync.Mutex
-	blocks    map[blockKey]*list.Element
-	byIno     map[uint64]map[int64]*list.Element
-	inoLRU    map[uint64]*list.List
-	inoBytes  map[uint64]int64
-	lru       *list.List
-	usedBytes int64
+	mu            sync.Mutex
+	blocks        map[blockKey]*list.Element
+	byIno         map[uint64]map[int64]*list.Element
+	inoLRU        map[uint64]*list.List
+	inoBytes      map[uint64]int64
+	lru           *list.List
+	usedBytes     int64
+	detachedBytes int64
 
 	inflightMu   sync.Mutex
+	published    *publishedIndex
 	inflight     map[inflightKey]*inflightFetch
 	inoReadGen   map[uint64]uint64
 	readResetGen uint64
@@ -168,25 +172,39 @@ func (d *dataCache) getRef(ino uint64, blockIdx int64, knownRev int64, now time.
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	blk, stale := d.blockLocked(ino, blockIdx, knownRev, now)
+	if blk == nil {
+		return nil, false, stale
+	}
+	return blk.buf.Retain(), true, false
+}
+
+func (d *dataCache) blockLocked(ino uint64, blockIdx, knownRev int64, now time.Time) (*cachedBlock, bool) {
 	key := blockKey{ino: ino, blockIdx: blockIdx}
 	elem, ok := d.blocks[key]
 	if !ok {
-		return nil, false, false
+		return nil, false
 	}
 	blk := elem.Value.(*cachedBlock)
 	if !blk.expiresAt.IsZero() && now.After(blk.expiresAt) {
 		d.removeElemLocked(elem)
-		return nil, false, false
+		return nil, false
+	}
+	if d.published != nil && (knownRev <= 0 || blk.revision != knownRev) {
+		if blk.revision < knownRev {
+			d.removeElemLocked(elem)
+		}
+		return nil, false
 	}
 	if knownRev > 0 && blk.revision > 0 && blk.revision != knownRev {
 		// Revision mismatch: signal caller to invalidate entire inode data.
-		return nil, false, true
+		return nil, true
 	}
 	d.lru.MoveToFront(elem)
 	if il := d.inoLRU[ino]; il != nil && blk.inoElem != nil {
 		il.MoveToFront(blk.inoElem)
 	}
-	return blk.buf.Retain(), true, false
+	return blk, false
 }
 
 // get returns an independent copy of a cached L1 block (used by white-box tests).
@@ -238,12 +256,19 @@ func (d *dataCache) bumpInodeReadGen(ino uint64) {
 		return
 	}
 	d.inflightMu.Lock()
+	d.bumpReadGenLocked(ino)
+	if d.published != nil {
+		d.forgetPublishedLocked(ino)
+	}
+	d.inflightMu.Unlock()
+}
+
+func (d *dataCache) bumpReadGenLocked(ino uint64) {
 	if _, exists := d.inoReadGen[ino]; !exists && len(d.inoReadGen) >= maxTrackedReadInoGens {
 		d.readResetGen++
 		clear(d.inoReadGen)
 	}
 	d.inoReadGen[ino]++
-	d.inflightMu.Unlock()
 }
 
 func (d *dataCache) bumpReadResetGen() {
@@ -365,7 +390,7 @@ func (d *dataCache) putBufL1Locked(ino uint64, blockIdx int64, revision int64, f
 
 	sz := int64(buf.Len())
 	perInodeCap := max(d.cfg.MaxDataBytes/4, d.blockSize())
-	for d.usedBytes+sz > d.cfg.MaxDataBytes && d.lru.Len() > 0 {
+	for d.usedBytes+d.detachedBytes+sz > d.cfg.MaxDataBytes && d.lru.Len() > 0 {
 		// Scan resistance: once L1 is full and this inode already holds at least
 		// its per-inode share, evict its own oldest block before disturbing hot
 		// blocks belonging to other files.
@@ -378,6 +403,9 @@ func (d *dataCache) putBufL1Locked(ino uint64, blockIdx int64, revision int64, f
 		d.removeElemLocked(d.lru.Back())
 	}
 
+	if d.usedBytes+d.detachedBytes+sz > d.cfg.MaxDataBytes {
+		return false
+	}
 	if d.cfg.Budget != nil {
 		if err := d.cfg.Budget.Charge(membudget.ClassReadCache, sz); err != nil {
 			// Shed our own LRU entries to make room, then try once more.
@@ -813,7 +841,7 @@ func (d *dataCache) applyWriteThroughL1(
 	return l2Writes, !contiguous
 }
 
-// resetL1 clears all in-memory data blocks and releases charged budget bytes.
+// resetL1 drops all resident blocks. FD-held contents remain charged.
 // L2 disk cache remains valid because it is keyed by (diskKey, blockSize, revision, blockIdx).
 func (d *dataCache) resetL1() {
 	d.bumpReadResetGen()
@@ -823,21 +851,13 @@ func (d *dataCache) resetL1() {
 	d.clearAllReadaheadBlocks()
 
 	d.mu.Lock()
-	for elem := d.lru.Front(); elem != nil; elem = elem.Next() {
-		blk := elem.Value.(*cachedBlock)
-		blk.buf.Release()
-		blk.buf = nil
+	for d.lru.Len() != 0 {
+		d.removeElemLocked(d.lru.Front())
 	}
-	freed := d.usedBytes
 	d.blocks = make(map[blockKey]*list.Element)
 	d.byIno = make(map[uint64]map[int64]*list.Element)
 	d.inoLRU = make(map[uint64]*list.List)
 	d.inoBytes = make(map[uint64]int64)
-	d.lru.Init()
-	d.usedBytes = 0
-	if freed > 0 && d.cfg.Budget != nil {
-		d.cfg.Budget.Release(membudget.ClassReadCache, freed)
-	}
 	d.mu.Unlock()
 }
 
@@ -855,21 +875,14 @@ func (d *dataCache) reclaim(target int64) int64 {
 func (d *dataCache) evictLocked(target int64) int64 {
 	var freed int64
 	for freed < target && d.lru.Len() > 0 {
-		back := d.lru.Back()
-		if back == nil {
-			break
-		}
-		blk := back.Value.(*cachedBlock)
-		sz := int64(blk.buf.Len())
-		d.removeElemLocked(back)
-		freed += sz
+		freed += d.removeElemLocked(d.lru.Back())
 	}
 	return freed
 }
 
-func (d *dataCache) removeElemLocked(elem *list.Element) {
+func (d *dataCache) removeElemLocked(elem *list.Element) int64 {
 	if elem == nil {
-		return
+		return 0
 	}
 	blk := elem.Value.(*cachedBlock)
 	d.lru.Remove(elem)
@@ -890,8 +903,6 @@ func (d *dataCache) removeElemLocked(elem *list.Element) {
 		}
 	}
 	sz := int64(blk.buf.Len())
-	blk.buf.Release()
-	blk.buf = nil
 	if cur := d.inoBytes[blk.key.ino] - sz; cur > 0 {
 		d.inoBytes[blk.key.ino] = cur
 	} else {
@@ -901,8 +912,25 @@ func (d *dataCache) removeElemLocked(elem *list.Element) {
 	if d.usedBytes < 0 {
 		d.usedBytes = 0
 	}
-	if d.cfg.Budget != nil {
-		d.cfg.Budget.Release(membudget.ClassReadCache, sz)
+	if blk.users != 0 {
+		d.detachedBytes += sz
+		return 0
+	}
+	return d.freeBlockLocked(blk)
+}
+
+func (d *dataCache) freeBlockLocked(blk *cachedBlock) int64 {
+	sz := int64(blk.buf.Len())
+	blk.buf.Release()
+	blk.buf = nil
+	d.cfg.Budget.Release(membudget.ClassReadCache, sz)
+	return sz
+}
+
+func (d *dataCache) dropUserLocked(blk *cachedBlock) {
+	blk.users--
+	if blk.users == 0 && blk.inoElem == nil {
+		d.detachedBytes -= d.freeBlockLocked(blk)
 	}
 }
 
@@ -1487,8 +1515,27 @@ func (c *FS) fetchBlock(ctx context.Context, ino uint64, blockIdx int64, recordP
 
 func (c *FS) fetchBlockUncached(ctx context.Context, ino uint64, blockIdx int64) (*blockBuf, error) {
 retry:
+	p := c.data.published
+	join := false
+	if p != nil && blockIdx == 0 {
+		_, join = c.publishedFirstBlock(ino)
+	}
 	c.data.inflightMu.Lock()
+	if p != nil && p.stopped {
+		c.data.inflightMu.Unlock()
+		return nil, inofs.ErrStale
+	}
 	key := c.data.currentInflightKeyLocked(ino, blockIdx)
+	if join {
+		if batch := p.flights[key]; batch != nil {
+			c.data.inflightMu.Unlock()
+			if err := batch.wait(ctx, ino); err != nil {
+				return nil, err
+			}
+			// Recheck L1 under ordinary singleflight ownership. Never retry a batch here.
+			goto retry
+		}
+	}
 	if existing, ok := c.data.inflight[key]; ok {
 		existing.remaining++
 		c.data.inflightMu.Unlock()
@@ -1496,7 +1543,7 @@ retry:
 		if errors.Is(err, inofs.ErrLocalCanceled) && ctx.Err() == nil {
 			goto retry
 		}
-		return buf, err
+		return c.deliverBlock(ctx, key, existing, buf, err)
 	}
 	flight := &inflightFetch{
 		done:      make(chan struct{}),
@@ -1512,9 +1559,31 @@ retry:
 		}
 	}()
 
-	resBuf, resErr := c.loadBlockForSingleflight(ctx, key)
+	if c.data.published != nil {
+		if file, ok := c.publishedFile(ino); ok {
+			flight.published = &file
+		}
+	}
+	resBuf, resErr := c.loadBlockForSingleflight(ctx, key, flight.published)
 	completed = true
-	return c.finishInflight(key, flight, resBuf, resErr)
+	buf, err := c.finishInflight(key, flight, resBuf, resErr)
+	return c.deliverBlock(ctx, key, flight, buf, err)
+}
+
+// A waiter may resume after finishInflight and an intervening revision change.
+func (c *FS) deliverBlock(ctx context.Context, key inflightKey, flight *inflightFetch, buf *blockBuf, err error) (*blockBuf, error) {
+	if err == nil && c.data.published != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if flight.published == nil || !c.currentPublished(*flight.published, key) {
+			err = inofs.ErrConflictRevision
+		}
+		if err != nil {
+			buf.Release()
+			return nil, err
+		}
+	}
+	return buf, err
 }
 
 func (c *FS) waitInflight(ctx context.Context, existing *inflightFetch) (*blockBuf, error) {
@@ -1568,7 +1637,9 @@ func (c *FS) finishInflight(key inflightKey, flight *inflightFetch, resBuf *bloc
 	return leaderBuf, resErr
 }
 
-func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*blockBuf, error) {
+var errPublishedPlanAdvanced = fmt.Errorf("published plan advanced: %w", inofs.ErrConflictRevision)
+
+func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey, file *inofs.PublishedRead) (*blockBuf, error) {
 	ino := key.ino
 	blockIdx := key.blockIdx
 
@@ -1576,7 +1647,12 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*bl
 	now := time.Now()
 	var knownRev int64
 	var knownSize int64
-	if attr, ok := c.meta.getAttr(ino, now); ok {
+	if c.data.published != nil {
+		if file == nil || !c.currentPublished(*file, key) {
+			return nil, inofs.ErrConflictRevision
+		}
+		knownRev, knownSize = file.Revision, file.Size
+	} else if attr, ok := c.meta.getAttr(ino, now); ok {
 		knownRev = attr.Revision
 		if !attr.Virtual {
 			knownSize = attr.Size
@@ -1615,6 +1691,21 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*bl
 		readBuf.Release()
 		return nil, err
 	}
+	if file != nil {
+		// A successful first plan can advance the snapshot even to an empty file.
+		// Reject the old range before testing its length or accepting EOF.
+		if !c.currentPublished(*file, key) {
+			readBuf.Release()
+			if live, ok := c.publishedFile(ino); ok && live.NodeID == file.NodeID && live.Revision > file.Revision {
+				return nil, errPublishedPlanAdvanced
+			}
+			return nil, inofs.ErrConflictRevision
+		}
+		if knownSize > blockOff && int64(n) != readLen {
+			readBuf.Release()
+			return nil, inofs.ErrConflictRevision
+		}
+	}
 	if n == 0 {
 		readBuf.Release()
 		return nil, nil
@@ -1630,12 +1721,14 @@ func (c *FS) loadBlockForSingleflight(ctx context.Context, key inflightKey) (*bl
 
 	rev := knownRev
 	size := knownSize
-	if attr, ok := c.meta.getAttr(ino, time.Now()); ok {
-		if attr.Revision > 0 {
-			rev = attr.Revision
-		}
-		if !attr.Virtual && attr.Size > 0 {
-			size = attr.Size
+	if file == nil {
+		if attr, ok := c.meta.getAttr(ino, time.Now()); ok {
+			if attr.Revision > 0 {
+				rev = attr.Revision
+			}
+			if !attr.Virtual && attr.Size > 0 {
+				size = attr.Size
+			}
 		}
 	}
 	c.data.putBufIfEpoch(ino, blockIdx, rev, size, resBuf, time.Now(), &c.cacheGen, startGen, key.inoGen, key.resetGen)
@@ -1832,23 +1925,41 @@ func (c *FS) maybeSpawnReadDirPrefetch(entries []inofs.DirEntry, startGen uint64
 	}
 
 	var inos []uint64
+	var files []inofs.PublishedRead
 	var totalBytes int64
 	for _, entry := range entries {
-		if len(inos) >= c.cfg.PrefetchMaxFiles {
+		if len(inos)+len(files) >= c.cfg.PrefetchMaxFiles {
 			break
 		}
 		if entry.Attr == nil || entry.Attr.Kind != inofs.KindRegular {
 			continue
 		}
 		sz := entry.Attr.Size
-		if sz <= 0 || sz > maxFile || c.data.hasBlock(entry.Ino, 0) {
+		if sz <= 0 || sz > maxFile {
+			continue
+		}
+		var file inofs.PublishedRead
+		if c.data.published != nil {
+			file, ok = c.publishedFile(entry.Ino)
+			if !ok || file.Size != sz || file.Revision != entry.Attr.Revision || c.hasPublished(file) {
+				continue
+			}
+		} else if c.data.hasBlock(entry.Ino, 0) {
 			continue
 		}
 		if c.cfg.PrefetchMaxBytes > 0 && totalBytes+sz > c.cfg.PrefetchMaxBytes {
 			break
 		}
 		totalBytes += sz
-		inos = append(inos, entry.Ino)
+		if c.data.published != nil {
+			files = append(files, file)
+		} else {
+			inos = append(inos, entry.Ino)
+		}
+	}
+	if len(files) > 0 {
+		_, _, _ = c.startPublished(inofs.PublishedRead{}, files, startGen, nil)
+		return
 	}
 	if len(inos) == 0 {
 		return

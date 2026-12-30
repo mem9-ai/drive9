@@ -131,6 +131,7 @@ func (c *FS) noteLookupMiss(parentIno uint64, name string) {
 		if ctx.Err() != nil || c.meta.hasFreshDir(parentIno, time.Now()) {
 			return
 		}
+		gen := c.cacheGen.Load()
 		fence := c.meta.dirPrefetchSnapshot(parentIno)
 		parentSeq, parentBusy := c.snapshotDirParentGen()
 		startRenameSeq, affectingBefore := c.snapshotDirRenameFor(parentIno)
@@ -143,7 +144,7 @@ func (c *FS) noteLookupMiss(parentIno uint64, name string) {
 		if overlapped, _ := c.checkDirRenameOverlap(parentIno, startRenameSeq, affectingBefore); overlapped {
 			return
 		}
-		revAdvanced, installed := c.meta.putDirIfUnchanged(parentIno, entries, fence, time.Now())
+		revAdvanced, installed := c.meta.putDirIfUnchanged(parentIno, entries, fence, time.Now(), true)
 		if !installed {
 			return
 		}
@@ -151,6 +152,7 @@ func (c *FS) noteLookupMiss(parentIno uint64, name string) {
 		for _, changedIno := range revAdvanced {
 			c.data.invalidateInode(changedIno)
 		}
+		c.rememberPublished(entries, gen)
 	})
 	if !spawned {
 		c.dirPrefetch.abortSchedule(parentIno, name, prevNext)

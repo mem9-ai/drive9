@@ -78,6 +78,7 @@ type publishedKernelMock struct {
 	mu                sync.Mutex
 	published         map[string]*publishedKernelTree
 	publishedReads    atomic.Int32
+	publishedBatches  []client.V2MetaBatchReadRequest
 	expirePlans       atomic.Bool
 	publishedCaps     atomic.Int32
 	publishedGetAttrs atomic.Int32
@@ -391,6 +392,9 @@ func (m *publishedKernelMock) handlePublished(w http.ResponseWriter, r *http.Req
 			writePublishedKernelErr(w, http.StatusBadRequest, client.V2MetaErrCodeInvalidArgument, 22, driveID, false)
 			return
 		}
+		m.mu.Lock()
+		m.publishedBatches = append(m.publishedBatches, req)
+		m.mu.Unlock()
 		items := make([]client.V2MetaBatchItem, len(req.NodeIDs))
 		for i, id := range req.NodeIDs {
 			n := tree.nodes[id]
@@ -591,8 +595,124 @@ func assertKernelReadOnly(t *testing.T, err error) {
 	}
 }
 
+// Use fresh stacks for Router and kernel reads so neither can seed the other.
+func testPublishedDemandKernel(t *testing.T, kernel bool) {
+	t.Helper()
+	s := newPublishedKernelStack(t, func(_ string, c *MountConfig) {
+		c.ReadDirPrefetch = false
+		c.PrefetchMaxFiles = 32
+		c.PrefetchMaxFileBytes = 50000
+		c.PrefetchMaxBytes = 1 << 20
+		c.CacheSize = 4 << 20
+		c.MemoryBudget = 32 << 20
+	})
+	tree := newPublishedKernelTree()
+	name := func(i int) string { return fmt.Sprintf("n%03d", i) }
+	payload := func(i int) string { return strings.Repeat(name(i)+"----", 128) }
+	for i := 1; i <= 96; i++ {
+		tree.addFile("root", name(i), name(i), payload(i))
+	}
+	s.mock.mu.Lock()
+	s.mock.published["drive_a"] = tree
+	s.mock.mu.Unlock()
+	if err := s.requestBind("/bundle", "drive_a"); err != nil {
+		t.Fatal(err)
+	}
+	r := s.raw.currentTarget().fs.(*v2RuntimeFS).publishedFS
+	target := r.ActiveTarget()
+	ctx := t.Context()
+	dir := filepath.Join(s.mp, "bundle")
+	var entries []inofs.DirEntry
+	if kernel {
+		files, err := os.ReadDir(dir)
+		if err != nil || len(files) != 96 {
+			t.Fatal("kernel listing", len(files), err)
+		}
+		for i, f := range files {
+			if f.Name() != name(i+1) {
+				t.Fatalf("entry %d: %q", i, f.Name())
+			}
+		}
+	} else {
+		root, err := r.Lookup(ctx, inofs.RootIno, "bundle")
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err = r.ReadDir(ctx, root.Ino)
+		if err != nil || len(entries) != 96 {
+			t.Fatal("router listing", len(entries), err)
+		}
+	}
+	check := func(phase string, want int) {
+		t.Helper()
+		s.mock.mu.Lock()
+		defer s.mock.mu.Unlock()
+		if got := len(s.mock.publishedBatches); got != want || s.mock.publishedReads.Load() != 0 {
+			t.Errorf("%s: batches=%d want=%d read-plan=%d", phase, got, want, s.mock.publishedReads.Load())
+		}
+	}
+	check("list", 0)
+	for i := 1; i <= 96; i++ {
+		want := (i + 31) / 32
+		buf := make([]byte, 1024)
+		var n int
+		var err error
+		if kernel {
+			f, openErr := os.Open(filepath.Join(dir, name(i)))
+			if openErr != nil {
+				t.Fatal(openErr)
+			}
+			check("kernel open", want)
+			n, err = f.ReadAt(buf, 0)
+			check("kernel read", want)
+			if closeErr := f.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+		} else {
+			f, openErr := r.Open(ctx, entries[i-1].Ino, 0)
+			if openErr != nil {
+				t.Fatal(openErr)
+			}
+			check("router open", want)
+			n, err = f.ReadAt(ctx, 0, buf)
+			check("router read", want)
+			if closeErr := f.Release(ctx); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+		}
+		if err != nil || n != len(buf) || string(buf) != payload(i) {
+			t.Fatalf("file %d n=%d err=%v", i, n, err)
+		}
+		check("close", want)
+		if i == 1 {
+			if err := s.requestBind("/bundle", "drive_a"); err != nil {
+				t.Fatal(err)
+			}
+			if target == nil || r.ActiveTarget() != target {
+				t.Fatal("idempotent bind replaced target")
+			}
+			check("idempotent bind", 1)
+		}
+	}
+	s.mock.mu.Lock()
+	defer s.mock.mu.Unlock()
+	for i, req := range s.mock.publishedBatches {
+		if req.View != (client.V2MetaView{Kind: client.V2MetaViewPublished, DriveID: "drive_a"}) || len(req.NodeIDs) != 32 {
+			t.Fatalf("batch %d: %+v", i, req)
+		}
+		for j, id := range req.NodeIDs {
+			if id != name(32*i+j+1) {
+				t.Fatalf("batch %d member %d: %s", i, j, id)
+			}
+		}
+	}
+}
+
 func TestInodePublishedFSBindKernel(t *testing.T) {
 	requirePublishedKernelFuse(t)
+
+	t.Run("demand through router", func(t *testing.T) { testPublishedDemandKernel(t, false) })
+	t.Run("demand through kernel", func(t *testing.T) { testPublishedDemandKernel(t, true) })
 
 	t.Run("exchange keeps outside inode writable", func(t *testing.T) {
 		stack := newPublishedKernelStack(t, nil)
@@ -1170,7 +1290,7 @@ func TestInodePublishedFSBindKernel(t *testing.T) {
 		if err := os.WriteFile(localFile, []byte("local-only"), 0o644); err != nil {
 			t.Fatalf("write local-only file: %v", err)
 		}
-		if err := stack.requestBind("/deps/go", "drive_a"); err != nil {
+		if err := stack.bindEventually("/deps/go", "drive_a"); err != nil {
 			t.Fatalf("bind coding-agent mount: %v", err)
 		}
 		assertKernelFile(t, filepath.Join(stack.mp, "deps/go/tool.txt"), "published-A")

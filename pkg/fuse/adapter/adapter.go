@@ -12,8 +12,10 @@ import (
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 	"go.uber.org/zap"
 
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/perf"
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/published"
 )
 
 /* Zero-Allocation FUSE Cancel Context */
@@ -69,6 +71,9 @@ type openDirStream struct {
 	ino          uint64
 	entries      []inofs.DirEntry // starts with ".", ".."
 	nextCursor   string
+	cursors      map[string]bool
+	names        map[string]bool
+	cursorErr    error
 	exhausted    bool
 	streaming    bool
 	hasRead      bool
@@ -1125,6 +1130,7 @@ func (a *Adapter) rewindDirStreamLocked(ctx context.Context, stream *openDirStre
 	}
 	stream.entries = entries
 	stream.nextCursor = nextCursor
+	stream.cursors, stream.names, stream.cursorErr = nil, nil, nil
 	stream.exhausted = exhausted
 	stream.streaming = streaming
 	stream.snapGen = snapGen
@@ -1142,12 +1148,39 @@ func (a *Adapter) ensureDirIndexLocked(ctx context.Context, stream *openDirStrea
 			break
 		}
 		prevCursor := stream.nextCursor
-		page, err := ds.ReadDirPage(ctx, stream.ino, prevCursor, a.cfg.DirPageSize)
+		var page inofs.DirPage
+		var err error
+		if router, ok := ds.(*published.Router); ok && inofs.IsPublishedIno(stream.ino) {
+			if stream.cursorErr != nil {
+				return false, stream.cursorErr
+			}
+			if stream.cursors == nil {
+				stream.cursors = make(map[string]bool)
+				stream.names = make(map[string]bool, len(stream.entries))
+				for _, entry := range stream.entries {
+					stream.names[entry.Name] = true
+				}
+			}
+			stream.cursors[prevCursor] = true
+			page, err = router.ReadDirPageInStream(ctx, stream.ino, prevCursor, a.cfg.DirPageSize, stream.cursors, stream.names)
+			var protocol *client.PublishedError
+			if errors.As(err, &protocol) && protocol.Kind == client.PublishedErrorProtocol {
+				// A partial reply can mask this error until the next read.
+				stream.cursorErr = err
+			}
+		} else {
+			page, err = ds.ReadDirPage(ctx, stream.ino, prevCursor, a.cfg.DirPageSize)
+		}
 		if err != nil {
 			return false, err
 		}
 		if stream.entriesFresh && !a.dirMutUnchanged(stream.ino, stream.snapGen, stream.snapReset) {
 			stream.entriesFresh = false
+		}
+		if stream.names != nil {
+			for _, entry := range page.Entries {
+				stream.names[entry.Name] = true
+			}
 		}
 		stream.entries = append(stream.entries, page.Entries...)
 		stream.nextCursor = page.NextCursor
