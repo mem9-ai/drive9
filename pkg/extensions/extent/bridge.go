@@ -201,6 +201,7 @@ type pendingWrite struct {
 
 type reservedExtentCreate struct {
 	created    client.CreateFileResult
+	baseSize   int64
 	sentSize   int64
 	sentDigest [sha256.Size]byte
 	sentSparse bool

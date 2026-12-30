@@ -1386,8 +1386,14 @@ func copyContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, erro
 	}
 }
 
-func (r reservedExtentCreate) matchesEmpty(st *client.StatResult) bool {
-	return st.ResourceID == r.created.ResourceID && st.Revision == r.created.Revision && st.Size == 0
+func (r reservedExtentCreate) matchesBase(st *client.StatResult) bool {
+	return st.ResourceID == r.created.ResourceID && st.Revision == r.created.Revision && st.Size == r.baseSize
+}
+
+func (r reservedExtentCreate) advance(rev, size int64) reservedExtentCreate {
+	next := r.created
+	next.Revision = rev
+	return reservedExtentCreate{created: next, baseSize: size}
 }
 
 func (b *Bridge) hashStagedImage(ctx context.Context, path string, pending []pendingWrite, size int64) ([sha256.Size]byte, error) {
@@ -1407,8 +1413,8 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 	if firstPatch {
 		expRes = reserved.created.ResourceID
 	}
-	if firstPatch && !reserved.matchesEmpty(base) {
-		after, err := b.verifyReservedPatch(ctx, ino, path, reserved, base)
+	if firstPatch && !reserved.matchesBase(base) {
+		after, next, err := b.verifyReservedPatch(ctx, ino, path, reserved, base)
 		if err != nil {
 			return 0, err
 		}
@@ -1436,10 +1442,13 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 				}
 			}
 		}
-		base, firstPatch = after, false
+		base, reserved = after, next
 		if err := b.applyTruncateFloor(ctx, ino, path, base, size); err != nil {
 			return 0, err
 		}
+		b.mu.Lock()
+		reserved = b.reservedCreate[ino]
+		b.mu.Unlock()
 	}
 	blocks, err := b.assemblePatchBlocks(ctx, path, pending)
 	if err != nil {
@@ -1468,11 +1477,12 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 	err = b.client().CommitExtentPatchExpectedResource(pctx, path, size, blocks, base.Revision, expRes)
 	if err == nil {
 		b.recordLandedRevisionWithSize(ino, landedRev, size)
+		if firstPatch && landedRev > 0 {
+			b.mu.Lock()
+			b.reservedCreate[ino] = reserved.advance(landedRev, size)
+			b.mu.Unlock()
+		}
 		return landedRev, nil
-	}
-	if !firstPatch && expRes != "" && b.isLayoutPending(ino) {
-		// Never rebase a reserved create's follow-up PATCH onto a newer HEAD.
-		return 0, err
 	}
 	if errors.Is(err, client.ErrResourceMismatch) {
 		if !firstPatch {
@@ -1487,15 +1497,15 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 		}
 		return 0, err
 	}
-	// The first PATCH may only replace our empty reservation. Never
-	// rebase it onto an intervening edit, even on the same inode.
+	// A reserved create's PATCHes may only advance our verified base.
+	// Never rebase onto an intervening edit, even on the same inode.
 	if firstPatch {
-		if reserved.matchesEmpty(st) {
+		if reserved.matchesBase(st) {
 			return 0, err
 		}
-		after, err := b.verifyReservedPatch(ctx, ino, path, reserved, st)
-		if err != nil {
-			return 0, err
+		after, _, verr := b.verifyReservedPatch(ctx, ino, path, reserved, st)
+		if verr != nil {
+			return 0, verr
 		}
 		return after.Revision, nil
 	}
@@ -1521,19 +1531,19 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 
 // A lost PATCH reply is only recoverable if the same inode holds the
 // entire attempted image, including holes, throughout the read-back.
-func (b *Bridge) verifyReservedPatch(ctx context.Context, ino meta.Ino, path string, reserved reservedExtentCreate, st *client.StatResult) (*client.StatResult, error) {
+func (b *Bridge) verifyReservedPatch(ctx context.Context, ino meta.Ino, path string, reserved reservedExtentCreate, st *client.StatResult) (*client.StatResult, reservedExtentCreate, error) {
 	if st.ResourceID != reserved.created.ResourceID {
-		return nil, client.ErrResourceMismatch
+		return nil, reservedExtentCreate{}, client.ErrResourceMismatch
 	}
 	if !reserved.sentValid || st.Revision <= reserved.created.Revision || st.Size != reserved.sentSize {
-		return nil, client.ErrConflict
+		return nil, reservedExtentCreate{}, client.ErrConflict
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, reservedExtentCreate{}, err
 	}
 	rc, err := b.client().ReadStream(ctx, path)
 	if err != nil {
-		return nil, err
+		return nil, reservedExtentCreate{}, err
 	}
 	var n int64
 	if reserved.sentSparse {
@@ -1547,32 +1557,32 @@ func (b *Bridge) verifyReservedPatch(ctx context.Context, ino meta.Ino, path str
 	}
 	_ = rc.Close()
 	if err != nil {
-		return nil, err
+		return nil, reservedExtentCreate{}, err
 	}
 	if n != reserved.sentSize {
-		return nil, client.ErrConflict
+		return nil, reservedExtentCreate{}, client.ErrConflict
 	}
 	after, err := b.client().StatCtx(ctx, path)
 	if client.IsNotFound(err) {
-		return nil, client.ErrResourceMismatch
+		return nil, reservedExtentCreate{}, client.ErrResourceMismatch
 	}
 	if err != nil {
-		return nil, err
+		return nil, reservedExtentCreate{}, err
 	}
 	if after.ResourceID != reserved.created.ResourceID {
-		return nil, client.ErrResourceMismatch
+		return nil, reservedExtentCreate{}, client.ErrResourceMismatch
 	}
 	if after.Revision != st.Revision || after.Size != reserved.sentSize {
-		return nil, client.ErrConflict
+		return nil, reservedExtentCreate{}, client.ErrConflict
 	}
 	b.recordLandedRevisionWithSize(ino, st.Revision, st.Size)
-	// Bind every follow-up retry (conflict, transient error, or cancel)
-	// to the verified revision before dropping the reservation.
-	b.setVerifyBase(ino, st.Revision, reserved.created.ResourceID)
+	// Advance the reservation to the verified revision so follow-up PATCHes
+	// remain fenced and can reconcile their own lost replies.
+	next := reserved.advance(st.Revision, st.Size)
 	b.mu.Lock()
-	delete(b.reservedCreate, ino)
+	b.reservedCreate[ino] = next
 	b.mu.Unlock()
-	return after, nil
+	return after, next, nil
 }
 
 func (b *Bridge) applyTruncateFloor(ctx context.Context, ino meta.Ino, path string, st *client.StatResult, size int64) error {
@@ -1599,6 +1609,9 @@ func (b *Bridge) applyTruncateFloor(ctx context.Context, ino meta.Ino, path stri
 		b.setVerifyBase(ino, nextRev, v.resID)
 	}
 	b.mu.Lock()
+	if res, ok := b.reservedCreate[ino]; ok {
+		b.reservedCreate[ino] = res.advance(nextRev, truncLow)
+	}
 	if cur, ok := b.truncs[ino]; ok && cur == truncLow {
 		b.truncs[ino] = size
 	}
@@ -1961,6 +1974,7 @@ func (b *Bridge) flushTruncateOnly(ctx context.Context, ino meta.Ino, size int64
 	// A recovery constraint applies to metadata-only publication too: a
 	// replacement at the saved path must never be truncated with the
 	// staged object's size.
+	remoteRev := st.Revision
 	v, bounded := b.peekVerifyBase(ino)
 	if bounded {
 		if st.ResourceID != v.resID {
@@ -2004,7 +2018,7 @@ func (b *Bridge) flushTruncateOnly(ctx context.Context, ino meta.Ino, size int64
 	if err := b.applyTruncateFloor(ctx, ino, path, st, size); err != nil {
 		return err
 	}
-	if st.Size == size {
+	if st.Size == size && (!bounded || remoteRev == v.rev) {
 		if bounded || b.isFreshCreate(ino) {
 			b.finishSparseCreate(ino, size, snapTruncSeq)
 			return nil

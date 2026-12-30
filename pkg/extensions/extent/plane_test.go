@@ -4434,10 +4434,12 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 		{"landed", padded, padded, 2, 1, nil},
 		{"sparse", sparse, sparse, 2, 1, nil},
 		{"appended-after-lost-patch", "data", "datamore", 3, 2, nil},
+		{"followup-lost-patch", "data", "datamore", 3, 2, nil},
 		{"shrink-then-grow", padded, "\x00da\x00\x00\x00", 4, 3, nil},
 		{"truncate-zero-then-regrow", "data", "\x00\x00\x00\x00", 4, 3, nil},
-		{"edit-after-verification", "data", "edit", 3, 3, client.ErrConflict},
-		{"transient-after-verification", "data", "edit", 3, 2, client.ErrConflict},
+		{"same-size-edit-after-floor", "data", "xxxx", 4, 2, client.ErrConflict},
+		{"edit-after-verification", "data", "edit", 3, 2, client.ErrConflict},
+		{"transient-after-verification", "data", "edit", 3, 1, client.ErrConflict},
 		{"replacement-during-read", padded, padded, 2, 1, client.ErrResourceMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4470,14 +4472,14 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			}
 			f.mu.Unlock()
 			switch tc.name {
-			case "appended-after-lost-patch", "edit-after-verification", "transient-after-verification":
+			case "appended-after-lost-patch", "followup-lost-patch", "edit-after-verification", "transient-after-verification":
 				sum := sha256Hex([]byte("more"))
 				b.StageBlockForTest(sum, []byte("more"))
 				b.AddPendingForTest(ino, 0, 4, sum, 4, 8)
 			case "shrink-then-grow":
 				b.recordTruncate(ino, 3)
 				b.recordTruncate(ino, 6)
-			case "truncate-zero-then-regrow":
+			case "truncate-zero-then-regrow", "same-size-edit-after-floor":
 				b.recordTruncate(ino, 0)
 				b.recordTruncate(ino, 4)
 			}
@@ -4485,6 +4487,18 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			onRead := func(string, string, context.Context) {
 				read.Store(true)
 				switch tc.name {
+				case "followup-lost-patch":
+					f.mu.Lock()
+					if f.createRev == 2 {
+						f.losePatchReply = true
+						f.afterComplete = func(string) { f.statFail["/tmp"] = true }
+					}
+					f.mu.Unlock()
+				case "same-size-edit-after-floor":
+					f.setAfterComplete(func(string) {
+						f.afterComplete = nil
+						f.failStatus.Store(http.StatusServiceUnavailable)
+					})
 				case "edit-after-verification":
 					f.setAfterHead(func(path string) {
 						f.afterHead = nil
@@ -4503,7 +4517,29 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			}
 			f.onGetObj.Store(&onRead)
 			err := b.FlushFile(ctx, ino)
-			if tc.name == "transient-after-verification" {
+			switch tc.name {
+			case "followup-lost-patch":
+				if err == nil || !read.Load() || !b.HasUncommitted(ino) {
+					t.Fatalf("lost follow-up PATCH reply = %v, read = %t, uncommitted = %t", err, read.Load(), b.HasUncommitted(ino))
+				}
+				f.mu.Lock()
+				delete(f.statFail, "/tmp")
+				f.losePatchReply, f.afterComplete = false, nil
+				f.mu.Unlock()
+				read.Store(false)
+				err = b.FlushFile(ctx, ino)
+			case "same-size-edit-after-floor":
+				if err == nil || !read.Load() || !b.HasUncommitted(ino) {
+					t.Fatalf("transient regrow = %v, read = %t, uncommitted = %t", err, read.Load(), b.HasUncommitted(ino))
+				}
+				f.failStatus.Store(0)
+				f.mu.Lock()
+				f.createRev, f.extent["/tmp"] = 4, "xxxx"
+				f.blocks[sha256Hex([]byte("xxxx"))] = []byte("xxxx")
+				f.mu.Unlock()
+				read.Store(false)
+				err = b.FlushFile(ctx, ino)
+			case "transient-after-verification":
 				if err == nil || !read.Load() || !b.HasUncommitted(ino) {
 					t.Fatalf("transient follow-up = %v, read = %t, uncommitted = %t", err, read.Load(), b.HasUncommitted(ino))
 				}

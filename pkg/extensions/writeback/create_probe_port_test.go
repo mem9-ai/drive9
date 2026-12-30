@@ -4963,8 +4963,8 @@ func TestCloseSyncLegacyCreateWithoutResourceID(t *testing.T) {
 	}{
 		{"size=0", "", false, false, nil, 0, nil},
 		{"size=7", "private", false, false, nil, 0, nil},
-		{"missing-mode-empty-replacement", "private", true, true, nil, 0o644, client.ErrConflict},
-		{"missing-mode-nonempty", "private", true, true, []byte("foreign"), 0o644, client.ErrConflict},
+		{"missing-mode-empty-replacement", "private", true, true, nil, 0o644, client.ErrResourceMismatch},
+		{"missing-mode-nonempty", "private", true, true, []byte("foreign"), 0o644, client.ErrResourceMismatch},
 		{"same-mode-empty-replacement", "private", true, false, nil, 0o600, client.ErrResourceMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -5055,14 +5055,15 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 		{"replacement", client.ErrResourceMismatch, 1},
 		{"missing-id", client.ErrResourceMismatch, 1},
 		{"replacement-during-read", client.ErrResourceMismatch, 1},
-		{"legacy-same-bytes-replacement", client.ErrConflict, 1},
+		{"legacy-same-bytes-replacement", client.ErrResourceMismatch, 1},
+		{"legacy-same-mode-same-bytes-replacement", client.ErrResourceMismatch, 1},
 		{"same-size-edit", client.ErrConflict, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
 			var n testbackend.Node
 			reservedID := "original"
-			if tc.name == "legacy-same-bytes-replacement" {
+			if strings.HasPrefix(tc.name, "legacy-") {
 				reservedID = ""
 			}
 			rec := &methodRecorder{}
@@ -5140,6 +5141,8 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 				n.Data = []byte("foreign")
 			case "legacy-same-bytes-replacement":
 				n = testbackend.Node{Rev: 2, Mode: 0o644, Data: []byte(data)}
+			case "legacy-same-mode-same-bytes-replacement":
+				n = testbackend.Node{Rev: 2, ResourceID: "replacement", Mode: 0o600, Data: []byte(data)}
 			}
 			mu.Unlock()
 

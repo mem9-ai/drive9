@@ -11630,10 +11630,15 @@ func (h *bufferingHandle) commitReaderOptHook(
 		return verifySelfLanding(ctx, w.opts.Client, rp, size, streamSum, create.created.Revision, create.created.ResourceID, &create.mode)
 	}
 	if create != nil && create.created.Revision > 0 && create.created.ModeApplied(remoteChmodMode(create.mode)) {
+		if create.created.ResourceID == "" {
+			// Without a reserved inode identity, a replacement carrying the
+			// same mode and bytes cannot be distinguished from our lost reply.
+			return 0, client.ErrResourceMismatch
+		}
 		// If the buffer changed after a lost PUT reply (including a truncate
 		// to zero), only the attempted image on the reserved inode can
 		// establish a new conditional base.
-		if resID := create.created.ResourceID; resID != "" && create.sentValid && (size != create.sentSize || streamSum != create.sentSum) {
+		if resID := create.created.ResourceID; create.sentValid && (size != create.sentSize || streamSum != create.sentSum) {
 			rev, err := verifySelfLanding(ctx, w.opts.Client, rp, create.sentSize, create.sentSum, create.created.Revision, resID, &create.mode)
 			if err != nil {
 				return 0, err
