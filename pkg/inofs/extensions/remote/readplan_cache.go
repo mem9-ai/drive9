@@ -34,6 +34,7 @@ type readPlanInflightKey struct {
 }
 
 type cachedReadPlan struct {
+	nodeID        string
 	key           readPlanKey
 	chunkStart    int64
 	chunkEnd      int64
@@ -136,6 +137,7 @@ func buildCachedReadPlan(
 	}
 	extents := sortExtentsIfNeeded(plan.Extents)
 	return &cachedReadPlan{
+		nodeID:        plan.Attr.NodeID,
 		key:           key,
 		chunkStart:    chunkStart,
 		chunkEnd:      chunkEnd,
@@ -332,6 +334,15 @@ func (c *readPlanCache) put(entry *cachedReadPlan, expectedGlobalGen, expectedIn
 			break
 		}
 		c.removeElemLocked(back)
+	}
+}
+
+func (c *readPlanCache) discard(entry *cachedReadPlan) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// An invalidated fetch can finish after its replacement is already cached.
+	if entry.elem != nil && c.entries[entry.key] == entry.elem {
+		c.removeElemLocked(entry.elem)
 	}
 }
 

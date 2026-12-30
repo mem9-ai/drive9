@@ -4,6 +4,7 @@
 package cache
 
 import (
+	"context"
 	"math"
 	"strings"
 	"time"
@@ -95,6 +96,10 @@ type Config struct {
 	ReadaheadMaxBytes        int64
 	Exclusive                bool
 	Events                   inofs.EventSource
+	PublishedSnapshot        func(uint64) (string, inofs.Attr, bool)
+	PublishedBatchRead       func(context.Context, []inofs.PublishedRead, bool, func([]inofs.PublishedResult)) error
+	DemandSlots              chan struct{}
+	PreparePublishedPage     func(context.Context, uint64, string, int) (inofs.DirPage, inofs.PublishedPageAction, error)
 	Budget                   *membudget.Budget
 	Perf                     PerfRecorder
 	Logger                   *zap.Logger

@@ -1356,14 +1356,14 @@ func TestCacheStrictCASWriteInvalidatesInsteadOfPolluting(t *testing.T) {
 	}
 
 	cfs := New(backend, Config{
-		BlockSize:       4096,
-		MaxDataBytes:    1 << 20,
+		BlockSize:          4096,
+		MaxDataBytes:       1 << 20,
 		DiskCacheDir:       t.TempDir(),
 		DiskCacheMaxBytes:  1 << 20,
 		DiskCacheFreeRatio: -1,
-		ReadaheadBlocks: -1,
-		AttrTTL:         time.Minute,
-		EntryTTL:        time.Minute,
+		ReadaheadBlocks:    -1,
+		AttrTTL:            time.Minute,
+		EntryTTL:           time.Minute,
 	})
 	t.Cleanup(func() { _ = cfs.Stop(ctx) })
 
@@ -1699,5 +1699,187 @@ func BenchmarkCacheWriteThroughPatch4K(b *testing.B) {
 		if _, err := cfs.ReadAt(ctx, attr.Ino, off, dst); err != nil {
 			b.Fatalf("ReadAt: %v", err)
 		}
+	}
+}
+
+func TestPublishedPageAdmissionFence(t *testing.T) {
+	var accepted atomic.Int32
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	backend := newFullCountingFS()
+	c := New(backend, Config{Exclusive: true, PreparePublishedPage: func(ctx context.Context, _ uint64, cursor string, limit int) (inofs.DirPage, inofs.PublishedPageAction, error) {
+		if cursor == "cancel" {
+			cancel()
+		}
+		return inofs.DirPage{NextCursor: ""}, func(commit bool, aliases map[string]inofs.Attr) (inofs.DirPage, error) {
+			accepted.Add(1)
+			return inofs.DirPage{Entries: []inofs.DirEntry{{Name: "x", Ino: 2, Attr: &inofs.Attr{Ino: 2, Kind: inofs.KindRegular, Size: 1, Revision: 1}}}}, nil
+		}, nil
+	}})
+	defer func() { _ = c.Stop(context.Background()) }()
+	if _, err := c.ReadDirPage(ctx, 1, "cancel", 1); !errors.Is(err, context.Canceled) {
+		t.Fatal("page accepted after cancel", err)
+	}
+	_, accept, err := c.PreparePublishedPage(t.Context(), 1, "", 1)
+	if err != nil || accept == nil || accepted.Load() != 0 {
+		t.Fatalf("early admission: %v, calls=%d", err, accepted.Load())
+	}
+	c.cacheGen.Add(1)
+	for range 2 {
+		if page, err := accept(true, nil); err != nil || len(page.Entries) != 1 {
+			t.Fatal("missing page")
+		}
+	}
+	c.bgWG.Wait()
+	if accepted.Load() != 1 || c.meta.hasFreshDir(1, time.Now()) || backend.batchReads.Load() != 0 {
+		t.Fatal("stale page installed or repeated admission")
+	}
+	if _, state := c.meta.getDentry(1, "x", time.Now()); state != lookupMiss {
+		t.Fatal("stale dentry")
+	}
+}
+
+func TestPublishedPageDeliveryAfterOrderEviction(t *testing.T) {
+	for _, tier := range []string{"directory", "attribute"} {
+		t.Run(tier, func(t *testing.T) {
+			off := false
+			c := New(newFullCountingFS(), Config{PrefetchOnReadDir: &off, Exclusive: true, PreparePublishedPage: func(context.Context, uint64, string, int) (inofs.DirPage, inofs.PublishedPageAction, error) {
+				return inofs.DirPage{NextCursor: "tail"}, func(commit bool, aliases map[string]inofs.Attr) (inofs.DirPage, error) {
+					return inofs.DirPage{Entries: []inofs.DirEntry{{Name: "x", Ino: 2, Attr: &inofs.Attr{Ino: 2, Revision: 2, Mode: 0644, Kind: inofs.KindRegular}}}}, nil
+				}, nil
+			}})
+			defer func() { _ = c.Stop(context.Background()) }()
+			_, accept, err := c.PreparePublishedPage(t.Context(), 1, "", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p, err := accept(true, nil); err != nil || len(p.Entries) != 1 {
+				t.Fatal("first acceptance", err)
+			}
+			m := c.meta
+			m.mu.Lock()
+			for n := uint64(3); n < maxTrackedAttrMutSeq+maxTrackedDirMutGens+4; n++ {
+				m.nextGen++
+				if tier == "directory" {
+					m.bumpDirMutGenLocked(n)
+				} else {
+					m.bumpInoAttrMutLocked(n)
+				}
+			}
+			m.mu.Unlock()
+			if p, err := accept(true, nil); !errors.Is(err, inofs.ErrAgain) || len(p.Entries) != 0 {
+				t.Fatalf("lost observation fence: page=%+v err=%v", p, err)
+			}
+		})
+	}
+}
+
+func TestPublishedPageAdvancesRevisionBeforeAttrEviction(t *testing.T) {
+	ctx := t.Context()
+	b := newFullCountingFS()
+	a, f, err := b.mem.Create(ctx, 1, "a", 0644, uint32(os.O_CREATE|os.O_RDWR))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(ctx, 0, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a.Size = 3
+	a.Revision = 2
+	fresh := a
+	fresh.Revision = 7
+	off := false
+	c := New(b, Config{Exclusive: true, PrefetchOnReadDir: &off, MaxAttrEntries: 1, PreparePublishedPage: func(context.Context, uint64, string, int) (inofs.DirPage, inofs.PublishedPageAction, error) {
+		return inofs.DirPage{NextCursor: "tail"}, func(commit bool, aliases map[string]inofs.Attr) (inofs.DirPage, error) {
+			return inofs.DirPage{Entries: []inofs.DirEntry{
+				{Name: "z", Ino: 50, Attr: &inofs.Attr{Ino: 50, Kind: inofs.KindRegular, Revision: 2}},
+				{Name: "a", Ino: a.Ino, Attr: &fresh},
+				{Name: "y", Ino: 51, Attr: &inofs.Attr{Ino: 51, Kind: inofs.KindRegular, Revision: 2}},
+			}}, nil
+		}, nil
+	}})
+	defer func() { _ = c.Stop(context.Background()) }()
+	c.putAttrIfNewer(a, time.Now())
+	c.data.put(a.Ino, 0, 2, 3, []byte("old"), time.Now())
+	before, _ := c.data.readEpoch(a.Ino)
+	if _, err := c.ReadDirPage(ctx, 1, "", 128); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.meta.getAttr(a.Ino, time.Now()); ok {
+		t.Fatal("a was not evicted")
+	}
+	if after, _ := c.data.readEpoch(a.Ino); after == before {
+		t.Error("revision advance did not fence earlier reads")
+	}
+	buf := make([]byte, 3)
+	if n, err := c.ReadAt(ctx, a.Ino, 0, buf); err != nil || n != 3 || string(buf) != "new" || b.readAts.Load() != 1 {
+		t.Fatalf("read %d %q %v calls=%d", n, buf, err, b.readAts.Load())
+	}
+}
+
+func TestPublishedPageHardlinksUseOneAttributeSlot(t *testing.T) {
+	off := false
+	c := New(newFullCountingFS(), Config{Exclusive: true, PrefetchOnReadDir: &off, PreparePublishedPage: func(_ context.Context, _ uint64, cursor string, _ int) (inofs.DirPage, inofs.PublishedPageAction, error) {
+		return inofs.DirPage{NextCursor: "next"}, func(commit bool, aliases map[string]inofs.Attr) (inofs.DirPage, error) {
+			a := inofs.Attr{Ino: 2, Kind: inofs.KindRegular, Revision: 2, Mode: 0644}
+			if cursor == "new" {
+				a.Ino = 3
+				return inofs.DirPage{Entries: []inofs.DirEntry{{Name: "b", Ino: 3, Attr: &a}}}, nil
+			}
+			return inofs.DirPage{Entries: []inofs.DirEntry{{Name: "x", Ino: 2, Attr: &a}, {Name: "y", Ino: 2, Attr: &a}}}, nil
+		}, nil
+	}})
+	defer func() { _ = c.Stop(context.Background()) }()
+	for i := range maxTrackedAttrMutSeq - 2 {
+		c.meta.inoAttrMutSeq[uint64(10+i)] = 0
+	}
+	_, accept, err := c.PreparePublishedPage(t.Context(), 1, "old", 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ReadDirPage(t.Context(), 1, "new", 128); err != nil {
+		t.Fatal(err)
+	}
+	page, err := accept(true, nil)
+	if err != nil || len(page.Entries) != 2 {
+		t.Fatalf("hardlinks rejected: %+v %v", page, err)
+	}
+	for _, name := range []string{"x", "y"} {
+		if ino, status := c.meta.getDentry(1, name, time.Now()); status != lookupHitPositive || ino != 2 {
+			t.Fatalf("missing %s→2", name)
+		}
+	}
+	if len(c.meta.inoAttrMutSeq) > maxTrackedAttrMutSeq {
+		t.Fatal("exceeded metadata bound")
+	}
+	if len(c.meta.attrMap) != 2 || c.meta.attrMap[2] == nil || c.meta.attrMap[3] == nil {
+		t.Fatal("two names for inode 2 must share one attr slot alongside inode 3")
+	}
+}
+
+func TestPublishedUnrelatedDirectoriesAtMetadataCapacity(t *testing.T) {
+	off := false
+	c := New(newFullCountingFS(), Config{Exclusive: true, PrefetchOnReadDir: &off, PreparePublishedPage: func(_ context.Context, parent uint64, _ string, _ int) (inofs.DirPage, inofs.PublishedPageAction, error) {
+		return inofs.DirPage{NextCursor: ""}, func(commit bool, aliases map[string]inofs.Attr) (inofs.DirPage, error) {
+			a := inofs.Attr{Ino: parent + 2, Kind: inofs.KindRegular, Revision: 1, Mode: 0644}
+			return inofs.DirPage{Entries: []inofs.DirEntry{{Name: "x", Ino: a.Ino, Kind: a.Kind, Attr: &a}}}, nil
+		}, nil
+	}})
+	defer func() { _ = c.Stop(context.Background()) }()
+	for i := range maxTrackedAttrMutSeq - 1 {
+		c.meta.inoAttrMutSeq[uint64(10+i)] = 0
+	}
+	_, accept, err := c.PreparePublishedPage(t.Context(), 1, "", 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, err := c.ReadDirPage(t.Context(), 2, "", 128); err != nil || len(p.Entries) != 1 || p.Entries[0].Ino != 4 {
+		t.Fatal("directory 2", err)
+	}
+	if p, err := accept(true, nil); err != nil || len(p.Entries) != 1 || p.Entries[0].Ino != 3 {
+		t.Fatal("unrelated directory rejected", err)
 	}
 }

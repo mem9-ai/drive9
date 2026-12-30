@@ -35,6 +35,10 @@ func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
 			got.Exclusive, got.ReadDirPrefetch, got.PrefetchMaxFiles, got.PrefetchMaxBytes, got.WriteBackBatchWindow)
 	}
 
+	if got.PrefetchMaxFileBytes != 50_000 {
+		t.Errorf("default prefetch file bytes = %d, want 50000", got.PrefetchMaxFileBytes)
+	}
+
 	// --exclusive=false opts into multi-mount shared mode (prefetch & batch window disabled).
 	got = nil
 	if err := MountCmd([]string{
@@ -52,6 +56,10 @@ func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
 	}
 	if got.Exclusive || got.ReadDirPrefetch || got.WriteBackBatchWindow != 0 {
 		t.Errorf("--exclusive=false opts = %+v, want Exclusive=false ReadDirPrefetch=false WriteBackBatchWindow=0", got)
+	}
+
+	if got.PrefetchMaxFiles != 32 || got.PrefetchMaxFileBytes != 50_000 || got.PrefetchMaxBytes != 1<<20 {
+		t.Errorf("shared prefetch bounds: files=%d file bytes=%d total=%d", got.PrefetchMaxFiles, got.PrefetchMaxFileBytes, got.PrefetchMaxBytes)
 	}
 
 	// Explicit --exclusive behaves identically to the default.
@@ -72,6 +80,10 @@ func TestMountCmdExclusiveDefaultsAndOverrides(t *testing.T) {
 	if !got.Exclusive || !got.ReadDirPrefetch || got.PrefetchMaxFiles != 128 || got.PrefetchMaxBytes != 4<<20 || got.WriteBackBatchWindow != 50*time.Millisecond {
 		t.Errorf("--exclusive opts: Exclusive=%v ReadDirPrefetch=%v MaxFiles=%d MaxBytes=%d BatchWindow=%v",
 			got.Exclusive, got.ReadDirPrefetch, got.PrefetchMaxFiles, got.PrefetchMaxBytes, got.WriteBackBatchWindow)
+	}
+
+	if got.PrefetchMaxFileBytes != 50_000 {
+		t.Errorf("exclusive prefetch file bytes = %d, want 50000", got.PrefetchMaxFileBytes)
 	}
 
 	// Explicit user overrides must win over --exclusive defaults (including batch window 0).

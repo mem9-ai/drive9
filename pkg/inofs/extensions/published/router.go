@@ -715,6 +715,7 @@ func (r *Router) globalizeBranchEntries(ctx context.Context, t *Target, entries 
 		var global uint64
 		if m := t.byBranch[entry.Ino]; m != nil {
 			global = m.global
+			out[i].Kind = m.kind
 		}
 		r.mu.Unlock()
 		if global != 0 {
@@ -731,6 +732,7 @@ func (r *Router) globalizeBranchEntries(ctx context.Context, t *Target, entries 
 			return nil, err
 		}
 		out[i].Ino = globalAttr.Ino
+		out[i].Kind = globalAttr.Kind
 	}
 	return out, nil
 }

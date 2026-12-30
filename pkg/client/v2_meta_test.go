@@ -1,6 +1,7 @@
 package client
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -1743,5 +1744,177 @@ func TestV2MetaPutPresignedRetryAfterAndTransportRetry(t *testing.T) {
 	}
 	if attempts.Load() < 2 {
 		t.Fatalf("attempts = %d, want >= 2", attempts.Load())
+	}
+}
+
+func TestV2MetaPublishedBatchResponseLimits(t *testing.T) {
+	const limit = 4 << 20
+	const valid = `{"items":[{"node_id":"a","status":"OK","revision":2,"inline_data_base64":""}]}`
+	large := strings.Replace(valid, `"inline_data_base64":""`, `"inline_data_base64":"`+base64.StdEncoding.EncodeToString(make([]byte, limit))+`"`, 1)
+	padded := valid + strings.Repeat(" ", limit-len(valid))
+	for _, tc := range []struct {
+		name, body     string
+		compress, fail bool
+	}{
+		{"exact", padded, false, false}, {"exact-gzip", padded, true, false},
+		{"over", padded + " ", false, true}, {"over-gzip", padded + " ", true, true},
+		{"trailing", valid + " {}", false, true}, {"null", strings.Replace(valid, `"revision":2`, `"revision":null`, 1), false, true},
+		{"missing-data", strings.Replace(valid, `,"inline_data_base64":""`, "", 1), false, true},
+		{"missing-attr-size", strings.Replace(valid, `"status"`, `"attr":{"node_id":"a","kind":"file","revision":2,"mode":0,"nlink":1,"mtime_ms":0,"ctime_ms":0},"status"`, 1), false, true},
+		{"active", large, false, false}, {"explicit", large, false, false}, {"main", large, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/v2/meta/batch-read" {
+					t.Error("wrong HTTP endpoint")
+				}
+				w.Header().Set(V2MetaPublishedFSIDHeader, "drive_a")
+				if tc.compress {
+					w.Header().Set("Content-Encoding", "gzip")
+				}
+				w.(http.Flusher).Flush()
+				if tc.compress {
+					g := gzip.NewWriter(w)
+					_, _ = io.WriteString(g, tc.body)
+					_ = g.Close()
+				} else {
+					_, _ = io.WriteString(w, tc.body)
+				}
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "k")
+			req := V2MetaBatchReadRequest{View: V2MetaView{Kind: V2MetaViewPublished, DriveID: "drive_a"}, NodeIDs: []string{"a"}}
+			var resp *V2MetaBatchReadResponse
+			var err error
+			if tc.name == "main" || tc.name == "explicit" {
+				if tc.name == "main" {
+					req.View = V2MetaView{}
+				}
+				resp, err = c.V2MetaBatchRead(t.Context(), req)
+			} else {
+				resp, err = c.V2MetaPublishedBatchRead(t.Context(), req, tc.name != "active")
+			}
+			if tc.fail {
+				var pe *PublishedError
+				if !errors.As(err, &pe) {
+					err = ClassifyV2MetaPublishedError(err, "drive_a", true)
+				}
+				if resp != nil || !errors.As(err, &pe) || pe.Kind != PublishedErrorProtocol || pe.Errno != syscall.EIO {
+					t.Fatalf("expected protocol error, got %v", err)
+				}
+				return
+			}
+			if err != nil || resp == nil || len(resp.Items) != 1 || resp.Items[0].NodeID != "a" || ValidateV2MetaPublishedHeader(resp.PublishedFSID, "drive_a") != nil {
+				t.Fatal("missing response or proof", err)
+			}
+			if tc.body == large && len(resp.Items[0].InlineDataBase64) != base64.StdEncoding.EncodedLen(limit) {
+				t.Fatal("truncated large response")
+			}
+		})
+	}
+}
+
+func TestV2MetaPublishedBatchAttempts(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		first, attempts, want int
+	}{
+		{"503-retry", 503, 2, 200}, {"503-exhausted", 503, 3, 503}, {"transport", 0, 2, 200}, {"deadline", 503, 1, 503}, {"server-cancel", 499, 1, 499}, {"server-timeout", 504, 1, 504},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req V2MetaBatchReadRequest
+				decodeStrictJSON(t, r, &req)
+				if req.View.DriveID != "drive_a" || req.View.Kind != V2MetaViewPublished || !reflect.DeepEqual(req.NodeIDs, []string{"a"}) {
+					t.Errorf("wire %+v", req)
+				}
+				attempt := int(calls.Add(1))
+				if tc.name == "transport" && attempt == 1 {
+					panic(http.ErrAbortHandler)
+				}
+				if tc.name == "deadline" {
+					w.Header().Set("Retry-After", "4")
+				}
+				if attempt == 1 || tc.want != 200 {
+					w.WriteHeader(tc.first)
+					return
+				}
+				w.Header().Set(V2MetaPublishedFSIDHeader, "drive_a")
+				writeTestJSON(t, w, 200, V2MetaBatchReadResponse{Items: []V2MetaBatchItem{{NodeID: "a", Revision: 2, Status: V2MetaBatchStatusOK}}})
+			}))
+			defer srv.Close()
+			timeout := 5 * time.Second
+			if tc.name == "deadline" {
+				timeout = time.Second
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			resp, err := New(srv.URL, "k").V2MetaPublishedBatchRead(ctx, V2MetaBatchReadRequest{View: V2MetaView{Kind: V2MetaViewPublished, DriveID: "drive_a"}, NodeIDs: []string{"a"}}, true)
+			cancel()
+			if int(calls.Load()) != tc.attempts {
+				t.Fatalf("attempts %d, want %d, err=%v", calls.Load(), tc.attempts, err)
+			}
+			if tc.want == 200 {
+				if err != nil || resp == nil || len(resp.Items) != 1 {
+					t.Fatal(err)
+				}
+			} else {
+				var pe *PublishedError
+				if !errors.As(ClassifyV2MetaPublishedError(err, "drive_a", true), &pe) || pe.StatusCode != tc.want || pe.Kind != PublishedErrorTransient {
+					t.Fatalf("status %d: %v", tc.want, err)
+				}
+			}
+		})
+	}
+}
+
+type batchReadBody struct {
+	*strings.Reader
+	end          error
+	read, closed bool
+}
+
+func (b *batchReadBody) Read(dst []byte) (int, error) {
+	b.read = true
+	if b.Len() == 0 {
+		return 0, b.end
+	}
+	return b.Reader.Read(dst)
+}
+func (b *batchReadBody) Close() error { b.closed = true; return nil }
+
+func TestV2MetaPublishedBatchProofBeforeBody(t *testing.T) {
+	for _, demand := range []bool{true, false} {
+		for _, tc := range []struct {
+			header []string
+			end    error
+			valid  bool
+		}{
+			{nil, context.DeadlineExceeded, false}, {[]string{"drive_b"}, context.Canceled, false},
+			{[]string{"drive_a", "drive_a"}, context.DeadlineExceeded, false},
+			{[]string{"drive_a"}, context.Canceled, true}, {[]string{"drive_a"}, context.DeadlineExceeded, true},
+		} {
+			b := &batchReadBody{Reader: strings.NewReader(`{"items":[]}`), end: tc.end}
+			c := New("http://127.0.0.1", "k")
+			c.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				h := make(http.Header)
+				for _, id := range tc.header {
+					h.Add(V2MetaPublishedFSIDHeader, id)
+				}
+				return &http.Response{StatusCode: 200, Header: h, Body: b}, nil
+			})}
+			got, err := c.V2MetaPublishedBatchRead(t.Context(), V2MetaBatchReadRequest{View: V2MetaView{Kind: V2MetaViewPublished, DriveID: "drive_a"}, NodeIDs: []string{"a"}}, demand)
+			if got != nil || !b.closed || b.read != tc.valid {
+				t.Errorf("demand=%v header=%v read=%v closed=%v err=%v", demand, tc.header, b.read, b.closed, err)
+			}
+			if tc.valid {
+				if !errors.Is(err, tc.end) {
+					t.Errorf("demand=%v lost %v: %v", demand, tc.end, err)
+				}
+			} else if !errors.Is(err, syscall.EIO) || errors.Is(err, tc.end) {
+				t.Errorf("wrong proof classification: %v", err)
+			}
+		}
 	}
 }

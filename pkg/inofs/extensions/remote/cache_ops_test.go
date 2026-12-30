@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -2556,110 +2557,252 @@ func TestRemoteRenameWithEvictedOldParentInvalidatesCacheDirParent(t *testing.T)
 }
 
 func TestRemoteCacheLostReplyCreateOTruncInvalidatesReadPlanBeforeMetadataRefresh(t *testing.T) {
-	ctx := context.Background()
-	srv := newMockV2Server(t)
-	srv.caps.InlineThreshold = 16 * 1024
-	srv.caps.MaxInlineBytes = 16 * 1024
-	srv.caps.ChunkWindowSize = 64 * 1024
-	srv.caps.MaxBlockSize = 16 * 1024
+	runCase := func(t *testing.T, refillDuringSetAttr bool) {
+		ctx := context.Background()
+		srv := newMockV2Server(t)
+		srv.caps.InlineThreshold = 16 * 1024
+		srv.caps.MaxInlineBytes = 16 * 1024
+		srv.caps.ChunkWindowSize = 64 * 1024
+		srv.caps.MaxBlockSize = 16 * 1024
 
-	rfs := newTestRemoteFS(t, srv, Config{
-		Exclusive:            true,
-		ReadPlanCacheEntries: 64,
-	})
+		rfs := newTestRemoteFS(t, srv, Config{
+			Exclusive:            true,
+			ReadPlanCacheEntries: 64,
+		})
 
-	diskDir := t.TempDir()
-	cfs := cache.New(rfs, cache.Config{
-		Exclusive:               true,
-		AttrTTL:                 time.Hour,
-		EntryTTL:                25 * time.Millisecond,
-		DirTTL:                  time.Hour,
-		DataTTL:                 time.Hour,
-		BlockSize:               4096,
-		MaxDataBytes:            4 * 1024 * 1024,
-		DiskCacheDir:            diskDir,
-		DiskCacheMaxBytes:       4 * 1024 * 1024,
-		DiskCacheFreeRatio:      -1,
-		ParallelReadConcurrency: 4,
-		ReadaheadBlocks:         -1,
-	})
-	t.Cleanup(func() { _ = cfs.Stop(context.Background()) })
+		diskDir := t.TempDir()
+		cfs := cache.New(rfs, cache.Config{
+			Exclusive:               true,
+			AttrTTL:                 time.Hour,
+			EntryTTL:                25 * time.Millisecond,
+			DirTTL:                  time.Hour,
+			DataTTL:                 time.Hour,
+			BlockSize:               4096,
+			MaxDataBytes:            4 * 1024 * 1024,
+			DiskCacheDir:            diskDir,
+			DiskCacheMaxBytes:       4 * 1024 * 1024,
+			DiskCacheFreeRatio:      -1,
+			ParallelReadConcurrency: 4,
+			ReadaheadBlocks:         -1,
+		})
+		t.Cleanup(func() { _ = cfs.Stop(context.Background()) })
 
-	const fname = "inline_lost_reply.bin"
-	payload := bytes.Repeat([]byte{'A'}, 8192)
-	attr, fh, err := cfs.Create(ctx, inofs.RootIno, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE))
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if _, err := fh.WriteAt(ctx, 0, payload); err != nil {
-		t.Fatalf("WriteAt: %v", err)
-	}
-	if err := fh.Release(ctx); err != nil {
-		t.Fatalf("Release seed handle: %v", err)
-	}
-
-	// Open a handle, warm cache attr + L1 + L2 AND remote inline read-plan cache.
-	openHandle, err := cfs.Open(ctx, attr.Ino, uint32(os.O_RDONLY))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = openHandle.Release(context.Background()) })
-
-	if gotAttr, err := cfs.GetAttr(ctx, attr.Ino); err != nil || gotAttr.Size != int64(len(payload)) {
-		t.Fatalf("warm GetAttr = (%+v, %v), want Size=%d", gotAttr, err, len(payload))
-	}
-	// Trigger a direct ReadAt through remote so rfs.readPlans caches the inline plan,
-	// then warm cache L1 + L2 via openHandle.ReadAt.
-	warmBuf := make([]byte, len(payload))
-	if n, err := rfs.ReadAt(ctx, attr.Ino, 0, warmBuf); err != nil || n != len(payload) || !bytes.Equal(warmBuf, payload) {
-		t.Fatalf("warm rfs.ReadAt = (%d, %v)", n, err)
-	}
-	if plan, ok := rfs.readPlans.get(attr.Ino, 0); !ok || !plan.hasInline || plan.fileSize != int64(len(payload)) {
-		t.Fatalf("expected warm inline read plan in rfs.readPlans, ok=%v plan=%+v", ok, plan)
-	}
-	if n, err := openHandle.ReadAt(ctx, 0, warmBuf); err != nil || n != len(payload) || !bytes.Equal(warmBuf, payload) {
-		t.Fatalf("warm openHandle.ReadAt = (%d, %v)", n, err)
-	}
-
-	// Let EntryTTL expire so Create(O_TRUNC) runs with a cold dentry (existingIno == 0)
-	// while AttrTTL, DataTTL, L2, and rfs.readPlans remain warm.
-	time.Sleep(50 * time.Millisecond)
-
-	// Simulate server committing SetAttr(size=0) inside Create(O_TRUNC) and then
-	// losing the reply (HTTP 502 without returning the updated Attr).
-	var setAttrTruncCommitted atomic.Bool
-	srv.hookMu.Lock()
-	srv.afterSetAttr = func(w http.ResponseWriter, req client.V2MetaSetAttrRequest) bool {
-		if req.Size != nil && *req.Size == 0 {
-			setAttrTruncCommitted.Store(true)
-			writeV2Err(w, http.StatusBadGateway, "BAD_GATEWAY", 5, "simulated lost reply after truncate")
-			return true
+		const fname = "inline_lost_reply.bin"
+		payload := bytes.Repeat([]byte{'A'}, 8192)
+		attr, fh, err := cfs.Create(ctx, inofs.RootIno, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
 		}
-		return false
-	}
-	srv.hookMu.Unlock()
+		if _, err := fh.WriteAt(ctx, 0, payload); err != nil {
+			t.Fatalf("WriteAt: %v", err)
+		}
+		if err := fh.Release(ctx); err != nil {
+			t.Fatalf("Release seed handle: %v", err)
+		}
 
-	if _, _, err := cfs.Create(ctx, inofs.RootIno, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC)); err == nil {
-		t.Fatal("expected Create(O_TRUNC) to fail with simulated lost-reply error")
-	}
-	if !setAttrTruncCommitted.Load() {
-		t.Fatal("expected server to commit SetAttr(size=0) inside Create(O_TRUNC)")
-	}
-	if _, ok := rfs.readPlans.get(attr.Ino, 0); ok {
-		t.Fatal("expected remote read plan invalidated after ambiguous truncating SetAttr error")
+		// Open a handle, warm cache attr + L1 + L2 AND remote inline read-plan cache.
+		openHandle, err := cfs.Open(ctx, attr.Ino, uint32(os.O_RDONLY))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = openHandle.Release(context.Background()) })
+
+		if gotAttr, err := cfs.GetAttr(ctx, attr.Ino); err != nil || gotAttr.Size != int64(len(payload)) {
+			t.Fatalf("warm GetAttr = (%+v, %v), want Size=%d", gotAttr, err, len(payload))
+		}
+		// Trigger a direct ReadAt through remote so rfs.readPlans caches the inline plan,
+		// then warm cache L1 + L2 via openHandle.ReadAt.
+		warmBuf := make([]byte, len(payload))
+		if n, err := rfs.ReadAt(ctx, attr.Ino, 0, warmBuf); err != nil || n != len(payload) || !bytes.Equal(warmBuf, payload) {
+			t.Fatalf("warm rfs.ReadAt = (%d, %v)", n, err)
+		}
+		if plan, ok := rfs.readPlans.get(attr.Ino, 0); !ok || !plan.hasInline || plan.fileSize != int64(len(payload)) {
+			t.Fatalf("expected warm inline read plan in rfs.readPlans, ok=%v plan=%+v", ok, plan)
+		}
+		if n, err := openHandle.ReadAt(ctx, 0, warmBuf); err != nil || n != len(payload) || !bytes.Equal(warmBuf, payload) {
+			t.Fatalf("warm openHandle.ReadAt = (%d, %v)", n, err)
+		}
+
+		// Let EntryTTL expire so Create(O_TRUNC) runs with a cold dentry (existingIno == 0)
+		// while AttrTTL, DataTTL, L2, and rfs.readPlans remain warm.
+		time.Sleep(50 * time.Millisecond)
+
+		// Simulate server committing SetAttr(size=0) inside Create(O_TRUNC) and then
+		// losing the reply (HTTP 502 without returning the updated Attr).
+		var setAttrTruncCommitted atomic.Bool
+		var refilledInFlight atomic.Bool
+		srv.hookMu.Lock()
+		if refillDuringSetAttr {
+			srv.onSetAttr = func(req client.V2MetaSetAttrRequest) {
+				if req.Size != nil && *req.Size == 0 {
+					// Repopulate the old inline read plan AFTER pre-RPC invalidation
+					// and BEFORE the server applies the truncate, isolating the
+					// post-error invalidation path in remote.SetAttr.
+					refillBuf := make([]byte, len(payload))
+					if n, rerr := rfs.ReadAt(ctx, attr.Ino, 0, refillBuf); rerr != nil || n != len(payload) {
+						t.Errorf("in-flight refill rfs.ReadAt = (%d, %v)", n, rerr)
+						return
+					}
+					if plan, ok := rfs.readPlans.get(attr.Ino, 0); !ok || !plan.hasInline || plan.fileSize != int64(len(payload)) {
+						t.Errorf("expected refilled inline read plan during SetAttr, ok=%v plan=%+v", ok, plan)
+						return
+					}
+					refilledInFlight.Store(true)
+				}
+			}
+		}
+		srv.afterSetAttr = func(w http.ResponseWriter, req client.V2MetaSetAttrRequest) bool {
+			if req.Size != nil && *req.Size == 0 {
+				setAttrTruncCommitted.Store(true)
+				writeV2Err(w, http.StatusBadGateway, "BAD_GATEWAY", 5, "simulated lost reply after truncate")
+				return true
+			}
+			return false
+		}
+		srv.hookMu.Unlock()
+
+		if _, _, err := cfs.Create(ctx, inofs.RootIno, fname, 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_TRUNC)); err == nil {
+			t.Fatal("expected Create(O_TRUNC) to fail with simulated lost-reply error")
+		}
+		if !setAttrTruncCommitted.Load() {
+			t.Fatal("expected server to commit SetAttr(size=0) inside Create(O_TRUNC)")
+		}
+		if refillDuringSetAttr && !refilledInFlight.Load() {
+			t.Fatal("expected onSetAttr hook to refill inline read plan before truncate")
+		}
+		if _, ok := rfs.readPlans.get(attr.Ino, 0); ok {
+			t.Fatal("expected remote read plan invalidated after ambiguous truncating SetAttr error")
+		}
+
+		// Immediately read via openHandle BEFORE any GetAttr or metadata refresh:
+		// must hit backend and observe EOF (0 bytes), never stale cached inline bytes.
+		readBuf := make([]byte, len(payload))
+		n, err := openHandle.ReadAt(ctx, 0, readBuf)
+		if err != nil || n != 0 {
+			t.Fatalf("openHandle.ReadAt before metadata refresh = (%d, %v), want (0, nil)", n, err)
+		}
+
+		// Subsequent GetAttr must also observe Size=0.
+		postAttr, err := cfs.GetAttr(ctx, attr.Ino)
+		if err != nil || postAttr.Size != 0 {
+			t.Fatalf("post-lost-reply GetAttr = (%+v, %v), want Size=0", postAttr, err)
+		}
 	}
 
-	// Immediately read via openHandle BEFORE any GetAttr or metadata refresh:
-	// must hit backend and observe EOF (0 bytes), never stale cached inline bytes.
-	readBuf := make([]byte, len(payload))
-	n, err := openHandle.ReadAt(ctx, 0, readBuf)
-	if err != nil || n != 0 {
-		t.Fatalf("openHandle.ReadAt before metadata refresh = (%d, %v), want (0, nil)", n, err)
-	}
+	t.Run("warm_plan_before_rpc", func(t *testing.T) { runCase(t, false) })
+	t.Run("refilled_plan_during_inflight_setattr", func(t *testing.T) { runCase(t, true) })
+}
 
-	// Subsequent GetAttr must also observe Size=0.
-	postAttr, err := cfs.GetAttr(ctx, attr.Ino)
-	if err != nil || postAttr.Size != 0 {
-		t.Fatalf("post-lost-reply GetAttr = (%+v, %v), want Size=0", postAttr, err)
+func TestPublishedRejectsCursorCyclesBeforeIntern(t *testing.T) {
+	for _, mode := range []string{"repeat", "cycle", "empty"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newPublishedProbeServer(t)
+			var hits atomic.Int32
+			s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/v2/meta/readdir" {
+					return false
+				}
+				var req client.V2MetaReadDirRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					return false
+				}
+				s.assertView(req.View)
+				next := map[string]string{"": "A", "A": "B", "B": "A"}[req.Cursor]
+				n := hits.Add(1)
+				if mode == "empty" || n > 3 {
+					s.writeReply(w, okPublishedReply(client.V2MetaReadDirResponse{Entries: []client.V2MetaDirEntry{}}))
+					return true
+				}
+				if mode == "repeat" {
+					next = req.Cursor
+				}
+				a := publishedTestAttr("x", client.V2MetaKindFile, 2, 4, 0644)
+				s.writeReply(w, okPublishedReply(client.V2MetaReadDirResponse{NextCursor: next, Entries: []client.V2MetaDirEntry{{Name: fmt.Sprintf("x-%d", n), NodeID: "x", Kind: a.Kind, Attr: &a}}}))
+				return true
+			})
+			fs := s.startVerified(t, nil)
+			var err error
+			if mode == "repeat" {
+				_, err = fs.ReadDirPage(t.Context(), 1, "A", 128)
+			} else {
+				var entries []inofs.DirEntry
+				entries, err = fs.ReadDir(t.Context(), 1)
+				if len(entries) != 0 {
+					t.Errorf("published %d entries", len(entries))
+				}
+			}
+			if mode == "empty" {
+				if err != nil || hits.Load() != 1 {
+					t.Fatalf("empty directory: %v hits=%d", err, hits.Load())
+				}
+				return
+			}
+			var pe *client.PublishedError
+			if !errors.As(err, &pe) || pe.Kind != client.PublishedErrorProtocol || !errors.Is(err, ErrPublishedCursor) {
+				t.Errorf("expected protocol error, got %v", err)
+			}
+			if _, ok := fs.nodes.inoOf("x"); ok {
+				t.Error("rejected directory polluted node table")
+			}
+			if hits.Load() > 3 {
+				t.Error("retried cursor cycle")
+			}
+		})
+	}
+}
+
+func TestPublishedNameOnlyDoesNotSupplyAttributes(t *testing.T) {
+	s := newPublishedProbeServer(t)
+	fs := s.startVerified(t, nil)
+	initial := fs.nodes.intern(publishedTestAttr("x", client.V2MetaKindFile, 7, 100, 0644), 1)
+	s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/v2/meta/readdir" {
+			return false
+		}
+		s.writeReply(w, okPublishedReply(client.V2MetaReadDirResponse{Entries: []client.V2MetaDirEntry{{Name: "x", NodeID: "x", Kind: client.V2MetaKindFile}}}))
+		return true
+	})
+	p, err := fs.ReadDirPage(t.Context(), 1, "", 128)
+	if err != nil || len(p.Entries) != 1 || p.Entries[0].Ino != initial.Ino || p.Entries[0].Attr != nil {
+		t.Errorf("old permissions reused as directory evidence: %+v %v", p, err)
+	}
+	if got, ok := fs.nodes.attrOf(initial.Ino); !ok || got != initial {
+		t.Fatalf("lost node revision %+v", got)
+	}
+}
+
+func TestPublishedInvalidDirectoryEntryBeforeIntern(t *testing.T) {
+	for _, invalid := range []string{"name", "kind", "empty-continuation", "duplicate"} {
+		t.Run(invalid, func(t *testing.T) {
+			s := newPublishedProbeServer(t)
+			s.setReadHandler(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/v2/meta/readdir" {
+					return false
+				}
+				a := publishedTestAttr("x", client.V2MetaKindFile, 1, 3, 0644)
+				e := client.V2MetaDirEntry{NodeID: "x", Name: "x", Kind: a.Kind, Attr: &a}
+				p := client.V2MetaReadDirResponse{Entries: []client.V2MetaDirEntry{e}}
+				switch invalid {
+				case "name":
+					p.Entries[0].Name = "a/b"
+				case "kind":
+					p.Entries[0].Kind = client.V2MetaKindDir
+				case "empty-continuation":
+					p.Entries = []client.V2MetaDirEntry{}
+					p.NextCursor = "more"
+				case "duplicate":
+					p.Entries = append(p.Entries, e)
+				}
+				s.writeReply(w, okPublishedReply(p))
+				return true
+			})
+			fs := s.startVerified(t, nil)
+			if _, err := fs.ReadDirPage(t.Context(), 1, "", 2); !errors.Is(err, ErrPublishedDirEntry) {
+				t.Fatal(err)
+			}
+			if _, ok := fs.nodes.inoOf("x"); ok {
+				t.Fatal("admitted invalid entry")
+			}
+		})
 	}
 }
