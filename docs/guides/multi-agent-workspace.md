@@ -78,12 +78,17 @@ If your reviewer is a coding agent with the Drive9 CLI, give it this task.
 Use this alternative when test runners write to local files. Use two Linux
 sandboxes with FUSE support. If you ran the CLI example, create a new
 directory and replace `checks-42` in the remaining commands.
-Leave `--exclusive` off whenever another mount or API client can write.
+
+Set `--exclusive=false` on **both FUSE mounts** whenever another mount,
+API client or runtime can write. Omitting the flag can disable remote
+change notifications on builds that default to single-writer mode.
+WebDAV does not accept this flag. For a handoff without FUSE, use
+[the CLI example](#hand-off-test-results-without-fuse).
 
 In sandbox A, mount the directory and save the API result.
 
 ```bash
-drive9 mount --mode=fuse :/checks-42 ./api-work &&
+drive9 mount --mode=fuse --exclusive=false :/checks-42 ./api-work &&
 printf 'api: 12 passed\n' > ./api-work/api.txt &&
 drive9 mount drain ./api-work
 ```
@@ -92,7 +97,7 @@ Leave A mounted. In sandbox B, use a different mount point for the same
 remote directory.
 
 ```bash
-drive9 mount --mode=fuse :/checks-42 ./web-work &&
+drive9 mount --mode=fuse --exclusive=false :/checks-42 ./web-work &&
 printf 'web: 1 failed (checkout)\n' > ./web-work/web.txt &&
 drive9 mount drain ./web-work
 ```

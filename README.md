@@ -19,7 +19,7 @@ the next agent can open the same directory and continue working.
 | What are you building? | How Drive9 works |
 | --- | --- |
 | [One coding agent](#single-mount) | Mount a directory and use Git, editors and test runners. A sole writer can use `--exclusive` to reduce remote checks. |
-| [Multiple agents on one workspace](#multi-mount-sync) | Mount the same directory in several sandboxes. Change events invalidate cached files on other mounts. |
+| [Multiple agents on one workspace](#multi-mount-sync) | Use `--exclusive=false` on every FUSE mount so change events can invalidate cached files across sandboxes. |
 | [Parallel fixes to the same files](#layerfs-attempts) | Fork a writable LayerFS snapshot for each attempt. Merge the chosen changes atomically with conflict detection. |
 | [Remote command execution](#one-runtime-for-shell-commands-and-builds) | One `drive9 exec` interface routes supported commands to `just-bash` and workloads such as builds to a Linux sandbox on servers with both enabled. |
 
@@ -33,7 +33,8 @@ Start with a test drive and an existing `:/repo` directory on a FUSE host.
 Use a fresh `notes/web.txt` path for this example. If this mount is the
 only writer, `--exclusive` keeps cache entries longer and skips checks for
 other writers. It disables remote change notifications and does not lock
-the directory. Omit it if another mount, API client or runtime can write.
+the directory. If another mount, API client or runtime can write, use
+[shared mode](#multi-mount-sync) instead.
 
 ```bash
 drive9 mount --mode=fuse --exclusive :/repo ./work &&
@@ -44,22 +45,27 @@ drive9 umount --require-drain ./work
 
 ## Multi-mount sync
 
-Mount the same Drive9 directory in two sandboxes with the default shared
-settings. A test agent can write a result while a reviewer stays mounted.
+Pass **`--exclusive=false` on every FUSE mount**, including the reviewer's.
+FUSE defaults to single-writer mode on `main`. Older builds may default to
+shared mode. WebDAV (the default on macOS and Windows) rejects the
+`--exclusive` flag even when set to `false`.
+
+Use two FUSE-capable sandboxes and the file from [Single mount](#single-mount).
+A test agent can write a result while a reviewer stays mounted.
 Drive9 uses [server-sent events](docs/guides/sse-notifications.md) so the
 reviewer can reopen the file without copying the directory or remounting.
 
 Read the current result in the reviewer sandbox.
 
 ```bash
-drive9 mount --mode=fuse :/repo ./review &&
+drive9 mount --mode=fuse --exclusive=false :/repo ./review &&
 cat ./review/notes/web.txt   # web: pending
 ```
 
 Update it in the test sandbox on the same drive.
 
 ```bash
-drive9 mount --mode=fuse :/repo ./tests &&
+drive9 mount --mode=fuse --exclusive=false :/repo ./tests &&
 printf 'web: 1 failed (checkout)\n' > ./tests/notes/web.txt &&
 drive9 mount drain ./tests
 ```
@@ -335,7 +341,7 @@ context name and a FUSE-capable machine.
 ```bash
 drive9 ctx add --name dev --server https://api.drive9.ai --api-key "$DRIVE9_API_KEY"
 drive9 ctx use dev
-drive9 mount --mode=fuse :/ ~/drive9
+drive9 mount --mode=fuse --exclusive=false :/ ~/drive9
 ```
 
 Simulate a sandbox handoff:
@@ -346,7 +352,7 @@ printf 'notes from run 42\n' > ~/drive9/run-42.txt
 drive9 umount --require-drain ~/drive9
 
 # Sandbox B
-drive9 mount --mode=fuse :/ ~/drive9
+drive9 mount --mode=fuse --exclusive=false :/ ~/drive9
 cat ~/drive9/run-42.txt
 ```
 
