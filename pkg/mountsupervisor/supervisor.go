@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mem9-ai/drive9/pkg/client"
 	drive9fuse "github.com/mem9-ai/drive9/pkg/fuse"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
@@ -62,6 +63,7 @@ type Config struct {
 	AdoptWorkerCreation uint64
 	// ReadyNotify is closed once the first worker is ready (optional).
 	ReadyNotify chan<- struct{}
+	ReadyPipe   *os.File
 	// Now/Sleep allow tests to inject clocks.
 	Now   func() time.Time
 	Sleep func(time.Duration)
@@ -87,6 +89,7 @@ type supervisor struct {
 	stopRequested     bool
 	workerCmd         *exec.Cmd
 	workerWait        chan exitResult
+	readyPID          <-chan int
 	restarts          []time.Time
 	permanentFails    int
 	backoff           time.Duration
@@ -276,10 +279,15 @@ func (s *supervisor) loop() error {
 
 	readyOnce := sync.Once{}
 	notifyReady := func() {
-		if s.cfg.ReadyNotify == nil {
-			return
-		}
-		readyOnce.Do(func() { close(s.cfg.ReadyNotify) })
+		readyOnce.Do(func() {
+			if s.cfg.ReadyNotify != nil {
+				close(s.cfg.ReadyNotify)
+			}
+			s.mu.Lock()
+			pid := s.state.WorkerPID
+			s.mu.Unlock()
+			mountstate.NotifyReady(s.cfg.ReadyPipe, pid)
+		})
 	}
 
 	recoverLayerLease := s.adopted || (s.cfg.RecoverLayerLease && s.cfg.LayerID != "" && !s.cfg.LayerReadOnly)
@@ -290,8 +298,6 @@ func (s *supervisor) loop() error {
 			s.logf("adopt: worker pid %d not alive; falling back to spawn", s.state.WorkerPID)
 			s.adopted = false
 		} else {
-			s.setState(mountstate.SupervisorStateRunning)
-			_ = s.writeAuthoritativeProcessState()
 			if s.autoAdopted {
 				s.logf("adopt: taking over live worker pid=%d left by a previous supervisor", s.state.WorkerPID)
 			} else {
@@ -310,7 +316,14 @@ func (s *supervisor) loop() error {
 					return s.shutdownClean()
 				}
 				// Fall through to the restart path; the adopted worker is gone.
+			case adoptedReadyMigrated:
+				// Leave the orphan and its ownership record intact. A rejected
+				// adoption does not authorize stopping or detaching it.
+				s.recordExit(mountstate.ExitTenantMigrated, mountstate.ErrTenantMigrated.Error())
+				return s.rejectMigratedSource()
 			case adoptedReadyOK:
+				_ = s.writeAuthoritativeProcessState()
+				s.setState(mountstate.SupervisorStateRunning)
 				notifyReady()
 				// Poll-based supervise (no waitpid on non-child).
 				res, stop := s.superviseAdopted(sigCh)
@@ -403,6 +416,9 @@ func (s *supervisor) loop() error {
 			if code == drive9fuse.ExitOK {
 				return s.shutdownClean()
 			}
+			if code == mountstate.ExitTenantMigrated {
+				return s.rejectMigratedSource()
+			}
 			if code == drive9fuse.ExitLayerLeaseBusy {
 				if recoverLayerLease && leaseDeadline.IsZero() {
 					leaseDeadline = s.cfg.Now().Add(drive9fuse.LayerMountLeaseTTL + layerLeaseRetryInterval)
@@ -471,6 +487,10 @@ func (s *supervisor) loop() error {
 		// Intent-first: if we are stopping, never restart.
 		if s.isStopRequested() || mountstate.StopTokenPresent(s.cfg.MountPoint) {
 			return s.shutdownClean()
+		}
+
+		if code == mountstate.ExitTenantMigrated {
+			return s.rejectMigratedSource()
 		}
 
 		// Exit 0 while still RUNNING: verify mount inactive; if still active
@@ -727,7 +747,8 @@ func (s *supervisor) spawnWorker() error {
 	cmd.Stderr = s.cfg.Stderr
 	cmd.Stdin = nil
 	// Worker must NOT setsid — remain child of supervisor.
-	if err := cmd.Start(); err != nil {
+	readyPID, err := mountstate.StartWithReady(cmd, s.cfg.ReadyPipe != nil)
+	if err != nil {
 		return err
 	}
 	waitCh := make(chan exitResult, 1)
@@ -748,6 +769,7 @@ func (s *supervisor) spawnWorker() error {
 	s.mu.Lock()
 	s.workerCmd = cmd
 	s.workerWait = waitCh
+	s.readyPID = readyPID
 	s.state.WorkerPID = cmd.Process.Pid
 	s.state.WorkerCreation = creation
 	if s.cfg.LayerID != "" && !s.cfg.LayerReadOnly && !s.workerReady && s.state.LayerWorkerStartupUntil.IsZero() {
@@ -782,6 +804,10 @@ func (s *supervisor) waitForLayerLease(sigCh <-chan os.Signal, delay time.Durati
 
 func (s *supervisor) waitWorkerReady(sigCh <-chan os.Signal) error {
 	deadline := s.cfg.Now().Add(workerReadyTimeout)
+	s.mu.Lock()
+	ready, workerPID := s.readyPID, s.state.WorkerPID
+	s.mu.Unlock()
+	canProbe := ready == nil
 	for s.cfg.Now().Before(deadline) {
 		select {
 		case <-sigCh:
@@ -800,6 +826,16 @@ func (s *supervisor) waitWorkerReady(sigCh <-chan os.Signal) error {
 			s.requestStop("stop token during ready")
 			s.stopWorker()
 			return errors.New("stop during ready")
+		}
+		if !canProbe {
+			// Keep processing stops and exits even if no worker ever signals.
+			select {
+			case pid := <-ready:
+				ready = nil
+				canProbe = pid > 0 && pid == workerPID
+			case <-time.After(200 * time.Millisecond):
+			}
+			continue
 		}
 		if err := s.probeReady(s.cfg.MountPoint); err == nil {
 			// Probe passed: publish supervisor-owned process state and treat as ready.
@@ -1038,7 +1074,7 @@ func (s *supervisor) shouldRestart(code int) bool {
 	// is restartable when no stop token is present so transient startup
 	// failures cannot silently kill supervision.
 	switch code {
-	case drive9fuse.ExitOK, drive9fuse.ExitStartupPermanent:
+	case drive9fuse.ExitOK, drive9fuse.ExitStartupPermanent, mountstate.ExitTenantMigrated:
 		return false
 	case drive9fuse.ExitUsage:
 		// Exit 2 is usage only during startup. After ready it is Go's panic
@@ -1069,9 +1105,17 @@ func (s *supervisor) classifyExit(err error) (int, string) {
 		if code < 0 {
 			return 1, err.Error()
 		}
+		if code == mountstate.ExitTenantMigrated {
+			return code, mountstate.ErrTenantMigrated.Error()
+		}
 		return code, fmt.Sprintf("exit code %d", code)
 	}
 	return 1, err.Error()
+}
+
+func (s *supervisor) rejectMigratedSource() error {
+	s.setState(mountstate.SupervisorStateFailed)
+	return &SupervisorExitError{Code: mountstate.ExitTenantMigrated, Detail: mountstate.ErrTenantMigrated.Error()}
 }
 
 func (s *supervisor) recordExit(code int, reason string) {
@@ -1457,16 +1501,21 @@ func clearStaleStopToken(mountPoint string, startedAt time.Time) {
 	}
 }
 
-// ResetCircuit clears restart budget for ensure --reset style recovery.
+// ResetCircuit clears an unowned circuit-open record. A live supervisor
+// owns its restart budget in memory. Ensure remounts it with a fresh budget.
 func ResetCircuit(mountPoint string) error {
-	st, _, err := mountstate.ReadSupervisorState(mountPoint)
-	if err != nil {
-		return err
-	}
-	st.RestartCount = 0
-	st.State = mountstate.SupervisorStateStarting
-	st.LastExitReason = ""
-	return mountstate.WriteSupervisorState(mountPoint, st)
+	// Take the same lock as newSupervisor before reading, so a successor
+	// cannot publish a new generation between the read and replacement.
+	_, err := TryExclusive(mountPoint, func() error {
+		st, _, err := mountstate.ReadSupervisorState(mountPoint)
+		if err != nil || st.State != mountstate.SupervisorStateCircuitOpen {
+			return err
+		}
+		st.RestartCount = 0
+		st.LastExitReason = ""
+		return mountstate.WriteSupervisorState(mountPoint, st)
+	})
+	return err
 }
 
 // StatusSnapshot merges supervisor + process + probe for mount status.
@@ -1507,24 +1556,126 @@ type EnsureAction string
 
 const (
 	EnsureAlreadyHealthy EnsureAction = "already_healthy"
+	EnsureWait           EnsureAction = "wait"
 	EnsureAdopt          EnsureAction = "adopt"
 	EnsureRemount        EnsureAction = "remount"
 )
 
-// DecideEnsureAction chooses adopt / remount / no-op from status + flags.
+// DecideEnsureAction chooses whether to wait, adopt, remount or return success.
 // Identity is always PID+creation; missing creation fails closed so a reused
 // PID cannot skip adopt after supervisor death.
 func DecideEnsureAction(snap StatusSnapshot, restart bool) EnsureAction {
-	if restart || !snap.Healthy {
+	if restart {
 		return EnsureRemount
 	}
-	if SupervisorIdentityAlive(snap) {
-		return EnsureAlreadyHealthy
+	// The adopter can exit while CollectStatus probes the local mount.
+	// Read the result of that generation before considering another adoption.
+	if snap.SupervisorPID > 0 && snap.SupervisorCreation != 0 {
+		if snap.LastExitCode == mountstate.ExitTenantMigrated {
+			// CollectStatus may have merged an older worker exit. Verify it
+			// against the actual supervisor record in WaitForEnsure.
+			return EnsureWait
+		}
+		switch snap.State {
+		case mountstate.SupervisorStateStarting, mountstate.SupervisorStateRestarting, mountstate.SupervisorStateFailed:
+			return EnsureWait
+		}
 	}
-	if WorkerIdentityAlive(snap) {
+	if SupervisorIdentityAlive(snap) {
+		if snap.State == mountstate.SupervisorStateRunning && snap.Healthy {
+			return EnsureAlreadyHealthy
+		}
+		return EnsureWait
+	}
+	return ensureWithoutSupervisor(snap)
+}
+
+func ensureWithoutSupervisor(snap StatusSnapshot) EnsureAction {
+	if snap.Healthy && WorkerIdentityAlive(snap) {
 		return EnsureAdopt
 	}
 	return EnsureRemount
+}
+
+// WaitForEnsure resolves EnsureWait for the observed supervisor generation.
+// It refreshes the worker identity and health in snap for the caller's next action.
+func WaitForEnsure(snap *StatusSnapshot, timeout time.Duration) (EnsureAction, error) {
+	return waitForEnsure(snap, timeout, drive9fuse.ProbeMountLocalHealth)
+}
+
+func readEnsureState(snap *StatusSnapshot) (mountstate.SupervisorState, error) {
+	st, _, err := mountstate.ReadSupervisorState(snap.MountPoint)
+	if err != nil {
+		return st, fmt.Errorf("read supervisor state: %w", err)
+	}
+	if st.PID != snap.SupervisorPID || st.CreationTime != snap.SupervisorCreation {
+		return st, fmt.Errorf("supervisor changed while waiting for readiness")
+	}
+	// recordExit persists this terminal code before rejectMigratedSource
+	// publishes failed. The supervisor may die between the two writes.
+	if st.LastExitCode == mountstate.ExitTenantMigrated {
+		return st, mountstate.ErrTenantMigrated
+	}
+	if st.StopRequested || st.State == mountstate.SupervisorStateStopped || st.State == mountstate.SupervisorStateStopping {
+		return st, fmt.Errorf("supervisor stopped before becoming ready")
+	}
+	return st, nil
+}
+
+func waitForEnsure(snap *StatusSnapshot, timeout time.Duration, probeLocal func(string) error) (EnsureAction, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		alive := SupervisorIdentityAlive(*snap)
+		st, err := readEnsureState(snap)
+		if err != nil {
+			return "", err
+		}
+		if !alive || st.State == mountstate.SupervisorStateRunning {
+			// The initial snapshot can predate worker startup. Probe again,
+			// then verify ownership after the potentially blocking probe.
+			probeErr := probeLocal(snap.MountPoint)
+			alive = alive && SupervisorIdentityAlive(*snap)
+			latest, err := readEnsureState(snap)
+			if err != nil {
+				return "", err
+			}
+			if latest.WorkerPID != st.WorkerPID || latest.WorkerCreation != st.WorkerCreation {
+				if time.Now().Before(deadline) {
+					continue
+				}
+				return "", fmt.Errorf("worker changed while checking readiness")
+			}
+			st = latest
+			snap.WorkerPID, snap.WorkerCreation = st.WorkerPID, st.WorkerCreation
+			snap.State = st.State
+			snap.setLocalHealth(probeErr)
+			if !alive {
+				return ensureWithoutSupervisor(*snap), nil
+			}
+			if st.State == mountstate.SupervisorStateRunning && snap.Healthy {
+				return EnsureAlreadyHealthy, nil
+			}
+		}
+		if st.State == mountstate.SupervisorStateFailed || st.State == mountstate.SupervisorStateCircuitOpen {
+			return EnsureRemount, nil
+		}
+		if remaining := time.Until(deadline); remaining > 0 {
+			time.Sleep(min(remaining, 200*time.Millisecond))
+			continue
+		}
+		if st.State == mountstate.SupervisorStateStarting {
+			return "", fmt.Errorf("timed out waiting for supervisor startup")
+		}
+		return EnsureRemount, nil
+	}
+}
+
+func (snap *StatusSnapshot) setLocalHealth(err error) {
+	snap.Healthy = err == nil
+	snap.ProbeError = ""
+	if err != nil {
+		snap.ProbeError = err.Error()
+	}
 }
 
 func CollectStatus(mountPoint string) StatusSnapshot {
@@ -1590,17 +1741,11 @@ func CollectStatus(mountPoint string) StatusSnapshot {
 	// for seconds on a slow backend and made `drive9 mount health` exceed the
 	// e2e with_timeout budget even when the mount was fine (last_fail=mount_health
 	// while status.healthy was true under a longer wait).
-	localErr := drive9fuse.ProbeMountLocalHealth(mountPoint)
-	if localErr != nil {
-		snap.Healthy = false
-		snap.ProbeError = localErr.Error()
-		if snap.State == "" {
-			snap.State = "unhealthy"
-		}
-	} else {
-		snap.Healthy = true
-		if snap.State == "" {
-			snap.State = "running"
+	snap.setLocalHealth(drive9fuse.ProbeMountLocalHealth(mountPoint))
+	if snap.State == "" {
+		snap.State = "unhealthy"
+		if snap.Healthy {
+			snap.State = mountstate.SupervisorStateRunning
 		}
 	}
 	// Dead/reused supervisor with healthy local endpoint is not fully supervised.
@@ -1647,6 +1792,7 @@ type adoptedReadyState int
 const (
 	adoptedReadyOK adoptedReadyState = iota
 	adoptedReadyStopped
+	adoptedReadyMigrated
 	adoptedReadyFailed
 )
 
@@ -1657,10 +1803,16 @@ const (
 func (s *supervisor) waitAdoptedReady(sigCh <-chan os.Signal) adoptedReadyState {
 	deadline := s.cfg.Now().Add(workerReadyTimeout)
 	for s.cfg.Now().Before(deadline) {
-		if err := s.probeReady(s.cfg.MountPoint); err == nil {
-			_ = s.writeAuthoritativeProcessState()
-			return adoptedReadyOK
+		ready := s.probeReady(s.cfg.MountPoint) == nil
+		// An adopted worker never runs the new mount's bootstrap. Recheck
+		// the source using the credentials matched during adoption.
+		migrated := false
+		if ready && (s.cfg.MountKind == "" || s.cfg.MountKind == mountstate.MountKindFUSE) {
+			key, token, _ := requestedCredential(s.cfg)
+			migrated = client.MountSourceMigrated(context.Background(), s.cfg.Server, key, token)
 		}
+		// Honor a stop received during the status request before deciding
+		// whether migration alone should leave the worker attached.
 		select {
 		case sig := <-sigCh:
 			s.requestStop(fmt.Sprintf("signal %v during adopted ready", sig))
@@ -1673,12 +1825,18 @@ func (s *supervisor) waitAdoptedReady(sigCh <-chan os.Signal) adoptedReadyState 
 			s.stopAdoptedWorker()
 			return adoptedReadyStopped
 		}
+		if migrated {
+			return adoptedReadyMigrated
+		}
 		s.mu.Lock()
 		pid, creation := s.state.WorkerPID, s.state.WorkerCreation
 		s.mu.Unlock()
 		if !processAlive(pid, creation) {
 			s.logf("adopt: worker pid %d died before the mount became ready", pid)
 			return adoptedReadyFailed
+		}
+		if ready {
+			return adoptedReadyOK
 		}
 		s.cfg.Sleep(200 * time.Millisecond)
 	}

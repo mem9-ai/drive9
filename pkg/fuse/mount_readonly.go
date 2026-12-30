@@ -152,6 +152,10 @@ func checkFreshStartupStatus(ctx context.Context, cl *client.Client, state *moun
 		}
 		return ExitStartupTransientErr("fetch tenant status", err)
 	}
+	return applyStartupStatus(status, state)
+}
+
+func applyStartupStatus(status string, state *mountReadOnlyState) error {
 	switch status {
 	case "active", "read_only":
 		return nil

@@ -2,6 +2,18 @@ package fuse
 
 import "testing"
 
+func TestMountBootstrapKeepsDirectMountOptIn(t *testing.T) {
+	// The pinned go-fuse direct path leaves /dev/fuse open across exec.
+	for _, strict := range []bool{false, true} {
+		opts := newGoFuseMountOptionsFor("linux", MountConfig{
+			BootstrapMain: true, Exclusive: true, DirectMountStrict: strict,
+		})
+		if opts.DirectMount || opts.DirectMountStrict != strict {
+			t.Errorf("strict=%t: DirectMount=%t DirectMountStrict=%t", strict, opts.DirectMount, opts.DirectMountStrict)
+		}
+	}
+}
+
 func TestNewGoFuseMountOptionsWritebackAndCaching(t *testing.T) {
 	t.Run("linux exclusive alone leaves writeback disabled by default", func(t *testing.T) {
 		opts := newGoFuseMountOptionsFor("linux", MountConfig{

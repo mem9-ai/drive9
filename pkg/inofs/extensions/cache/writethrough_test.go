@@ -1883,3 +1883,38 @@ func TestPublishedUnrelatedDirectoriesAtMetadataCapacity(t *testing.T) {
 		t.Fatal("unrelated directory rejected", err)
 	}
 }
+
+func TestSeedMountRootKeepsPartialPageIncomplete(t *testing.T) {
+	for _, cursor := range []string{"", "more"} {
+		backend := newFullCountingFS()
+		c := New(backend, Config{DirTTL: time.Minute, EntryTTL: time.Minute, AttrTTL: time.Minute})
+		t.Cleanup(func() { _ = c.Stop(context.Background()) })
+		root := inofs.Attr{Ino: inofs.RootIno, Kind: inofs.KindDir}
+		child := inofs.Attr{Ino: 42, Kind: inofs.KindDir}
+		page := inofs.DirPage{Entries: []inofs.DirEntry{{Ino: child.Ino, Kind: child.Kind, Name: "f", Attr: &child}}, NextCursor: cursor}
+		c.SeedMountRoot(root, page, time.Now())
+		c.dirRenameMu.Lock()
+		parent, tracked := c.dirParent[child.Ino]
+		c.dirRenameMu.Unlock()
+		if !tracked || parent != root.Ino {
+			t.Fatalf("cursor=%q: seeded directory parent=%d, tracked=%v", cursor, parent, tracked)
+		}
+		if attr, err := c.GetAttr(t.Context(), child.Ino); err != nil || attr.Ino != 42 {
+			t.Fatalf("attribute missing (%+v, %v)", attr, err)
+		}
+		// The empty backend lets us distinguish a cached complete listing
+		// from the fetch required after a partial seed.
+		got, err := c.ReadDirPage(t.Context(), root.Ino, "", 128)
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls := backend.readDirPages.Load()
+		if cursor == "" {
+			if calls != 0 || len(got.Entries) != 1 || got.Entries[0].Name != "f" {
+				t.Errorf("complete seed: calls=%d entries=%v", calls, got.Entries)
+			}
+		} else if calls != 1 || len(got.Entries) != 0 {
+			t.Errorf("partial seed: calls=%d entries=%v", calls, got.Entries)
+		}
+	}
+}

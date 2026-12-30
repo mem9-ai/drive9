@@ -105,6 +105,7 @@ func mountFuseImpl(opts *mountFuseOptions) error {
 		ParallelReadBlockSize:         opts.ParallelReadBlockSize,
 		SyncRead:                      opts.SyncRead,
 		DirectMountStrict:             opts.DirectMountStrict,
+		BootstrapMain:                 opts.BootstrapMain,
 		GVisorCompat:                  opts.GVisorCompat,
 		LegacyInterruptibleMutations:  opts.LegacyInterruptibleMutations,
 		AllowOther:                    opts.AllowOther,

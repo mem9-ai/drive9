@@ -681,6 +681,11 @@ func (c *Client) tenantStatus(ctx context.Context) (tenantStatusResponse, error)
 		// then.
 		return tenantStatusResponse{}, err
 	}
+	return c.cacheTenantStatus(body)
+}
+
+// cacheTenantStatus is called with statusFetchMu held.
+func (c *Client) cacheTenantStatus(body tenantStatusResponse) (tenantStatusResponse, error) {
 	if body.MigrationCapabilities != nil && (body.MaxUploadBytes <= 0 || body.InlineThreshold <= 0) {
 		return tenantStatusResponse{}, fmt.Errorf("invalid tenant status: migration capabilities require positive max_upload_bytes and inline_threshold")
 	}

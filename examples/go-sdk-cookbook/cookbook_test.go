@@ -65,6 +65,28 @@ func ExampleClient_constructionStatusAndRawRequests() {
 	}
 }
 
+func ExampleClient_mountBootstrap() {
+	ctx := context.Background()
+	c := drive9.New("https://drive9.example.com", "owner-api-key")
+
+	// Read the main root and check for a Git workspace index before mounting.
+	boot, err := c.MountBootstrap(ctx, true)
+	if errors.Is(err, drive9.ErrMountBootstrapUnsupported) {
+		// Older servers require separate status, capabilities and root calls.
+		state, err := c.WarmMountStatus(ctx)
+		if err != nil || state == "migrated" {
+			return
+		}
+		fmt.Println("continue with individual startup checks")
+		return
+	}
+	if err != nil || boot.Tenant.MigrationState == "migrated" {
+		return
+	}
+	// A continuation cursor means this is only the first page.
+	fmt.Println(boot.Tenant.Status, boot.Root.NodeID, len(boot.Page.Entries), boot.Page.NextCursor)
+}
+
 func ExampleClient_filesystemCRUDAndMetadata() {
 	ctx := context.Background()
 	c := drive9.New("https://drive9.example.com", "api-key")
@@ -1314,8 +1336,10 @@ var coveredClientMethods = map[string]bool{
 	"GetMigrationState":                                     true,
 	"GetMigrationTenantID":                                  true,
 	"HeartbeatMountLease":                                   true,
+	"MountBootstrap":                                        true,
 	"PostMigrationEvent":                                    true,
 	"RegisterMountLease":                                    true,
+	"WarmMountStatus":                                       true,
 	"WatchAdminMigrationEvents":                             true,
 	"WriteStreamConditionalWithChecksum":                    true,
 	"WriteStreamConditionalWithChecksumAndPreCompleteCheck": true,

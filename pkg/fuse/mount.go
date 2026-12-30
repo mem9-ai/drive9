@@ -40,6 +40,9 @@ type ProfilingOptions = perf.ProfilingOptions
 
 // MountConfig carries the mount inputs the fuse stack accepts.
 type MountConfig struct {
+	BootstrapMain       bool
+	initialBootstrap    *client.MountBootstrap
+	bootstrapStart      time.Time
 	Server              string
 	APIKey              string
 	Token               string
@@ -360,6 +363,7 @@ func (p WritePolicy) String() string {
 // build-up ordering. Mount converts it to the internal MountConfig — the
 // wire-level semantics are unchanged.
 type MountOptions struct {
+	BootstrapMain bool // negotiate main root startup in the worker
 	// A non-nil map opts in to local published tools and seeds a new logical mount.
 	PublishedTools         map[string]string
 	Server                 string        // drive9 server URL
@@ -554,6 +558,7 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		ParallelReadBlockSize:         opts.ParallelReadBlockSize,
 		SyncRead:                      opts.SyncRead,
 		DirectMountStrict:             opts.DirectMountStrict,
+		BootstrapMain:                 opts.BootstrapMain,
 		GVisorCompat:                  opts.GVisorCompat,
 		LegacyInterruptibleMutations:  opts.LegacyInterruptibleMutations,
 		AllowOther:                    opts.AllowOther,
@@ -902,6 +907,10 @@ func (cfg MountConfig) serverMountPoint() (string, error) {
 }
 
 func mountWithConfig(cfg MountConfig) error {
+	readyPipe := mountstate.TakeReadyPipe()
+	if readyPipe != nil {
+		defer func() { _ = readyPipe.Close() }()
+	}
 	// filepath.Abs("") would silently select the worker's current directory.
 	if cfg.MountPoint == "" {
 		return fmt.Errorf("fuse: empty mountpoint")
@@ -921,7 +930,9 @@ func mountWithConfig(cfg MountConfig) error {
 	} else {
 		baseClient = client.New(cfg.Server, cfg.APIKey)
 	}
-	baseClient.Warm(context.Background())
+	if !cfg.BootstrapMain {
+		baseClient.Warm(context.Background())
+	}
 	// v1: one actor id tags this mount's own writes AND filters its SSE
 	// echo — separate ids would make every local commit look like a remote
 	// change and trigger needless kernel invalidations.
@@ -930,6 +941,11 @@ func mountWithConfig(cfg MountConfig) error {
 
 	mv, err := prepareMountView(context.Background(), cfg, baseClient, actorID)
 	if err != nil {
+		// Keep the foreground permanent-failure contract. A parent process
+		// needs to distinguish migration from retryable startup failures.
+		if (cfg.Supervised || readyPipe != nil) && errors.Is(err, mountstate.ErrTenantMigrated) {
+			return newMountExit(mountstate.ExitTenantMigrated, ExitReasonTenantMigrated, "", mountstate.ErrTenantMigrated)
+		}
 		return err
 	}
 	defer func() { _ = mv.close(context.Background()) }()
@@ -1127,6 +1143,7 @@ func mountWithConfig(cfg MountConfig) error {
 		}
 		ForceUnmount(cfg.MountPoint)
 	}()
+	mountstate.NotifyReady(readyPipe, os.Getpid())
 	<-serveDone
 	if shutdownTriggered.Load() {
 		shutdownOutcome.wait()
@@ -1443,6 +1460,10 @@ func resolveSyncModeByRTT(serverURL string) string {
 		return "interactive"
 	}
 	_ = resp.Body.Close()
+	return syncModeForRTT(rtt)
+}
+
+func syncModeForRTT(rtt time.Duration) string {
 	if rtt > 10*time.Millisecond {
 		return "interactive"
 	}

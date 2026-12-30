@@ -4,9 +4,14 @@ package mountsupervisor
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -584,5 +589,136 @@ func TestNewSupervisorAdoptsWorkerWrittenPidfile(t *testing.T) {
 	}
 	if !processAlive(pid, creation) {
 		t.Fatal("adoption must not stop the live worker")
+	}
+}
+
+func TestAdoptMigratedSourcePreservesLiveWorker(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, _ := startStandInWorker(t)
+	writePriorSupervisorState(t, mp, pid, creation)
+	checking, release := make(chan struct{}), make(chan struct{})
+	var checks atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if checks.Add(1) == 1 {
+			close(checking)
+		}
+		<-release
+		if r.URL.Path != "/v1/status" || r.Header.Get("Authorization") != "Bearer test-mount" {
+			t.Error("expected fresh status with the matched worker credential")
+		}
+		_, _ = w.Write([]byte(`{"status":"read_only","migration_state":"migrated"}`))
+	}))
+	defer srv.Close()
+	releaseStatus := sync.OnceFunc(func() { close(release) })
+	defer releaseStatus()
+	ps, _, err := mountstate.ReadProcessState(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps.Server, ps.APIKey, ps.CredentialKind = srv.URL, "test-mount", mountstate.CredentialKindAPIKey
+	if _, err := mountstate.WriteProcessState(mp, ps); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	s, err := newSupervisor(Config{
+		MountPoint: mp, WorkerArgs: []string{"mount", "--foreground", mp},
+		Server: srv.URL, Env: []string{"DRIVE9_API_KEY=test-mount"}, ReadyNotify: ready,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.unlock()
+	probes := 0
+	s.probeReady = func(string) error { probes++; return nil }
+	done := make(chan error, 1)
+	go func() { done <- s.loop() }()
+	select {
+	case <-checking:
+	case err := <-done:
+		t.Fatalf("adoption exited before status check: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("adoption did not reach status check")
+	}
+
+	// A second ensure sees a live supervisor and a locally healthy orphan
+	// while the migration response is still outstanding.
+	snap := CollectStatus(mp)
+	snap.Healthy = true
+	if got := DecideEnsureAction(snap, false); snap.State != mountstate.SupervisorStateStarting || got != EnsureWait {
+		t.Errorf("concurrent ensure: state=%s action=%s, want starting/wait", snap.State, got)
+	}
+	healthy := func(string) error { return nil }
+	if action, err := waitForEnsure(&snap, 0, healthy); action != "" || err == nil || errors.Is(err, mountstate.ErrTenantMigrated) {
+		t.Errorf("pending adoption must block success and cleanup: action=%q err=%v", action, err)
+	}
+	releaseStatus()
+	if action, err := waitForEnsure(&snap, 5*time.Second, healthy); action != "" || !errors.Is(err, mountstate.ErrTenantMigrated) {
+		t.Errorf("concurrent ensure: action=%q err=%v, want migrated", action, err)
+	}
+	var exit *SupervisorExitError
+	if err := <-done; !errors.As(err, &exit) || exit.Code != mountstate.ExitTenantMigrated ||
+		!strings.Contains(err.Error(), "mount the target region instead") {
+		t.Fatalf("adoption error = %v", err)
+	}
+	select {
+	case <-ready:
+		t.Fatal("published readiness for a migrated source")
+	default:
+	}
+	st, _, err := mountstate.ReadSupervisorState(mp)
+	if err != nil || st.State != mountstate.SupervisorStateFailed || st.LastExitCode != mountstate.ExitTenantMigrated ||
+		st.WorkerPID != pid || st.WorkerCreation != creation || !processAlive(pid, creation) || mountstate.StopTokenPresent(mp) {
+		t.Fatalf("expected failed adoption preserving live worker, got %+v, %v", st, err)
+	}
+	if probes != 1 || checks.Load() != 1 {
+		t.Errorf("probes = %d, status requests = %d, want one each", probes, checks.Load())
+	}
+}
+
+func TestAdoptStopDuringMigrationCheck(t *testing.T) {
+	for _, trigger := range []string{"signal", "stop token"} {
+		t.Run(trigger, func(t *testing.T) {
+			mp := t.TempDir()
+			worker := exec.CommandContext(t.Context(), "sleep", "60")
+			if err := worker.Start(); err != nil {
+				t.Fatal(err)
+			}
+			// Reap the worker promptly so the supervisor can observe its exit.
+			exited := make(chan error, 1)
+			go func() { exited <- worker.Wait() }()
+			pid := worker.Process.Pid
+			creation, err := mountstate.ProcessCreationTime(pid)
+			if err != nil || creation == 0 {
+				t.Skip("worker creation metadata unavailable")
+			}
+			writePriorSupervisorState(t, mp, pid, creation)
+			t.Cleanup(func() { _ = mountstate.ClearStopToken(mp) })
+			sigCh := make(chan os.Signal, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if trigger == "signal" {
+					sigCh <- syscall.SIGTERM
+				} else if err := mountstate.WriteStopToken(mp, "test stop"); err != nil {
+					t.Error(err)
+				}
+				_, _ = w.Write([]byte(`{"status":"read_only","migration_state":"migrated"}`))
+			}))
+			defer srv.Close()
+			s := newTestSupervisor(t, mp)
+			s.cfg.Server = srv.URL
+			s.cfg.StopTimeout = 2 * time.Second
+			s.probeReady = func(string) error { return nil }
+			if got := s.waitAdoptedReady(sigCh); got != adoptedReadyStopped || !s.isStopRequested() {
+				t.Fatalf("adopt outcome = %v, want stop before migration rejection", got)
+			}
+			select {
+			case err := <-exited:
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGTERM {
+					t.Fatalf("worker exit = %v, want SIGTERM", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("adopted worker still running")
+			}
+		})
 	}
 }
