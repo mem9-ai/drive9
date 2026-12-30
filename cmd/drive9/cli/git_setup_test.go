@@ -261,6 +261,25 @@ printf 'username=drive9\npassword=fake\n\n'
 		}
 		run("", "config", "--local", "--unset", key)
 	}
+	{
+		config := filepath.Join(home, "missing-value")
+		run("", "config", "--local", "include.path", config)
+
+		for _, later := range []string{"", "username = drive9\n"} {
+			if err := os.WriteFile(config, []byte("[credential]\nusername\n"+later), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("git", "credential", "fill")
+			cmd.Stdin = strings.NewReader(in)
+			if err := cmd.Run(); err == nil {
+				t.Errorf("native Git accepted missing username value before %q", later)
+			}
+			if checkGitHelperChain(d.Prefix, "shop", exe) == nil {
+				t.Errorf("accepted missing username value before %q", later)
+			}
+		}
+		run("", "config", "--local", "--unset", "include.path")
+	}
 	for field, bad := range map[string]string{"username": "alice", "useHttpPath": "false"} {
 		scoped := "credential." + d.Prefix + "." + field
 		key := "credential." + field

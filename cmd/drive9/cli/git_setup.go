@@ -231,6 +231,10 @@ func checkGitHelperChain(prefix, repo, exe string) error {
 		}
 		switch field {
 		case "username":
+			// Git rejects a bare username before applying later overrides.
+			if !explicit {
+				return invalid
+			}
 			username = v
 		case "usehttppath":
 			pathFlag = v
