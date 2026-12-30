@@ -3591,29 +3591,54 @@ func TestMountCmdRejectsInvalidReadAheadKB(t *testing.T) {
 }
 
 func TestBackgroundMountWaitsPastPIDFile(t *testing.T) {
-	for _, signal := range []int{123, 321, 0} {
-		ready := make(chan int, 1)
-		wait := make(chan error, 1)
-		calls := 0
-		deps := backgroundMountReadyDeps{
-			ready: ready,
-			readProcessState: func(string) (mountstate.ProcessState, string, error) {
-				calls++
-				if calls == 1 {
-					if signal > 0 {
-						ready <- signal
+	const workerPID = 123
+	for _, tc := range []struct {
+		name      string
+		signal    int
+		wantReady bool
+	}{
+		{"matching PID", workerPID, true},
+		{"different PID", 321, false},
+		{"closed without a PID", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ready := make(chan int, 1)
+			wait := make(chan error, 1)
+			now := time.Unix(100, 0)
+			calls := 0
+			terminated := false
+			deps := backgroundMountReadyDeps{
+				ready: ready,
+				readProcessState: func(string) (mountstate.ProcessState, string, error) {
+					calls++
+					if calls == 1 {
+						if tc.signal != 0 {
+							ready <- tc.signal
+						}
+						close(ready)
 					}
-					close(ready)
-					if signal != 123 {
-						wait <- errors.New("worker failed")
+					return mountstate.ProcessState{PID: workerPID}, "", nil
+				},
+				now:   func() time.Time { return now },
+				sleep: func(d time.Duration) { now = now.Add(d) },
+				terminate: func(pid int, _ time.Duration) error {
+					if pid != workerPID {
+						t.Fatalf("terminated pid %d, want %d", pid, workerPID)
 					}
+					// Keep the worker alive until the readiness deadline.
+					terminated = true
+					wait <- nil
+					return nil
+				},
+			}
+			err := waitForBackgroundMountReadyWithDeps(t.TempDir(), workerPID, wait, "", time.Second, deps)
+			if tc.wantReady {
+				if err != nil || terminated || calls < 2 {
+					t.Fatalf("calls=%d terminated=%t err=%v", calls, terminated, err)
 				}
-				return mountstate.ProcessState{PID: 123}, "", nil
-			},
-		}
-		err := waitForBackgroundMountReadyWithDeps(t.TempDir(), 123, wait, "", time.Second, deps)
-		if (err == nil) != (signal == 123) || (err == nil && calls < 2) {
-			t.Errorf("signal=%d calls=%d err=%v", signal, calls, err)
-		}
+			} else if err == nil || !strings.Contains(err.Error(), "timed out") || !terminated {
+				t.Fatalf("expected timeout and termination, got terminated=%t err=%v", terminated, err)
+			}
+		})
 	}
 }

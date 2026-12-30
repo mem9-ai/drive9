@@ -1597,8 +1597,6 @@ func newGoFuseMountOptionsFor(goos string, cfg MountConfig) *gofuse.MountOptions
 		DirectMountStrict:    cfg.DirectMountStrict,
 	}
 	if goos == "linux" {
-		// Try mount(2) as root. Keep fusermount fallback in containers without CAP_SYS_ADMIN.
-		opts.DirectMount = cfg.BootstrapMain && os.Geteuid() == 0 && !cfg.DirectMountStrict
 		if cfg.ReadAheadKB != nil {
 			// Bind the post-WaitMount BDI update to this server, even if the
 			// target is replaced by another Drive9 mount before we open it.
