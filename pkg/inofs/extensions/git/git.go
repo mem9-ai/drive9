@@ -1153,14 +1153,26 @@ func (g *FS) maybeArmFromIndex(ctx context.Context) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	idx, rev, err := g.cl.ReadGitWorkspaceIndex(ctx)
+	indexCtx := ctx
+	if g.bootstrapState.Load() == bootstrapDiscover {
+		// The index is only a hint. Reserve half of the remaining discovery
+		// budget for the registry, including when the caller has a shorter deadline.
+		budget := defaultStartProbeTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline))
+		}
+		var cancel context.CancelFunc
+		indexCtx, cancel = context.WithTimeout(ctx, budget/2)
+		defer cancel()
+	}
+	idx, rev, err := g.cl.ReadGitWorkspaceIndex(indexCtx)
 	if err != nil {
 		g.cfg.Logger.Debug("read git workspace index failed", zap.Error(err))
 		if ctx.Err() != nil || g.bootstrapState.Load() != bootstrapDiscover {
 			return false
 		}
-		// The index is a hint. A malformed or oversized document may never
-		// become readable, so let the authoritative registry decide routing.
+		// A failed or timed-out hint cannot establish dormancy. Use the
+		// authoritative registry with the original discovery context.
 		g.mu.Lock()
 		g.armed = true
 		g.dormantConfirmed = false

@@ -43,6 +43,8 @@ func TestBootstrapUnreadableIndexUsesRegistry(t *testing.T) {
 	}{
 		{"malformed", false},
 		{"oversized", true},
+		{"timeout-empty", false},
+		{"timeout-registered", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -55,11 +57,18 @@ func TestBootstrapUnreadableIndexUsesRegistry(t *testing.T) {
 			if tc.registered {
 				mock.addWorkspace(client.GitWorkspace{WorkspaceID: "ws", RootPath: "/repo"})
 			}
+			timeout := tc.name == "timeout-empty" || tc.name == "timeout-registered"
 			var registryDown atomic.Bool
-			registryDown.Store(true)
+			registryDown.Store(!timeout)
+			var indexReads atomic.Int32
 			g := newDeferredGitFS(t, mem, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v1/fs" + client.GitWorkspaceIndexPath:
+					if timeout {
+						indexReads.Add(1)
+						<-r.Context().Done()
+						return
+					}
 					if tc.name == "oversized" {
 						w.Header().Set("Content-Length", strconv.Itoa(client.MaxGitWorkspaceIndexBytes+1))
 					} else if r.Method == http.MethodGet {
@@ -78,10 +87,18 @@ func TestBootstrapUnreadableIndexUsesRegistry(t *testing.T) {
 			create := func() (inofs.Attr, inofs.File, error) {
 				return g.Create(ctx, repo.Ino, "new", 0o644, uint32(os.O_CREATE|os.O_RDWR))
 			}
-			if _, _, err := create(); !errors.Is(err, inofs.ErrAgain) {
-				t.Fatalf("create before list = %v, want EAGAIN", err)
+			if timeout {
+				// The index never responds. Reserve enough of the caller's
+				// deadline to discover the registry and finish the write.
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Second)
+				defer cancel()
+			} else {
+				if _, _, err := create(); !errors.Is(err, inofs.ErrAgain) {
+					t.Fatalf("create before list = %v, want EAGAIN", err)
+				}
+				registryDown.Store(false)
 			}
-			registryDown.Store(false)
 			attr, fh, err := create()
 			if err != nil {
 				t.Fatal(err)
@@ -91,6 +108,9 @@ func TestBootstrapUnreadableIndexUsesRegistry(t *testing.T) {
 			}
 			if err := fh.Release(ctx); err != nil {
 				t.Fatal(err)
+			}
+			if timeout && (indexReads.Load() != 1 || ctx.Err() != nil) {
+				t.Fatalf("index attempts = %d, caller error = %v", indexReads.Load(), ctx.Err())
 			}
 			if IsGitIno(attr.Ino) != tc.registered || mock.listCalls.Load() != 1 {
 				t.Fatalf("git inode = %v, registry calls = %d", IsGitIno(attr.Ino), mock.listCalls.Load())
