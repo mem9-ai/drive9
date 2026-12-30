@@ -58,6 +58,7 @@ type fakeV2 struct {
 
 	readEchoOff      bool   // classic GETs omit the identity echo (redirect shape); HEADs keep it
 	completeEcho     bool   // complete responses echo the landed identity (default on)
+	omitCompleteRev  bool   // complete responses omit the optional revision
 	readEchoOverride string // classic GETs echo this instead of the stored id
 	readBodyOverride string // classic GETs serve these bytes instead of the stored content
 	// afterComplete runs (under f.mu) right after a completion landed its
@@ -689,32 +690,29 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.mu.Lock()
 			revision := int64(f.completes)
+			landedPath := ""
 			if strings.HasPrefix(r.URL.Path, "/v2/uploads/u1/") && f.lastPatch != nil {
 				// The PATCH session: land its dirty blocks on the target.
+				landedPath = f.lastPatch.path
 				f.applyPatchLocked()
 				if f.createRev > 0 {
 					revision = f.createRev
 				}
 			} else {
-				path := ""
 				if len(f.creates) > 0 {
-					path = f.creates[len(f.creates)-1]
+					landedPath = f.creates[len(f.creates)-1]
 				}
 				var content []byte
 				for _, p := range body.Parts {
 					content = append(content, f.blocks[p.ETag]...)
 				}
-				if path != "" && len(content) > 0 {
+				if landedPath != "" && len(content) > 0 {
 					if f.legacy {
-						f.classic[path] = string(content) // degraded session
+						f.classic[landedPath] = string(content) // degraded session
 					} else {
-						f.extent[path] = string(content)
+						f.extent[landedPath] = string(content)
 					}
 				}
-			}
-			landedPath := ""
-			if len(f.creates) > 0 {
-				landedPath = f.creates[len(f.creates)-1]
 			}
 			landedID := f.ids[landedPath]
 			if landedPath != "" && landedID == "" {
@@ -724,6 +722,7 @@ func newFakeV2(t *testing.T) *fakeV2 {
 				landedID = fmt.Sprintf("res-%d", f.nextID)
 				f.ids[landedPath] = landedID
 			}
+			omitRev := f.omitCompleteRev
 			if hook := f.afterComplete; hook != nil {
 				hook(landedPath)
 			}
@@ -735,7 +734,10 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			f.mu.Unlock()
 			// Echo the landed object's identity: the client captures it
 			// as the ownership proof for post-upload stat outages.
-			completion := map[string]any{"status": "completed", "revision": revision}
+			completion := map[string]any{"status": "completed"}
+			if !omitRev {
+				completion["revision"] = revision
+			}
 			if f.completeEcho {
 				completion["resource_id"] = landedID
 			}
@@ -4441,6 +4443,8 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 		{"lost-floor-padded", padded, "\x00da\x00\x00\x00", 4, 3, nil},
 		{"lost-floor-edited-prefix", padded, "\x00XX", 3, 2, client.ErrConflict},
 		{"lost-floor-edited-hole", padded, "ada", 3, 2, client.ErrConflict},
+		{"floor-missing-rev-edited", "data", "XX", 4, 2, client.ErrConflict},
+		{"floor-missing-rev-intact", "data", "da\x00\x00", 4, 3, nil},
 		{"truncate-zero-then-regrow", "data", "\x00\x00\x00\x00", 4, 3, nil},
 		{"transient-before-floor", "data", "\x00\x00\x00\x00", 4, 3, nil},
 		{"same-size-edit-after-floor", "data", "xxxx", 4, 2, client.ErrConflict},
@@ -4469,9 +4473,25 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			if err := b.FlushFile(ctx, ino); err == nil || b.hasCreateID(ino) || !b.HasUncommitted(ino) {
 				t.Fatalf("lost PATCH reply = %v, want confirmed reservation", err)
 			}
+			var read atomic.Bool
+			missingFloorRev := strings.HasPrefix(tc.name, "floor-missing-rev-")
 			f.mu.Lock()
 			delete(f.statFail, "/tmp")
 			f.losePatchReply, f.afterComplete = false, nil
+			if missingFloorRev {
+				f.omitCompleteRev = true
+				f.afterComplete = func(path string) {
+					f.omitCompleteRev, f.afterComplete = false, nil
+					if f.createRev != 3 || f.extent[path] != "da" {
+						t.Errorf("floor landed %q at rev %d, want da at rev 3", f.extent[path], f.createRev)
+					}
+					read.Store(false) // Require a read-back after the floor PATCH.
+					if tc.name == "floor-missing-rev-edited" {
+						f.createRev, f.extent[path] = 4, "XX"
+						f.blocks[sha256Hex([]byte("XX"))] = []byte("XX")
+					}
+				}
+			}
 			reserved := b.reservedCreate[ino]
 			if reserved.created.ResourceID != f.createdID || reserved.created.Revision != 1 || f.createRev != 2 || f.extent["/tmp"] != tc.initial {
 				t.Errorf("reservation = %+v, remote = %s/%d %q", reserved, f.createdID, f.createRev, f.extent["/tmp"])
@@ -4487,11 +4507,10 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 				b.recordTruncate(ino, 0)
 				b.recordTruncate(ino, 4)
 			}
-			if lostFloor || tc.name == "shrink-then-grow" {
+			if lostFloor || missingFloorRev || tc.name == "shrink-then-grow" {
 				b.recordTruncate(ino, int64(len(tc.initial)/2))
 				b.recordTruncate(ino, int64(len(tc.initial)))
 			}
-			var read atomic.Bool
 			onRead := func(string, string, context.Context) {
 				read.Store(true)
 				if lostFloor || tc.name == "followup-lost-patch" {
@@ -4580,9 +4599,9 @@ func TestExtentLostCreateAndPatchReplies(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) || !read.Load() || b.HasUncommitted(ino) != (tc.wantErr != nil) {
 				t.Fatalf("retry = %v, read = %t, uncommitted = %t", err, read.Load(), b.HasUncommitted(ino))
 			}
-			if tc.name == "edit-after-verification" {
-				if err := b.FlushFile(ctx, ino); !errors.Is(err, client.ErrConflict) {
-					t.Fatalf("flush after conflict = %v", err)
+			if tc.name == "edit-after-verification" || tc.name == "floor-missing-rev-edited" {
+				if err := b.FlushFile(ctx, ino); !errors.Is(err, client.ErrConflict) || !b.HasUncommitted(ino) {
+					t.Fatalf("flush after conflict = %v, uncommitted = %t", err, b.HasUncommitted(ino))
 				}
 			}
 			if rev, size := b.publishedState(ino); err == nil && (rev != tc.wantRev || size != int64(len(tc.want)) || b.isFreshCreate(ino)) {

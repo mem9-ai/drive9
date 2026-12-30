@@ -1722,8 +1722,8 @@ func (img reservedPatchImage) verify(ctx context.Context, rc io.Reader) error {
 	return nil
 }
 
-// A lost PATCH reply is only recoverable if the same inode holds the
-// entire attempted image, including holes, throughout the read-back.
+// Without an echoed PATCH revision, the same inode must hold the entire
+// attempted image, including holes, throughout the read-back.
 func (b *Bridge) verifyReservedPatch(ctx context.Context, ino meta.Ino, path string, reserved reservedExtentCreate, st *client.StatResult) (*client.StatResult, reservedExtentCreate, error) {
 	if st.ResourceID != reserved.created.ResourceID {
 		return nil, reservedExtentCreate{}, client.ErrResourceMismatch
@@ -1767,8 +1767,6 @@ func (b *Bridge) applyTruncateFloor(ctx context.Context, ino meta.Ino, path stri
 		return err
 	}
 	if nextRev <= 0 {
-		// Only a completion without a revision still needs to advance
-		// the reservation. Keep the prefix captured for the floor PATCH.
 		b.mu.Lock()
 		res, ok := b.reservedCreate[ino]
 		b.mu.Unlock()
@@ -1779,17 +1777,15 @@ func (b *Bridge) applyTruncateFloor(ctx context.Context, ino meta.Ino, path stri
 		if serr != nil {
 			return serr
 		}
-		nextRev = nst.Revision
 		if ok {
-			if nst.ResourceID != res.created.ResourceID {
-				return client.ErrResourceMismatch
+			// HEAD may already reflect a same-size edit by another writer.
+			after, _, verr := b.verifyReservedPatch(ctx, ino, path, res, nst)
+			if verr != nil {
+				return verr
 			}
-			if !res.sentValid || nextRev <= res.created.Revision || nst.Size != res.sent.size {
-				return client.ErrConflict
-			}
-			b.mu.Lock()
-			b.reservedCreate[ino] = res.advance(nextRev, res.sent)
-			b.mu.Unlock()
+			nextRev = after.Revision
+		} else {
+			nextRev = nst.Revision
 		}
 	}
 	st.Revision = nextRev
