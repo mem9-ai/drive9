@@ -12,11 +12,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"golang.org/x/net/http2"
 
 	"github.com/mem9-ai/drive9/internal/testtidb"
 	"github.com/mem9-ai/drive9/pkg/backend"
@@ -24,6 +27,24 @@ import (
 	"github.com/mem9-ai/drive9/pkg/s3client"
 	"github.com/mem9-ai/drive9/pkg/server"
 )
+
+func TestIsTransientWriteErrorHTTP2(t *testing.T) {
+	for _, err := range []error{
+		http2.StreamError{StreamID: 1, Code: http2.ErrCodeInternal},
+		http2.GoAwayError{LastStreamID: 3, ErrCode: http2.ErrCodeNo}, //nolint:staticcheck // Exercise legacy x/net transport errors.
+		errors.New("stream error: stream ID 1; INTERNAL_ERROR; received from peer"),
+		errors.New("http2: server sent GOAWAY and closed the connection"),
+		errors.New("http2: ENHANCE_YOUR_CALM"),
+	} {
+		wrapped := &url.Error{Op: "Put", URL: "https://example.com", Err: err}
+		if !IsTransientWriteError(wrapped) || !isV2MetaRetryableTransportError(t.Context(), wrapped) {
+			t.Errorf("expected retry for %v", wrapped)
+		}
+	}
+	if IsTransientWriteError(&StatusError{StatusCode: http.StatusForbidden, Message: "INTERNAL_ERROR"}) {
+		t.Error("HTTP/2 text overrode a permanent HTTP status")
+	}
+}
 
 func newTestClient(t *testing.T) (*Client, func()) {
 	t.Helper()

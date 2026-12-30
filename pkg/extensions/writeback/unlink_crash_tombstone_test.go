@@ -269,8 +269,16 @@ func TestUnlinkWithQueuedOverwriteDoesNotResurrectAfterCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// unlink(2) with no open fd: bounded wait on the held upload, stat 200,
-	// DELETE, then purgeStaging's preserve-local cancel of the overwrite.
+	// A timed-out unlink cannot race DELETE against the active PUT.
+	if _, err := s.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: path}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unlink during active upload: %v", err)
+	}
+	if s.deletes.Load() != 0 || !s.wb.queue.InFlight(path) {
+		t.Fatal("timed-out unlink disturbed the active overwrite")
+	}
+	// Return a transient error. The retrying overwrite can now be discarded
+	// without waiting for another PUT to succeed.
+	s.release <- struct{}{}
 	if _, err := s.ch.Dispatch(ctx, &fs.Op{Kind: fs.OpUnlink, Path: path}); err != nil {
 		t.Fatalf("unlink: %v", err)
 	}

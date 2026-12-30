@@ -741,12 +741,7 @@ func (cq *CommitQueue) RecoverPending() {
 // completes (including post-commit cleanup). This prevents namespace
 // operations from racing with background commits.
 func (cq *CommitQueue) WaitPath(path string) {
-	cq.mu.Lock()
-	cq.forceDelayedPathLocked(path, true)
-	cq.mu.Unlock()
-	for cq.HasPath(path) {
-		time.Sleep(50 * time.Millisecond)
-	}
+	cq.WaitPathContext(context.Background(), path, -1)
 }
 
 // WaitPathTimeout is like WaitPath but returns false if the path is still
@@ -756,7 +751,7 @@ func (cq *CommitQueue) WaitPathTimeout(path string, pollInterval time.Duration) 
 	cq.mu.Lock()
 	// Repeated polling must not bypass retry backoff. Only flush an
 	// initial coalesced truncate here.
-	cq.forceDelayedPathLocked(path, false)
+	cq.forceDelayedPathLocked(path)
 	_, inflight := cq.inFlight[path]
 	queued := cq.hasQueuedPathLocked(path)
 	immediate := cq.hasImmediatePathLocked(path)
@@ -781,28 +776,37 @@ func (cq *CommitQueue) WaitPathDeadline(path string, timeout time.Duration) bool
 // WaitPathContext waits until path is idle, respecting ctx cancellation and
 // timeout, and returns false if path remains busy when either expires.
 func (cq *CommitQueue) WaitPathContext(ctx context.Context, path string, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	cq.mu.Lock()
-	cq.forceDelayedPathLocked(path, true)
-	cq.mu.Unlock()
-	for cq.HasPath(path) {
-		if !time.Now().Before(deadline) || (ctx != nil && ctx.Err() != nil) {
-			return false
-		}
-		timer := time.NewTimer(50 * time.Millisecond)
-		if ctx != nil {
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				timer.Stop()
-				return false
-			}
-		} else {
-			<-timer.C
-		}
-		timer.Stop()
+	if ctx.Err() != nil {
+		return false
 	}
-	return true
+	cq.mu.Lock()
+	cq.forceDelayedPathLocked(path)
+	cq.mu.Unlock()
+	return waitCommitIdle(ctx, timeout, func() bool { return cq.HasPath(path) })
+}
+
+// A negative timeout disables the deadline but still honors cancellation.
+func waitCommitIdle(ctx context.Context, timeout time.Duration, busy func() bool) bool {
+	if !busy() {
+		return true
+	}
+	if timeout >= 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return !busy()
+		case <-ticker.C:
+			if !busy() {
+				return true
+			}
+		}
+	}
 }
 
 // InFlight reports whether a worker is actively committing path right now.
@@ -925,75 +929,37 @@ func (cq *CommitQueue) HasUncanceledPath(path string) bool {
 // WaitPrefix blocks until all in-flight or queued commits under the given
 // prefix complete. Used by Rename to wait for descendant commits.
 func (cq *CommitQueue) WaitPrefix(prefix string) {
-	cq.mu.Lock()
-	cq.forceDelayedPrefixLocked(prefix)
-	cq.mu.Unlock()
-	for {
-		cq.mu.Lock()
-		found := false
-		for p := range cq.inFlight {
-			if strings.HasPrefix(p, prefix) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			for _, e := range cq.queue {
-				if strings.HasPrefix(e.Path, prefix) {
-					found = true
-					break
-				}
-			}
-		}
-		if !found {
-			found = cq.hasImmediatePrefixLocked(prefix)
-		}
-		cq.mu.Unlock()
-		if !found {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	cq.WaitPrefixContext(context.Background(), prefix, -1)
 }
 
-// WaitPrefixTimeout waits for all in-flight and queued entries under the
-// given prefix to drain, or returns when the timeout elapses. Unlike
-// WaitPrefix, it is bounded so callers like Rmdir do not block
-// indefinitely if the commit queue is stuck or slow.
+// WaitPrefixTimeout waits for all commits under prefix to drain within timeout.
 func (cq *CommitQueue) WaitPrefixTimeout(prefix string, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
+	return cq.WaitPrefixContext(context.Background(), prefix, timeout)
+}
+
+// WaitPrefixContext is the cancelable version of WaitPrefixTimeout.
+func (cq *CommitQueue) WaitPrefixContext(ctx context.Context, prefix string, timeout time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	cq.mu.Lock()
 	cq.forceDelayedPrefixLocked(prefix)
 	cq.mu.Unlock()
-	for {
+	return waitCommitIdle(ctx, timeout, func() bool {
 		cq.mu.Lock()
-		found := false
+		defer cq.mu.Unlock()
 		for p := range cq.inFlight {
 			if strings.HasPrefix(p, prefix) {
-				found = true
-				break
+				return true
 			}
 		}
-		if !found {
-			for _, e := range cq.queue {
-				if strings.HasPrefix(e.Path, prefix) {
-					found = true
-					break
-				}
+		for _, e := range cq.queue {
+			if strings.HasPrefix(e.Path, prefix) {
+				return true
 			}
 		}
-		if !found {
-			found = cq.hasImmediatePrefixLocked(prefix)
-		}
-		cq.mu.Unlock()
-		if !found {
-			return true // drained
-		}
-		if time.Now().After(deadline) {
-			return false // timed out
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+		return cq.hasImmediatePrefixLocked(prefix)
+	})
 }
 
 // CancelPath marks currently queued or in-flight entries for path as canceled,
@@ -1651,9 +1617,10 @@ func (cq *CommitQueue) stopDelayedLocked(entry *CommitEntry) {
 	}
 }
 
-func (cq *CommitQueue) forceDelayedPathLocked(path string, includeRetries bool) {
+// Metadata waits force a coalesced truncate, but leave retry timers alone.
+func (cq *CommitQueue) forceDelayedPathLocked(path string) {
 	for entry := range cq.delayed {
-		if entry.Path == path && (includeRetries || !entry.dispatched) {
+		if entry.Path == path && !entry.dispatched {
 			cq.dispatchDelayedLocked(entry)
 		}
 	}
@@ -1661,7 +1628,7 @@ func (cq *CommitQueue) forceDelayedPathLocked(path string, includeRetries bool) 
 
 func (cq *CommitQueue) forceDelayedPrefixLocked(prefix string) {
 	for entry := range cq.delayed {
-		if strings.HasPrefix(entry.Path, prefix) {
+		if !entry.dispatched && strings.HasPrefix(entry.Path, prefix) {
 			cq.dispatchDelayedLocked(entry)
 		}
 	}

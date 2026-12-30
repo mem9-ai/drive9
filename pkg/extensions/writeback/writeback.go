@@ -99,7 +99,7 @@ type Options struct {
 
 	// RemoteCommitWaitTimeout bounds metadata-op waits for a path's pending
 	// commit (v1 lockWritableRemoteCommitPath budget): 0 uses the 5s
-	// default, negative disables the bound (wait unconditionally).
+	// default, negative disables the timeout for cancelable callers.
 	RemoteCommitWaitTimeout time.Duration
 
 	// InterruptibleCommits keeps commit contexts bound to the FUSE cancel
@@ -1493,7 +1493,14 @@ func (w *Writeback) MarkPathUnlinked(p string) error {
 		w.submitOrphanedCacheForRollback(p, false)
 		return serr
 	}
-	w.waitUploaderPath(p)
+	release, err := w.lockUnlinkUploader(context.Background(), p)
+	if err != nil {
+		rb.Rollback()
+		w.submitOrphanedCacheForRollback(p, false)
+		return err
+	}
+	defer release()
+	w.uploader.CancelQueued(p)
 	// The name is going away NOW (the facade invokes this before FS.Unlink
 	// replies OK): the pending overlays must stop answering lookups for it,
 	// or a re-creator racing the deferred remote DELETE reads the old entry
@@ -1549,10 +1556,33 @@ func (w *Writeback) MarkPathUnlinked(p string) error {
 	return nil
 }
 
-// WaitPathUnlinkUploads drains previously accepted transfers before the
-// facade excludes opens. Transfers submitted by a racing close are checked
-// again after the facade has acquired the name.
-func (w *Writeback) WaitPathUnlinkUploads(p string) { w.waitUploaderPath(p) }
+// WaitPathUnlinkUploads lets an active transfer settle before the facade
+// excludes opens. Queued work can be canceled once unlink owns the name.
+func (w *Writeback) WaitPathUnlinkUploads(ctx context.Context, path string) error {
+	if w.uploader == nil {
+		return nil
+	}
+	ctx, cancel := w.uploadWaitContext(ctx)
+	defer cancel()
+	if err := w.waitUploaderSubmit(ctx, path); err != nil {
+		return err
+	}
+	return w.uploader.WaitPathCtx(ctx, path)
+}
+
+// Take the gate before pathLocks, just like a worker. A retry scheduled by
+// the last attempt can now be canceled without racing another PUT.
+func (w *Writeback) lockUnlinkUploader(ctx context.Context, path string) (func(), error) {
+	if w.uploader == nil {
+		return func() {}, nil
+	}
+	ctx, cancel := w.uploadWaitContext(ctx)
+	defer cancel()
+	if err := w.waitUploaderSubmit(ctx, path); err != nil {
+		return nil, err
+	}
+	return w.uploader.acquirePathCtx(ctx, path)
+}
 
 // PrepareOpenUnlink coordinates open-file unlink across both anonymous
 // last-link unlinks (survivor == "") and hardlink-survivor unlinks
@@ -1582,7 +1612,7 @@ func (w *Writeback) WaitPathUnlinkUploads(p string) { w.waitUploaderPath(p) }
 //  4. abort (runs on lease-loss or pre-commit failure): preserves any stripped
 //     queued entry as PendingConflict on rollback, releases path lock(s), and
 //     closes unused prepared tempfiles.
-func (w *Writeback) PrepareOpenUnlink(p, survivor string) (
+func (w *Writeback) PrepareOpenUnlink(ctx context.Context, p, survivor string) (
 	acquireLock func(aborted func() bool) error,
 	commit func(aborted func() bool, linearizeNoWAL func() bool) error,
 	finalize func(),
@@ -1601,10 +1631,14 @@ func (w *Writeback) PrepareOpenUnlink(p, survivor string) (
 		newCacheGen      uint64
 		unlinkWatch      *unlinkPathWatch
 		queueSeqWin      *CommitSeqWindow
+		releaseUpload    func()
 		releaseWatchOnce sync.Once
 	)
 	releaseUnlinkWatch := func() {
 		releaseWatchOnce.Do(func() {
+			if releaseUpload != nil {
+				releaseUpload()
+			}
 			if queueSeqWin != nil {
 				queueSeqWin.End()
 				queueSeqWin = nil
@@ -1615,16 +1649,14 @@ func (w *Writeback) PrepareOpenUnlink(p, survivor string) (
 			}
 		})
 	}
-	w.waitUploaderPath(p)
-	if hasSurvivor {
-		w.waitUploaderPath(survivor)
-	} else {
+	snapshotErr = w.WaitPathUnlinkUploads(ctx, p)
+	if snapshotErr == nil && !hasSurvivor {
 		unlinkWatch = w.acquireUnlinkWatch(p)
 		if w.queue != nil {
 			queueSeqWin = w.queue.BeginCommitSeqWindow(p, "")
 		}
 		prepStamp = w.currentUnlinkContentStamp(p)
-		_, prepared, snapshotErr = w.prepareUnlinkSnapshots(p)
+		_, prepared, snapshotErr = w.prepareUnlinkSnapshots(ctx, p)
 	}
 	isAborted := func() bool {
 		return w.rolledBack.Load() || (w.queue != nil && w.queue.isAbandoned()) || (extAborted != nil && extAborted())
@@ -1734,9 +1766,18 @@ func (w *Writeback) PrepareOpenUnlink(p, survivor string) (
 			releaseUnlinkWatch()
 			return snapshotErr
 		}
-		w.waitUploaderPath(p)
 		if hasSurvivor {
-			w.waitUploaderPath(survivor)
+			if err := w.waitUploaderPath(ctx, survivor); err != nil {
+				return err
+			}
+		}
+		var err error
+		releaseUpload, err = w.lockUnlinkUploader(ctx, p)
+		if err != nil {
+			releaseUnlinkWatch()
+			return err
+		}
+		if hasSurvivor {
 			cancelStaleSurvivor := func() {
 				if w.opts.Staging == nil || w.opts.Staging.Pending == nil || w.queue == nil {
 					return
@@ -1824,7 +1865,7 @@ func (w *Writeback) PrepareOpenUnlink(p, survivor string) (
 			releasePathLock()
 			closePrepared()
 			prepStamp = w.currentUnlinkContentStamp(p)
-			_, prepared, snapshotErr = w.prepareUnlinkSnapshots(p)
+			_, prepared, snapshotErr = w.prepareUnlinkSnapshots(ctx, p)
 			if snapshotErr != nil {
 				releaseUnlinkWatch()
 				return snapshotErr
@@ -2172,6 +2213,7 @@ func (w *Writeback) PrepareOpenUnlink(p, survivor string) (
 		return nil
 	}
 	finalize = func() {
+		w.uploader.CancelQueued(p)
 		if hasSurvivor && movedCache && oldCacheGen != 0 && newCacheGen != 0 {
 			w.regMu.Lock()
 			cands := make([]*bufferingHandle, 0, len(w.liveByPath[survivor]))
@@ -2206,7 +2248,7 @@ func (w *Writeback) PreparePathUnlink(p string, hasSurvivor bool) func(bool) err
 	if hasSurvivor && w.survivorOf != nil {
 		survivor, _ = w.survivorOf(p)
 	}
-	acquireLock, commit, finalize, abort := w.PrepareOpenUnlink(p, survivor)
+	acquireLock, commit, finalize, abort := w.PrepareOpenUnlink(context.Background(), p, survivor)
 	return func(doCommit bool) error {
 		if !doCommit {
 			abort()
@@ -2263,8 +2305,8 @@ type preparedUnlinkSnapshot struct {
 	staged  bool
 }
 
-func (w *Writeback) prepareUnlinkSnapshots(p string) ([]*bufferingHandle, []preparedUnlinkSnapshot, error) {
-	snapCtx, cancel := w.withUnlinkSnapTimeout(context.Background())
+func (w *Writeback) prepareUnlinkSnapshots(ctx context.Context, p string) ([]*bufferingHandle, []preparedUnlinkSnapshot, error) {
+	snapCtx, cancel := w.withUnlinkSnapTimeout(ctx)
 	defer cancel()
 
 	var clean []cleanSnapTarget
@@ -2301,7 +2343,6 @@ func (w *Writeback) prepareUnlinkSnapshots(p string) ([]*bufferingHandle, []prep
 			return nil, nil, snapCtx.Err()
 		}
 	}
-	w.waitUploaderPath(p)
 	var prepared []preparedUnlinkSnapshot
 	var firstErr error
 	for _, t := range clean {
@@ -2997,11 +3038,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// is active, writable opens also wait on queued overwrites that
 			// may promote a placeholder onto extent layout.
 			if w.queue != nil && w.queue.HasPath(op.Path) {
-				if _, serr := w.opts.Client.StatCtx(ctx, w.remotePath(op.Path)); serr != nil && client.IsNotFound(serr) {
-					w.waitPathCommitCtx(ctx, op.Path)
-					waitedForCommit = true
-				} else if w.opts.ExtentOpener != nil && flags&(uint32(syscall.O_WRONLY)|uint32(syscall.O_RDWR)) != 0 {
-					w.waitPathCommitCtx(ctx, op.Path)
+				_, serr := w.opts.Client.StatCtx(ctx, w.remotePath(op.Path))
+				if client.IsNotFound(serr) || (w.opts.ExtentOpener != nil && flags&uint32(syscall.O_WRONLY|syscall.O_RDWR) != 0) {
+					if !w.waitPathCommitCtx(ctx, op.Path) {
+						return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
+					}
 					waitedForCommit = true
 				}
 			}
@@ -3139,7 +3180,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			st, statErr = *op.OpenAttr, nil
 		} else {
 			if w.opts.ExtentOpener != nil && w.queue != nil && w.queue.HasPath(op.Path) {
-				w.waitPathCommitCtx(ctx, op.Path)
+				if !w.waitPathCommitCtx(ctx, op.Path) {
+					return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
+				}
 				waitedForCommit = true
 			}
 			probeEpoch = w.landedClearEpoch.Load()
@@ -3171,12 +3214,13 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// async queue but has not landed yet. Wait for OUR entry (it is
 			// this mount's own data) instead of claiming a fresh empty
 			// create that would race the queued image.
-			if w.waitPathCommitCtx(ctx, op.Path) {
-				waitedForCommit = true
-				probeEpoch = w.landedClearEpoch.Load()
-				remoteProbed = false
-				st, statErr = w.probeExisting(ctx, next, op.Path)
+			if !w.waitPathCommitCtx(ctx, op.Path) {
+				return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
 			}
+			waitedForCommit = true
+			probeEpoch = w.landedClearEpoch.Load()
+			remoteProbed = false
+			st, statErr = w.probeExisting(ctx, next, op.Path)
 		}
 		if statErr != nil && client.IsNotFound(statErr) && w.wbCache != nil && w.uploader != nil {
 			// Same pending-cache visibility for the .dat/.meta track: a
@@ -3307,14 +3351,12 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				}
 			}
 		}
-		// unlink orchestration: drain in-flight commits for the path,
-		// mark open handles anonymous (the fd keeps serving its buffer but
-		// Release must not resurrect the name), DELETE remotely, then
-		// cancel anything still queued. A failed DELETE rolls the anonymous
-		// marking back — a transient error must not silently drop buffered
-		// writes — and only a genuine 404 skips the remote call.
-		// under the writeback policy, an unlink of
-		// a hardlinked file with live writers rebinds them onto a verified
+		// Mark open handles anonymous (the fd keeps serving its buffer but
+		// Release must not resurrect the name), serialize DELETE with any
+		// active upload, then discard the staged image. A failed DELETE rolls
+		// the anonymous marking back and leaves buffered writes intact.
+		// Under the writeback policy, an unlink of a hardlinked file with
+		// live writers rebinds them onto a verified
 		// surviving alias (after flushing their pending image) instead of
 		// discarding the buffer — the fd keeps writing to the survivor.
 		if op.Kind == fs.OpUnlink && w.opts.Policy == PolicyWriteBack && w.survivorOf != nil {
@@ -3345,7 +3387,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 							return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
 						}
 					}
-					w.waitUploaderPath(op.Path)
+					if err := w.WaitPathUnlinkUploads(ctx, op.Path); err != nil {
+						return fs.Result{}, err
+					}
 					if w.wbCache != nil && w.uploader != nil {
 						if m, ok := w.wbCache.GetMeta(op.Path); ok && m != nil {
 							putGen := m.PutGen()
@@ -3371,7 +3415,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 									return fs.Result{}, mapErr(uerr)
 								}
 							} else {
-								w.uploader.WaitPath(op.Path)
+								if err := w.uploader.WaitPathCtx(ctx, op.Path); err != nil {
+									return fs.Result{}, err
+								}
 								landedGen := initialGen
 								if meta != nil {
 									landedGen = meta.Generation
@@ -3418,7 +3464,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 								return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
 							}
 						}
-						w.waitUploaderPath(op.Path)
+						if err := w.waitUploaderPath(ctx, op.Path); err != nil {
+							return fs.Result{}, err
+						}
 						if ferr := w.pathTerminalFailure(op.Path); ferr != nil {
 							return fs.Result{}, fs.StatusErrorOf(gofuse.Status(syscall.EIO))
 						}
@@ -3503,25 +3551,47 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 		under := op.Kind == fs.OpRmdir
 		prefix := strings.TrimSuffix(op.Path, "/") + "/"
-		if w.queue != nil {
-			w.waitPathCommitCtx(ctx, op.Path)
-			if under {
-				w.queue.WaitPrefixTimeout(prefix, 10*time.Second)
+		if under && w.queue != nil {
+			if !w.waitPathCommitCtx(ctx, op.Path) || !w.waitPrefixCommitCtx(ctx, prefix) {
+				return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
 			}
 		}
-		// An in-flight or queued .dat/.meta upload must land before the DELETE:
-		// it would otherwise resurrect the path after the unlink (unlink/14:
-		// re-create hits EEXIST against the resurrected name).
-		w.waitUploaderPath(op.Path)
-		if under && w.wbCache != nil {
-			for _, entry := range w.wbCache.ListByPrefix(prefix) {
-				w.waitUploaderPath(entry.Path)
+		waitDescendants := func() error {
+			if under && w.wbCache != nil {
+				for _, entry := range w.wbCache.ListByPrefix(prefix) {
+					if err := w.waitUploaderPath(ctx, entry.Path); err != nil {
+						return err
+					}
+				}
 			}
+			return nil
+		}
+		if err := w.WaitPathUnlinkUploads(ctx, op.Path); err != nil {
+			return fs.Result{}, err
+		}
+		if err := waitDescendants(); err != nil {
+			return fs.Result{}, err
 		}
 		if w.asyncNS != nil {
 			if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, under); err != nil {
 				return fs.Result{}, mapErr(err)
 			}
+		}
+		// A pending ledger retry must not start between stat and DELETE.
+		// Keep its entry intact until deletion succeeds, so a failed unlink
+		// simply releases the path to the original worker.
+		var commitUnlock func()
+		cancelCommit := func() error {
+			if commitUnlock == nil {
+				return w.queue.CancelPath(op.Path)
+			}
+			for _, cancel := range w.queue.cancelPathEntries(op.Path) {
+				cancel()
+			}
+			err := w.queue.FinishCancelPathLocked(op.Path, false)
+			commitUnlock()
+			commitUnlock = nil
+			return err
 		}
 		// Staged entries die with their path — but only AFTER the remote
 		// delete succeeds: wbCache/queue cleanup is irreversible, and a
@@ -3548,7 +3618,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 						w.recordUnlinkedSnapshot(op.Path, contentGen, pin)
 					}
 				}
-				cancelErr := w.queue.CancelPath(op.Path)
+				cancelErr := cancelCommit()
 				if cancelErr != nil {
 					// The remote DELETE already succeeded, so the handles
 					// stay anonymous — but a replayable local image would
@@ -3599,22 +3669,45 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				return fs.Result{}, mapErr(serr)
 			}
 		}
-		w.waitUploaderPath(op.Path)
-		if under && w.wbCache != nil {
-			for _, entry := range w.wbCache.ListByPrefix(prefix) {
-				w.waitUploaderPath(entry.Path)
-			}
-		}
 		rollback := func() {
 			rb.Rollback()
 			w.submitOrphanedCacheForRollback(op.Path, under)
 		}
+		if err := waitDescendants(); err != nil {
+			rollback()
+			return fs.Result{}, err
+		}
+		release, err := w.lockUnlinkUploader(ctx, op.Path)
+		if err != nil {
+			rollback()
+			return fs.Result{}, err
+		}
+		defer release()
 		if w.asyncNS != nil {
 			if err := w.asyncNS.WaitPathIgnoringChmodFailures(ctx, op.Path, under); err != nil {
 				rollback()
 				return fs.Result{}, mapErr(err)
 			}
 		}
+		if !under && w.queue != nil && w.queue.HasPath(op.Path) {
+			waitCtx, cancel := w.uploadWaitContext(ctx)
+			lock := w.pathLocks.forPath(op.Path)
+			select {
+			case lock <- struct{}{}:
+				commitUnlock = lock.unlock
+			case <-waitCtx.Done():
+				cancel()
+				rollback()
+				return fs.Result{}, waitCtx.Err()
+			}
+			cancel()
+			defer func() {
+				if commitUnlock != nil {
+					commitUnlock()
+				}
+			}()
+		}
+		w.uploader.CancelQueued(op.Path)
 		if !invalidPath {
 			_, statErr = w.opts.Client.StatCtx(ctx, w.remotePath(op.Path))
 			if statErr != nil && !client.IsNotFound(statErr) {
@@ -3644,7 +3737,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				w.dropOrphanUnlinkedShadowsPrefix(prefix)
 			}
 			if w.queue != nil {
-				if err := w.queue.CancelPath(op.Path); err != nil {
+				if err := cancelCommit(); err != nil {
 					// The local image provably stayed replayable (WAL and
 					// cleanup both failed): fail the unlink and put the
 					// writers back on their name instead of acknowledging a
@@ -3731,16 +3824,24 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		}
 		if w.queue != nil {
 			for _, p := range srcAliases {
-				w.waitPathCommitCtx(ctx, p)
+				if !w.waitPathCommitCtx(ctx, p) {
+					return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
+				}
 			}
-			w.waitPathCommitCtx(ctx, op.Path2)
+			if !w.waitPathCommitCtx(ctx, op.Path2) {
+				return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
+			}
 		}
 		if w.wbCache != nil && w.uploader != nil {
 			for _, p := range srcAliases {
 				if _, ok := w.wbCache.GetMeta(p); ok {
-					_ = w.uploader.UploadSync(ctx, p)
+					if err := w.uploader.UploadSync(ctx, p); err != nil && !w.uploader.IsLedgerOwnedError(err) {
+						return fs.Result{}, mapErr(err)
+					}
 				} else if w.uploader.InFlight(p) {
-					w.uploader.WaitPath(p)
+					if err := w.uploader.WaitPathCtx(ctx, p); err != nil {
+						return fs.Result{}, err
+					}
 				}
 			}
 		}
@@ -3816,12 +3917,16 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 				if w.uploader.IsLedgerOwnedError(err) {
 					// The ledger owns this image; the queue lands it. Wait
 					// for THAT instead of publishing the superseded pair.
-					w.waitPathCommitCtx(ctx, p)
+					if !w.waitPathCommitCtx(ctx, p) {
+						return fs.StatusErrorOf(gofuse.EAGAIN)
+					}
 					return nil
 				}
 				return err
 			}
-			w.uploader.WaitPath(p)
+			if err := w.uploader.WaitPathCtx(ctx, p); err != nil {
+				return err
+			}
 			if meta != nil && rev > 0 {
 				landedRev, landedSize = rev, meta.Size
 				w.landedAt(p, rev, meta.Size, 0, nil)
@@ -3829,8 +3934,12 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			w.resolveLandedStaging(p, rev, supersedesGen, failureSeq)
 			return nil
 		}
-		w.waitUploaderPath(op.Path)
-		w.waitUploaderPath(op.Path2)
+		if err := w.waitUploaderPath(ctx, op.Path); err != nil {
+			return fs.Result{}, err
+		}
+		if err := w.waitUploaderPath(ctx, op.Path2); err != nil {
+			return fs.Result{}, err
+		}
 		if err := land(op.Path); err != nil {
 			// The staged image is the acknowledged content of the old name;
 			// losing it to a failed upload and letting the rename move the
@@ -3866,7 +3975,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// in-flight commit would otherwise re-create the old subtree
 			// after the move.
 			prefix := strings.TrimSuffix(op.Path, "/") + "/"
-			if !w.queue.WaitPrefixTimeout(prefix, 10*time.Second) {
+			if !w.waitPrefixCommitCtx(ctx, prefix) {
 				return fs.Result{}, &fs.StatusError{Path: op.Path, Status: gofuse.EAGAIN}
 			}
 		}
@@ -3988,7 +4097,14 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			w.submitOrphanedCacheForRollback(op.Path2, true)
 			return fs.Result{}, serr
 		}
-		w.waitUploaderPath(op.Path2)
+		rollbackTarget := func() {
+			rb.Rollback()
+			w.submitOrphanedCacheForRollback(op.Path2, true)
+		}
+		if err := w.waitUploaderPath(ctx, op.Path2); err != nil {
+			rollbackTarget()
+			return fs.Result{}, err
+		}
 		var dstPreCachePutGen uint64
 		var dstPreCacheDescendants map[string]uint64
 		if w.wbCache != nil {
@@ -3999,7 +4115,10 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			p2Unlock()
 			dstPrefix := strings.TrimSuffix(op.Path2, "/") + "/"
 			for _, entry := range w.wbCache.ListByPrefix(dstPrefix) {
-				w.waitUploaderPath(entry.Path)
+				if err := w.waitUploaderPath(ctx, entry.Path); err != nil {
+					rollbackTarget()
+					return fs.Result{}, err
+				}
 				dUnlock := w.pathLocks.lock(entry.Path)
 				if m, ok := w.wbCache.GetMeta(entry.Path); ok && m != nil {
 					if dstPreCacheDescendants == nil {
@@ -4015,8 +4134,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			// The rename failed: the target's descriptors are still bound
 			// to its object, so restore their writable/visible state and
 			// discard any pre-rename snapshots/pins installed on them.
-			rb.Rollback()
-			w.submitOrphanedCacheForRollback(op.Path2, true)
+			rollbackTarget()
 			return res, err
 		}
 		rb.Commit()
@@ -4365,7 +4483,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 							}
 						}
 					} else if w.uploader.InFlight(p) {
-						w.uploader.WaitPath(p)
+						if err := w.uploader.WaitPathCtx(ctx, p); err != nil {
+							return fs.Result{}, err
+						}
 					}
 				}
 			}
@@ -4570,7 +4690,11 @@ func (w *Writeback) doSetAttrMode(ctx context.Context, op *fs.Op, next fs.Next, 
 		if w.wbCache != nil && !anonymous {
 			var rel func()
 			if w.uploader != nil {
-				rel = w.uploader.acquirePath(op.Path)
+				var err error
+				rel, err = w.uploader.acquirePathCtx(ctx, op.Path)
+				if err != nil {
+					return fs.Result{}, err
+				}
 			}
 			if _, ok := w.wbCache.GetMeta(op.Path); ok {
 				_ = w.wbCache.UpdateMode(op.Path, op.Mode&0o7777)
@@ -4599,7 +4723,11 @@ func (w *Writeback) doSetAttrMode(ctx context.Context, op *fs.Op, next fs.Next, 
 	if w.wbCache != nil {
 		var releaseUpload func()
 		if w.uploader != nil {
-			releaseUpload = w.uploader.acquirePath(op.Path)
+			var err error
+			releaseUpload, err = w.uploader.acquirePathCtx(ctx, op.Path)
+			if err != nil {
+				return fs.Result{}, err
+			}
 		}
 		meta, ok := w.wbCache.GetMeta(op.Path)
 		if ok {
@@ -4639,11 +4767,14 @@ func (w *Writeback) doSetAttrMode(ctx context.Context, op *fs.Op, next fs.Next, 
 			// processed asynchronously, so the queue entry can appear
 			// after the checks above): wait for the landing and retry
 			// the remote chmod once.
-			if w.waitPathCommitCtx(ctx, op.Path) {
-				res, err = next(ctx, op)
+			if !w.waitPathCommitCtx(ctx, op.Path) {
+				return fs.Result{}, fs.StatusErrorOf(gofuse.EAGAIN)
 			}
+			res, err = next(ctx, op)
 		} else if w.uploader != nil && w.uploader.InFlight(op.Path) {
-			w.uploader.WaitPath(op.Path)
+			if err := w.uploader.WaitPathCtx(ctx, op.Path); err != nil {
+				return fs.Result{}, err
+			}
 			res, err = next(ctx, op)
 		}
 	}
@@ -6446,11 +6577,12 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 	if h.w.queue != nil {
 		h.mu.Lock()
 		deadlineSize := h.syncWaitDeadlineSizeLocked()
+		path := h.path
 		h.mu.Unlock()
 		// The idle wait is followed by the terminal-failure check below,
 		// which answers EIO for a path whose upload failed rather than
 		// landed — so an idle path is never mistaken for durability here.
-		if !h.w.queue.WaitPathDeadline(h.path, releaseTimeout(deadlineSize)) {
+		if !h.w.queue.WaitPathContext(ctx, path, releaseTimeout(deadlineSize)) {
 			return fs.StatusErrorOf(gofuse.Status(syscall.EAGAIN))
 		}
 	}
@@ -8518,12 +8650,32 @@ func (w *Writeback) hasUploaderActivity(path string) bool {
 	return w.uploader.IsQueuedOrActive(path)
 }
 
-// waitUploaderPath waits for any in-progress Release->Submit handoff on path
-// and then blocks until path is neither queued nor active in the uploader.
-func (w *Writeback) waitUploaderPath(path string) {
-	if w == nil || w.uploader == nil {
-		return
+// Bound metadata waits independently of the lifetime of the upload.
+func (w *Writeback) uploadWaitContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := w.opts.RemoteCommitWaitTimeout
+	if budget < 0 && ctx.Done() != nil {
+		return context.WithCancel(ctx)
 	}
+	if budget <= 0 {
+		budget = 5 * time.Second
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
+// waitUploaderPath includes the Release -> Submit handoff in the same budget.
+func (w *Writeback) waitUploaderPath(ctx context.Context, path string) error {
+	if w.uploader == nil {
+		return nil
+	}
+	ctx, cancel := w.uploadWaitContext(ctx)
+	defer cancel()
+	if err := w.waitUploaderSubmit(ctx, path); err != nil {
+		return err
+	}
+	return w.uploader.WaitQueuedOrActiveCtx(ctx, path)
+}
+
+func (w *Writeback) waitUploaderSubmit(ctx context.Context, path string) error {
 	w.regMu.Lock()
 	var submitting []chan struct{}
 	for h := range w.liveByPath[path] {
@@ -8535,9 +8687,13 @@ func (w *Writeback) waitUploaderPath(path string) {
 	}
 	w.regMu.Unlock()
 	for _, ch := range submitting {
-		<-ch
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	w.uploader.WaitQueuedOrActive(path)
+	return ctx.Err()
 }
 
 // hasUnclosedStagedCacheOwner reports whether an open (non-releasing,
@@ -10686,7 +10842,9 @@ func (w *Writeback) landSiblingAliasOverwriteForWrite(ctx context.Context, fileI
 			}
 			landed = true
 		} else if w.uploader.InFlight(p) {
-			w.uploader.WaitPath(p)
+			if err := w.uploader.WaitPathCtx(ctx, p); err != nil {
+				return landed, err
+			}
 			landed = true
 		}
 	}
@@ -10944,10 +11102,16 @@ func (w *Writeback) pendingBaseRevOf(path string) (int64, bool) {
 	return 0, false
 }
 
-// waitPathCommit waits for a path's pending commits under the configured
-// RemoteCommitWaitTimeout budget. It reports false only when the bounded
-// wait expired with the path still busy (the caller surfaces EAGAIN); an
-// unbounded budget (negative) never reports false.
+// Preserve the directory wait cap while respecting a shorter metadata budget.
+func (w *Writeback) waitPrefixCommitCtx(ctx context.Context, prefix string) bool {
+	timeout := 10 * time.Second
+	if budget := w.opts.RemoteCommitWaitTimeout; budget > 0 {
+		timeout = min(timeout, budget)
+	}
+	return w.queue.WaitPrefixContext(ctx, prefix, timeout)
+}
+
+// waitPathCommit waits for a path's pending commits under the metadata budget.
 func (w *Writeback) waitPathCommit(path string) bool {
 	return w.waitPathCommitCtx(context.Background(), path)
 }
@@ -10957,10 +11121,7 @@ func (w *Writeback) waitPathCommitCtx(ctx context.Context, path string) bool {
 		return true // no async queue: nothing to wait for (nil-safe)
 	}
 	switch budget := w.opts.RemoteCommitWaitTimeout; {
-	case budget < 0:
-		w.queue.WaitPath(path)
-		return true
-	case budget == 0:
+	case budget == 0 || (budget < 0 && ctx.Done() == nil):
 		// Default 5s slice (bounded at 15s total, cancelable via ctx): extend
 		// only when path's own commit sequence advances or path is still queued
 		// behind actively draining work. Once path itself is in flight and made
@@ -10974,7 +11135,7 @@ func (w *Writeback) waitPathCommitCtx(ctx context.Context, path string) bool {
 			if w.queue.WaitPathContext(ctx, path, 5*time.Second) {
 				return true
 			}
-			if (ctx != nil && ctx.Err() != nil) || time.Now().After(maxDeadline) {
+			if ctx.Err() != nil || time.Now().After(maxDeadline) {
 				return false
 			}
 			if w.queue.CommitSeq(path) > prevPathSeq {

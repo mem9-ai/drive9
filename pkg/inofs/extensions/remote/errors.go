@@ -233,17 +233,6 @@ func classifyPresignedPutStatusErr(err error) (matched bool, retryable bool) {
 	return true, client.IsTransientHTTPStatus(code)
 }
 
-func isTransientHTTP2Error(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "stream error:") ||
-		strings.Contains(msg, "GOAWAY") ||
-		strings.Contains(msg, "ENHANCE_YOUR_CALM") ||
-		strings.Contains(msg, "INTERNAL_ERROR")
-}
-
 func isTransientWriteRetryable(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -270,7 +259,7 @@ func isTransientWriteRetryable(ctx context.Context, err error) bool {
 	if matched, retryable := classifyPresignedPutStatusErr(err); matched {
 		return retryable
 	}
-	return client.IsTransientWriteError(err) || isTransientHTTP2Error(err)
+	return client.IsTransientWriteError(err)
 }
 
 func isPresignExpiredErr(err error) bool {

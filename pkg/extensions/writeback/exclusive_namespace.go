@@ -293,7 +293,12 @@ func (w *Writeback) handleExclusiveAsyncUnlink(ctx context.Context, op *fs.Op) (
 	// An upload for op.Path is genuinely in flight on the wire: wait for it to
 	// settle so its OnSuccess callback cannot resurrect landed/cache state
 	// after Unlink returns, then enqueue the remote DELETE asynchronously.
-	w.waitUploaderPath(op.Path)
+	releaseUp, err := w.lockUnlinkUploader(ctx, op.Path)
+	if err != nil {
+		return fs.Result{}, err, true
+	}
+	defer releaseUp()
+	w.uploader.CancelQueued(op.Path)
 	uUnlock := w.pathLocks.lock(op.Path)
 	if w.rolledBack.Load() {
 		uUnlock()
@@ -304,7 +309,7 @@ func (w *Writeback) handleExclusiveAsyncUnlink(ctx context.Context, op *fs.Op) (
 		w.wbCache.ClearViewLoss(op.Path)
 	}
 	w.forgetLanded(op.Path)
-	err := w.asyncNS.EnqueueDelete(op.Path)
+	err = w.asyncNS.EnqueueDelete(op.Path)
 	uUnlock()
 	if !w.hasLiveHandleAtPath(op.Path) && w.unlinkedShadowServed(op.Path) {
 		w.dropUnlinkedShadow(op.Path)

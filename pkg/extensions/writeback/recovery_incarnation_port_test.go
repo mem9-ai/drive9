@@ -134,6 +134,7 @@ func TestPortRecoveryProvenanceRequiresFullCoverage(t *testing.T) {
 	}
 	cl := client.New("http://127.0.0.1:1", "")
 	cq := NewCommitQueue(cl, ledger.Shadow, ledger.Pending, nil, 1, 8)
+	t.Cleanup(cq.DrainAll)
 	cq.RecoverPending()
 	// The full entry was enqueued for upload (recovered); the short one
 	// was skipped without a generation.

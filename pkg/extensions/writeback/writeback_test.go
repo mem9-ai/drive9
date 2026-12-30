@@ -1001,6 +1001,18 @@ func TestCommitQueueRefusedConnectionKeepsReplayableWork(t *testing.T) {
 			t.Fatal("reported a parked path as idle")
 		}
 		synctest.Wait()
+		// Disabling the metadata timeout must not disable request cancellation.
+		wb := &Writeback{queue: q, opts: Options{RemoteCommitWaitTimeout: -1}}
+		waitCtx, stop := context.WithCancel(t.Context())
+		done := make(chan bool, 2)
+		go func() { done <- wb.waitPathCommitCtx(waitCtx, "/retry") }()
+		go func() { done <- q.WaitPrefixContext(waitCtx, "/", time.Minute) }()
+		synctest.Wait()
+		stop()
+		synctest.Wait()
+		if len(done) != 2 || <-done || <-done || q.Snapshot().Delayed != 1 || attempts.Load() != 10 {
+			t.Fatal("canceled path/prefix wait stalled or disturbed the parked commit")
+		}
 		before := attempts.Load()
 		enqueue("/retry")
 		synctest.Wait()
@@ -1090,6 +1102,92 @@ func TestUploaderRetryLifecycle(t *testing.T) {
 		u.DrainAll()
 		if time.Since(before) != 0 || !cache.HasMeta("/retry") || u.QueuedOrActive("/retry") {
 			t.Fatal("stop waited for backoff or lost staging")
+		}
+	})
+}
+
+func TestRenameWaitCancellationPreservesUploaderRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache, err := staging.NewWriteBackCache(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.Put("/src", []byte("save"), 4, staging.PendingNew); err != nil {
+			t.Fatal(err)
+		}
+		u := NewWriteBackUploader(nil, cache, 1)
+		defer u.DrainAll()
+		wb := &Writeback{wbCache: cache, uploader: u, opts: Options{RemoteCommitWaitTimeout: 50 * time.Millisecond}}
+		var attempts atomic.Int32
+		u.BeforeUpload = func(context.Context, string) error {
+			attempts.Add(1)
+			return syscall.ECONNREFUSED
+		}
+		u.Submit("/src")
+		synctest.Wait()
+		rename := func(ctx context.Context) error {
+			_, err := wb.Do(ctx, &fs.Op{Kind: fs.OpRename, Path: "/src", Path2: "/dst"}, nil)
+			return err
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- rename(ctx) }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("rename = %v, want cancellation", err)
+			}
+		default:
+			t.Fatal("rename still waiting after cancellation")
+		}
+		if err := rename(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("rename = %v, want foreground timeout", err)
+		}
+		if attempts.Load() != 1 || !cache.HasMeta("/src") || !u.QueuedOrActive("/src") {
+			t.Fatal("foreground wait disturbed the pending retry")
+		}
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		if attempts.Load() != 2 {
+			t.Fatal("background retry did not run")
+		}
+
+		// Unlike rename, unlink can retire the staged image immediately.
+		start := time.Now()
+		if err := wb.PreparePathUnlink("/src", false)(true); err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(start) != 0 || cache.HasMeta("/src") || u.QueuedOrActive("/src") {
+			t.Fatal("unlink waited for backoff or left the upload queued")
+		}
+		time.Sleep(time.Second)
+		if attempts.Load() != 2 {
+			t.Fatal("unlinked upload retried")
+		}
+	})
+}
+
+func TestUnlinkWaitCancellationLeavesActiveUploadAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := NewWriteBackUploader(nil, nil, 1)
+		defer u.DrainAll()
+		wb := &Writeback{uploader: u}
+		release := u.acquirePath("/busy")
+		defer release()
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			_, err := wb.Do(ctx, &fs.Op{Kind: fs.OpUnlink, Path: "/busy"}, nil)
+			done <- err
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if len(done) == 0 || !errors.Is(<-done, context.Canceled) || !u.InFlight("/busy") {
+			t.Fatal("unlink did not leave the active upload alone on cancellation")
 		}
 	})
 }

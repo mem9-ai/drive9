@@ -453,12 +453,21 @@ func (u *WriteBackUploader) Submit(localPath string) {
 // This must be called by Rename/Unlink before operating on the local path
 // to prevent the background worker from re-creating a renamed/deleted file.
 func (u *WriteBackUploader) WaitPath(localPath string) {
+	_ = u.WaitPathCtx(context.Background(), localPath)
+}
+
+// WaitPathCtx waits for the current path gate holder, leaving its upload alone.
+func (u *WriteBackUploader) WaitPathCtx(ctx context.Context, localPath string) error {
 	u.inflightMu.Lock()
-	ps, ok := u.inflight[localPath]
+	ps := u.inflight[localPath]
 	u.inflightMu.Unlock()
-	if ok {
-		<-ps.done
+	if ps != nil {
+		select {
+		case <-ps.done:
+		case <-ctx.Done():
+		}
 	}
+	return ctx.Err()
 }
 
 // IsQueuedOrActive reports whether localPath is currently queued, held by an
@@ -586,28 +595,46 @@ func (u *WriteBackUploader) waitBeforeUploadBG(localPath string) error {
 // WaitQueuedOrActive blocks until localPath is neither queued in the
 // background uploader nor held by an active worker or path gate.
 func (u *WriteBackUploader) WaitQueuedOrActive(localPath string) {
+	_ = u.WaitQueuedOrActiveCtx(context.Background(), localPath)
+}
+
+// WaitQueuedOrActiveCtx waits for background work and synchronous uploads.
+// Cancellation wakes only the waiters. The worker owns its retry timer.
+func (u *WriteBackUploader) WaitQueuedOrActiveCtx(ctx context.Context, localPath string) error {
 	if u == nil {
-		return
+		return nil
 	}
 	u.queueMu.Lock()
-	if retry := u.queuedSet[localPath]; retry != nil && retry.timer != nil {
-		u.dispatchRetryLocked(localPath, retry)
-	}
-	u.queueMu.Unlock()
+	defer u.queueMu.Unlock()
+	var stop func() bool
 	for {
-		u.queueMu.Lock()
-		for u.stateCond != nil {
-			_, queued := u.queuedSet[localPath]
-			if !queued && u.activePaths[localPath] == 0 {
-				break
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, queued := u.queuedSet[localPath]
+		if u.stateCond != nil && (queued || u.activePaths[localPath] > 0) {
+			if stop == nil {
+				// Take the same lock so cancellation cannot slip between the
+				// predicate check and Wait releasing queueMu.
+				stop = context.AfterFunc(ctx, func() {
+					u.queueMu.Lock()
+					u.stateCond.Broadcast()
+					u.queueMu.Unlock()
+				})
+				defer stop()
 			}
 			u.stateCond.Wait()
+			continue
+		}
+		if !u.InFlight(localPath) {
+			return nil
 		}
 		u.queueMu.Unlock()
-		if !u.InFlight(localPath) {
-			return
+		err := u.WaitPathCtx(ctx, localPath)
+		u.queueMu.Lock()
+		if err != nil {
+			return err
 		}
-		u.WaitPath(localPath)
 	}
 }
 
@@ -723,7 +750,10 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	// gate leaves a window where handleExclusiveAsyncUnlink can claim the gate,
 	// enqueue an async DELETE, and let a recreated staged image be uploaded by
 	// this worker without waiting for the DELETE.
-	release := u.acquirePath(localPath)
+	release, err := u.acquirePathCtx(ctx, localPath)
+	if err != nil {
+		return 0, nil, err
+	}
 	defer release()
 	// Take over a parked retry. A caller cancellation must leave the
 	// background obligation intact, without retrying synchronous-only writes.
@@ -1322,27 +1352,21 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 // ensuring per-path serialization. Returns a release function that the caller
 // must call when the upload is done.
 func (u *WriteBackUploader) acquirePath(localPath string) func() {
+	release, _ := u.acquirePathCtx(context.Background(), localPath)
+	return release
+}
+
+func (u *WriteBackUploader) acquirePathCtx(ctx context.Context, localPath string) (func(), error) {
 	for {
-		u.inflightMu.Lock()
-		ps, ok := u.inflight[localPath]
-		if !ok {
-			// No in-flight upload — register ours.
-			ps = &pathState{done: make(chan struct{})}
-			u.inflight[localPath] = ps
-			u.inflightMu.Unlock()
-			return func() {
-				u.inflightMu.Lock()
-				// Only delete if it's still our state (not replaced by a new upload).
-				if cur, ok := u.inflight[localPath]; ok && cur == ps {
-					delete(u.inflight, localPath)
-				}
-				u.inflightMu.Unlock()
-				close(ps.done)
-			}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		u.inflightMu.Unlock()
-		// Wait for existing upload to finish, then retry.
-		<-ps.done
+		if release, ok := u.TryAcquirePath(localPath); ok {
+			return release, nil
+		}
+		if err := u.WaitPathCtx(ctx, localPath); err != nil {
+			return nil, err
+		}
 	}
 }
 

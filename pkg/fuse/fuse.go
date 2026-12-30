@@ -2578,13 +2578,19 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 			}
 		}
 	}
+	ctx, cf := fuseCtx(cancel)
+	defer cf()
 	// Let existing transfers finish while a second open can still join the
 	// old name. Recheck the open set under the stripe before choosing how
 	// to unlink; an open already in dispatch must publish its handle first.
 	if f.openIdx.HasOpenPath(child) {
 		for _, h := range f.chain.Handlers() {
-			if waiter, ok := h.(interface{ WaitPathUnlinkUploads(string) }); ok {
-				waiter.WaitPathUnlinkUploads(child)
+			if waiter, ok := h.(interface {
+				WaitPathUnlinkUploads(context.Context, string) error
+			}); ok {
+				if err := waiter.WaitPathUnlinkUploads(ctx, child); err != nil {
+					return fs.StatusOf(err)
+				}
 			}
 		}
 	}
@@ -2651,8 +2657,6 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		return gofuse.EAGAIN
 	}
 	f.debugf("unlink start path=%s parent_ino=%d name=%s", child, header.NodeId, name)
-	ctx, cf := fuseCtx(cancel)
-	defer cf()
 	if f.openIdx.HasOpenPath(child) {
 		// POSIX unlink-of-open-file (v1 survivor): the name disappears now,
 		// the open fd keeps reading its data, and the remote entry dies with
@@ -2680,9 +2684,9 @@ func (f *FS) Unlink(cancel <-chan struct{}, header *gofuse.InHeader, name string
 		)
 		for _, h := range f.chain.Handlers() {
 			if prep, ok := h.(interface {
-				PrepareOpenUnlink(string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func())
+				PrepareOpenUnlink(context.Context, string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func())
 			}); ok {
-				acquireLock, commitUnlink, finalizeUnlink, abortUnlink = prep.PrepareOpenUnlink(child, survivor)
+				acquireLock, commitUnlink, finalizeUnlink, abortUnlink = prep.PrepareOpenUnlink(ctx, child, survivor)
 				break
 			}
 			if prep, ok := h.(interface {

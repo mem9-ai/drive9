@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/net/http2"
+
 	"github.com/mem9-ai/drive9/pkg/tagutil"
 	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
@@ -221,7 +223,21 @@ func IsTransientWriteError(err error) bool {
 		}
 	}
 	var timeout interface{ Timeout() bool }
-	return errors.As(err, &timeout) && timeout.Timeout()
+	return (errors.As(err, &timeout) && timeout.Timeout()) || isTransientHTTP2Error(err)
+}
+
+func isTransientHTTP2Error(err error) bool {
+	var stream http2.StreamError
+	var goAway http2.GoAwayError //nolint:staticcheck // Older x/net transports still return this type.
+	if errors.As(err, &stream) || errors.As(err, &goAway) {
+		return true
+	}
+	// net/http's bundled HTTP/2 transport uses unexported error types.
+	msg := err.Error()
+	return strings.Contains(msg, "stream error:") ||
+		strings.Contains(msg, "GOAWAY") ||
+		strings.Contains(msg, "ENHANCE_YOUR_CALM") ||
+		strings.Contains(msg, "INTERNAL_ERROR")
 }
 
 // IsNotFound reports whether err is an HTTP 404 StatusError.

@@ -193,7 +193,10 @@ type unlinkUploadBarrier struct {
 func (b *unlinkUploadBarrier) wait() {
 	b.once.Do(func() { close(b.entered); <-b.proceed })
 }
-func (b *unlinkUploadBarrier) WaitPathUnlinkUploads(string) { b.wait() }
+func (b *unlinkUploadBarrier) WaitPathUnlinkUploads(context.Context, string) error {
+	b.wait()
+	return nil
+}
 
 func (b *unlinkUploadBarrier) PreparePathUnlink(path string, survivor bool) func(bool) error {
 	finish := b.Writeback.PreparePathUnlink(path, survivor)
@@ -201,8 +204,8 @@ func (b *unlinkUploadBarrier) PreparePathUnlink(path string, survivor bool) func
 	return finish
 }
 
-func (b *unlinkUploadBarrier) PrepareOpenUnlink(path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
-	acquireLock, commit, finalize, abort := b.Writeback.PrepareOpenUnlink(path, survivor)
+func (b *unlinkUploadBarrier) PrepareOpenUnlink(ctx context.Context, path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
+	acquireLock, commit, finalize, abort := b.Writeback.PrepareOpenUnlink(ctx, path, survivor)
 	b.wait()
 	return acquireLock, commit, finalize, abort
 }
@@ -279,7 +282,7 @@ type blockingCommitUnlink struct {
 	onceRollback  sync.Once
 }
 
-func (b *blockingCommitUnlink) PrepareOpenUnlink(string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
+func (b *blockingCommitUnlink) PrepareOpenUnlink(context.Context, string, string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
 	acquire := func(func() bool) error {
 		b.onceEnter.Do(func() { close(b.commitEntered) })
 		<-b.commitProceed
@@ -468,8 +471,8 @@ func (b *phasedUnlinkPauseBarrier) wait() {
 	b.once.Do(func() { close(b.entered); <-b.proceed })
 }
 
-func (b *phasedUnlinkPauseBarrier) PrepareOpenUnlink(path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
-	acquireLock, commit, finalize, abort := b.Writeback.PrepareOpenUnlink(path, survivor)
+func (b *phasedUnlinkPauseBarrier) PrepareOpenUnlink(ctx context.Context, path, survivor string) (func(func() bool) error, func(func() bool, func() bool) error, func(), func()) {
+	acquireLock, commit, finalize, abort := b.Writeback.PrepareOpenUnlink(ctx, path, survivor)
 	wrappedAcquire := func(aborted func() bool) error {
 		if b.pauseBeforeCancel {
 			b.wait()

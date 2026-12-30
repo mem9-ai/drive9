@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
@@ -918,6 +919,10 @@ func TestCrashRecoveryCorruptStaleAndTransientError(t *testing.T) {
 /* FlushDebounce and RemoteCommitWaitTimeout Tests */
 
 func TestFlushDebounceCoalescingAndDrainBypass(t *testing.T) {
+	synctest.Test(t, testFlushDebounceCoalescingAndDrainBypass)
+}
+
+func testFlushDebounceCoalescingAndDrainBypass(t *testing.T) {
 	ctx := context.Background()
 	spy := newSpyFS()
 	cacheDir := t.TempDir()
@@ -943,7 +948,7 @@ func TestFlushDebounceCoalescingAndDrainBypass(t *testing.T) {
 	}
 	defer func() { _ = f.Release(ctx) }()
 
-	// 10 rapid overwrites (+ Flush) within the debounce window must coalesce into 1 remote commit.
+	// Span more than one debounce window, resetting it with every write.
 	var lastPayload string
 	for i := range 10 {
 		lastPayload = fmt.Sprintf("version-%02d", i)
@@ -953,23 +958,18 @@ func TestFlushDebounceCoalescingAndDrainBypass(t *testing.T) {
 		if err := f.Flush(ctx); err != nil {
 			t.Fatalf("flush %d: %v", i, err)
 		}
-		time.Sleep(8 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
+	synctest.Wait()
 	if segs := spy.writeSegs.Load(); segs != 0 {
 		t.Fatalf("expected 0 remote commits while actively writing inside debounce window, got %d", segs)
 	}
 
 	// Wait for debounce timer to elapse and verify exactly 1 remote commit.
-	deadline := time.Now().Add(2 * time.Second)
-	for spy.writeSegs.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	time.Sleep(120 * time.Millisecond)
+	synctest.Wait()
 	if segs := spy.writeSegs.Load(); segs != 1 {
 		t.Fatalf("expected exactly 1 coalesced remote commit after debounce, got %d", segs)
-	}
-	// Wait briefly for WAL cleanup to complete.
-	for wb.StagedCount() > 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
 	}
 	if wb.StagedCount() != 0 {
 		t.Fatalf("expected WAL cleaned after debounced flush, staged=%d", wb.StagedCount())
