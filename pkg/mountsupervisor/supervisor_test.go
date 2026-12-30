@@ -292,37 +292,33 @@ func TestWaitForEnsureSupervisorGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	healthy := func(string) error { return nil }
-	if action, err := waitForEnsure(snap, 0, healthy); action != EnsureAlreadyHealthy || err != nil {
+	if action, err := waitForEnsure(&snap, 0, healthy); action != EnsureAlreadyHealthy || err != nil {
 		t.Fatalf("running after reset: action=%q err=%v", action, err)
 	}
 	unhealthy := func(string) error { return errors.New("unhealthy") }
-	if action, err := waitForEnsure(snap, 0, unhealthy); action != EnsureRemount || err != nil {
+	if action, err := waitForEnsure(&snap, 0, unhealthy); action != EnsureRemount || err != nil {
 		t.Fatalf("unhealthy after self-heal timeout: action=%q err=%v", action, err)
 	}
 	st.CreationTime++
 	save()
-	if action, err := waitForEnsure(snap, 0, healthy); action != "" || err == nil {
+	if action, err := waitForEnsure(&snap, 0, healthy); action != "" || err == nil {
 		t.Fatalf("accepted successor generation: action=%q err=%v", action, err)
 	}
 	st.State, st.LastExitCode = mountstate.SupervisorStateFailed, mountstate.ExitTenantMigrated
 	save()
-	if action, err := WaitForEnsure(snap, 0); action != "" || err == nil || errors.Is(err, mountstate.ErrTenantMigrated) {
+	if action, err := WaitForEnsure(&snap, 0); action != "" || err == nil || errors.Is(err, mountstate.ErrTenantMigrated) {
 		t.Fatalf("used successor migration result: action=%q err=%v", action, err)
 	}
 	st.CreationTime = creation
 	save()
 	reap()
-	if action, err := WaitForEnsure(snap, 0); action != "" || !errors.Is(err, mountstate.ErrTenantMigrated) {
+	if action, err := WaitForEnsure(&snap, 0); action != "" || !errors.Is(err, mountstate.ErrTenantMigrated) {
 		t.Fatalf("missed exited supervisor migration: action=%q err=%v", action, err)
 	}
 }
 
 func TestEnsureAdopterExitsBeforeDecision(t *testing.T) {
-	for _, migrated := range []bool{true, false} {
-		name := "interrupted"
-		if migrated {
-			name = "migrated"
-		}
+	for _, name := range []string{"migrated", "crash after recordExit", "interrupted"} {
 		t.Run(name, func(t *testing.T) {
 			mp := t.TempDir()
 			pid, creation, reap := startStandInWorker(t)
@@ -340,18 +336,25 @@ func TestEnsureAdopterExitsBeforeDecision(t *testing.T) {
 
 			// The adopter exits after the sidecar read but before the second
 			// ensure decides what to do with the orphan.
-			if migrated {
-				st.State, st.LastExitCode = mountstate.SupervisorStateFailed, mountstate.ExitTenantMigrated
-				if err := mountstate.WriteSupervisorState(mp, st); err != nil {
-					t.Fatal(err)
+			if name != "interrupted" {
+				s := &supervisor{cfg: applyDefaults(Config{MountPoint: mp}), state: st}
+				s.recordExit(mountstate.ExitTenantMigrated, mountstate.ErrTenantMigrated.Error())
+				if name == "migrated" {
+					_ = s.rejectMigratedSource()
+				} else {
+					// Crash between the real exit-code and failed-state writes.
+					got, _, err := mountstate.ReadSupervisorState(mp)
+					if err != nil || got.State != mountstate.SupervisorStateStarting || got.LastExitCode != mountstate.ExitTenantMigrated {
+						t.Fatalf("missing intermediate migration record: %+v err=%v", got, err)
+					}
 				}
 			}
 			reap()
 			if got := DecideEnsureAction(snap, false); got != EnsureWait {
 				t.Fatalf("exited adopter: got %s, want wait for recorded result", got)
 			}
-			action, err := WaitForEnsure(snap, 0)
-			if migrated {
+			action, err := waitForEnsure(&snap, 0, func(string) error { return nil })
+			if name != "interrupted" {
 				if action != "" || !errors.Is(err, mountstate.ErrTenantMigrated) {
 					t.Fatalf("exited adopter: action=%q err=%v, want migrated", action, err)
 				}
@@ -362,6 +365,63 @@ func TestEnsureAdopterExitsBeforeDecision(t *testing.T) {
 				t.Fatal("the orphan must remain attached")
 			}
 		})
+	}
+}
+
+func TestEnsureWorkerReadyBeforeSupervisorExit(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, reap := startStandInWorker(t)
+	st := mountstate.SupervisorState{PID: pid, CreationTime: creation, State: mountstate.SupervisorStateStarting}
+	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
+	if err := mountstate.WriteSupervisorState(mp, st); err != nil {
+		t.Fatal(err)
+	}
+	snap := CollectStatus(mp)
+	if got := DecideEnsureAction(snap, false); got != EnsureWait || snap.WorkerPID != 0 || snap.Healthy {
+		t.Fatalf("before startup: action=%s worker=%d healthy=%v", got, snap.WorkerPID, snap.Healthy)
+	}
+
+	// The worker started and became healthy after the initial snapshot.
+	worker, workerCreation, _ := startStandInWorker(t)
+	st.State, st.WorkerPID, st.WorkerCreation = mountstate.SupervisorStateRunning, worker, workerCreation
+	if err := mountstate.WriteSupervisorState(mp, st); err != nil {
+		t.Fatal(err)
+	}
+	reap()
+	action, err := waitForEnsure(&snap, 0, func(string) error { return nil })
+	if err != nil || action != EnsureAdopt || snap.WorkerPID != worker || snap.WorkerCreation != workerCreation || !snap.Healthy {
+		t.Fatalf("want adoption of worker %d, got %q worker=%d healthy=%v err=%v", worker, action, snap.WorkerPID, snap.Healthy, err)
+	}
+	if !WorkerIdentityAlive(snap) || mountstate.StopTokenPresent(mp) {
+		t.Fatal("ensure must preserve the newly started worker")
+	}
+}
+
+func TestEnsureRechecksGenerationAfterLocalProbe(t *testing.T) {
+	mp := t.TempDir()
+	pid, creation, reap := startStandInWorker(t)
+	worker, workerCreation, _ := startStandInWorker(t)
+	st := mountstate.SupervisorState{
+		PID: pid, CreationTime: creation, State: mountstate.SupervisorStateRunning,
+		WorkerPID: worker, WorkerCreation: workerCreation,
+	}
+	t.Cleanup(func() { _ = mountstate.ClearSupervisorState(mp) })
+	if err := mountstate.WriteSupervisorState(mp, st); err != nil {
+		t.Fatal(err)
+	}
+	snap := CollectStatus(mp)
+	reap()
+	action, err := waitForEnsure(&snap, 0, func(string) error {
+		// A successor acquired the mountpoint during the health probe.
+		st.CreationTime++
+		st.State, st.LastExitCode = mountstate.SupervisorStateFailed, mountstate.ExitTenantMigrated
+		if err := mountstate.WriteSupervisorState(mp, st); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	})
+	if err == nil || action != "" || errors.Is(err, mountstate.ErrTenantMigrated) {
+		t.Fatalf("used successor status or acted on old worker: action=%q err=%v", action, err)
 	}
 }
 

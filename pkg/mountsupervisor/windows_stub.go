@@ -85,7 +85,7 @@ const (
 
 func DecideEnsureAction(StatusSnapshot, bool) EnsureAction { return EnsureRemount }
 
-func WaitForEnsure(StatusSnapshot, time.Duration) (EnsureAction, error) {
+func WaitForEnsure(*StatusSnapshot, time.Duration) (EnsureAction, error) {
 	return "", fmt.Errorf("mount supervision is not supported on windows")
 }
 

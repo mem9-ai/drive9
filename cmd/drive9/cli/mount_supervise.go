@@ -278,7 +278,7 @@ func runMountEnsure(args []string) error {
 		// A locally healthy orphan can still be awaiting the migration
 		// check. Leave it attached until this supervisor reports its result.
 		var err error
-		action, err = mountsupervisor.WaitForEnsure(snap, 45*time.Second)
+		action, err = mountsupervisor.WaitForEnsure(&snap, 45*time.Second)
 		if err != nil {
 			return fmt.Errorf("drive9 mount ensure: %w", err)
 		}

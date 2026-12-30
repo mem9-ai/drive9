@@ -1571,6 +1571,11 @@ func DecideEnsureAction(snap StatusSnapshot, restart bool) EnsureAction {
 	// The adopter can exit while CollectStatus probes the local mount.
 	// Read the result of that generation before considering another adoption.
 	if snap.SupervisorPID > 0 && snap.SupervisorCreation != 0 {
+		if snap.LastExitCode == mountstate.ExitTenantMigrated {
+			// CollectStatus may have merged an older worker exit. Verify it
+			// against the actual supervisor record in WaitForEnsure.
+			return EnsureWait
+		}
 		switch snap.State {
 		case mountstate.SupervisorStateStarting, mountstate.SupervisorStateRestarting, mountstate.SupervisorStateFailed:
 			return EnsureWait
@@ -1593,41 +1598,66 @@ func ensureWithoutSupervisor(snap StatusSnapshot) EnsureAction {
 }
 
 // WaitForEnsure resolves EnsureWait for the observed supervisor generation.
-// Only a dead supervisor without a migration result can leave an adoptable worker.
-func WaitForEnsure(snap StatusSnapshot, timeout time.Duration) (EnsureAction, error) {
+// It refreshes the worker identity and health in snap for the caller's next action.
+func WaitForEnsure(snap *StatusSnapshot, timeout time.Duration) (EnsureAction, error) {
 	return waitForEnsure(snap, timeout, drive9fuse.ProbeMountLocalHealth)
 }
 
-func waitForEnsure(snap StatusSnapshot, timeout time.Duration, probeLocal func(string) error) (EnsureAction, error) {
+func readEnsureState(snap *StatusSnapshot) (mountstate.SupervisorState, error) {
+	st, _, err := mountstate.ReadSupervisorState(snap.MountPoint)
+	if err != nil {
+		return st, fmt.Errorf("read supervisor state: %w", err)
+	}
+	if st.PID != snap.SupervisorPID || st.CreationTime != snap.SupervisorCreation {
+		return st, fmt.Errorf("supervisor changed while waiting for readiness")
+	}
+	// recordExit persists this terminal code before rejectMigratedSource
+	// publishes failed. The supervisor may die between the two writes.
+	if st.LastExitCode == mountstate.ExitTenantMigrated {
+		return st, mountstate.ErrTenantMigrated
+	}
+	if st.StopRequested || st.State == mountstate.SupervisorStateStopped || st.State == mountstate.SupervisorStateStopping {
+		return st, fmt.Errorf("supervisor stopped before becoming ready")
+	}
+	return st, nil
+}
+
+func waitForEnsure(snap *StatusSnapshot, timeout time.Duration, probeLocal func(string) error) (EnsureAction, error) {
 	deadline := time.Now().Add(timeout)
 	for {
-		// Read after checking liveness so we still see the terminal result
-		// when the supervisor has already exited. CollectStatus may include
-		// an older worker's exit reason, so use the supervisor record itself.
-		alive := SupervisorIdentityAlive(snap)
-		st, _, err := mountstate.ReadSupervisorState(snap.MountPoint)
+		alive := SupervisorIdentityAlive(*snap)
+		st, err := readEnsureState(snap)
 		if err != nil {
-			return "", fmt.Errorf("read supervisor state: %w", err)
+			return "", err
 		}
-		if st.PID != snap.SupervisorPID || st.CreationTime != snap.SupervisorCreation {
-			return "", fmt.Errorf("supervisor changed while waiting for readiness")
-		}
-		if st.State == mountstate.SupervisorStateFailed && st.LastExitCode == mountstate.ExitTenantMigrated {
-			return "", mountstate.ErrTenantMigrated
-		}
-		if !alive {
-			if st.StopRequested || st.State == mountstate.SupervisorStateStopped || st.State == mountstate.SupervisorStateStopping {
-				return "", fmt.Errorf("supervisor stopped before becoming ready")
+		if !alive || st.State == mountstate.SupervisorStateRunning {
+			// The initial snapshot can predate worker startup. Probe again,
+			// then verify ownership after the potentially blocking probe.
+			probeErr := probeLocal(snap.MountPoint)
+			alive = alive && SupervisorIdentityAlive(*snap)
+			latest, err := readEnsureState(snap)
+			if err != nil {
+				return "", err
 			}
-			return ensureWithoutSupervisor(snap), nil
-		}
-		switch st.State {
-		case mountstate.SupervisorStateFailed, mountstate.SupervisorStateCircuitOpen:
-			return EnsureRemount, nil
-		case mountstate.SupervisorStateRunning:
-			if probeLocal(snap.MountPoint) == nil && SupervisorIdentityAlive(snap) {
+			if latest.WorkerPID != st.WorkerPID || latest.WorkerCreation != st.WorkerCreation {
+				if time.Now().Before(deadline) {
+					continue
+				}
+				return "", fmt.Errorf("worker changed while checking readiness")
+			}
+			st = latest
+			snap.WorkerPID, snap.WorkerCreation = st.WorkerPID, st.WorkerCreation
+			snap.State = st.State
+			snap.setLocalHealth(probeErr)
+			if !alive {
+				return ensureWithoutSupervisor(*snap), nil
+			}
+			if st.State == mountstate.SupervisorStateRunning && snap.Healthy {
 				return EnsureAlreadyHealthy, nil
 			}
+		}
+		if st.State == mountstate.SupervisorStateFailed || st.State == mountstate.SupervisorStateCircuitOpen {
+			return EnsureRemount, nil
 		}
 		if remaining := time.Until(deadline); remaining > 0 {
 			time.Sleep(min(remaining, 200*time.Millisecond))
@@ -1637,6 +1667,14 @@ func waitForEnsure(snap StatusSnapshot, timeout time.Duration, probeLocal func(s
 			return "", fmt.Errorf("timed out waiting for supervisor startup")
 		}
 		return EnsureRemount, nil
+	}
+}
+
+func (snap *StatusSnapshot) setLocalHealth(err error) {
+	snap.Healthy = err == nil
+	snap.ProbeError = ""
+	if err != nil {
+		snap.ProbeError = err.Error()
 	}
 }
 
@@ -1703,17 +1741,11 @@ func CollectStatus(mountPoint string) StatusSnapshot {
 	// for seconds on a slow backend and made `drive9 mount health` exceed the
 	// e2e with_timeout budget even when the mount was fine (last_fail=mount_health
 	// while status.healthy was true under a longer wait).
-	localErr := drive9fuse.ProbeMountLocalHealth(mountPoint)
-	if localErr != nil {
-		snap.Healthy = false
-		snap.ProbeError = localErr.Error()
-		if snap.State == "" {
-			snap.State = "unhealthy"
-		}
-	} else {
-		snap.Healthy = true
-		if snap.State == "" {
-			snap.State = "running"
+	snap.setLocalHealth(drive9fuse.ProbeMountLocalHealth(mountPoint))
+	if snap.State == "" {
+		snap.State = "unhealthy"
+		if snap.Healthy {
+			snap.State = mountstate.SupervisorStateRunning
 		}
 	}
 	// Dead/reused supervisor with healthy local endpoint is not fully supervised.
