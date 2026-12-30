@@ -306,8 +306,12 @@ func (c *FS) commitWriteThrough(
 	concurrentLocal := tok.overlapped || c.inoWriteSeq[ino] != tok.seq || c.inoActiveWrite[ino] > 1
 	concurrentExt = c.inoExtGen[ino] != tok.extGen || c.extResetGen.Load() != tok.resetGen
 
+	if attr.Revision > 0 {
+		c.meta.observeRev(ino, attr.Revision)
+	}
+
 	switch {
-	case concurrentExt:
+	case concurrentExt || concurrentLocal:
 		c.meta.invalidateAttr(ino)
 		c.data.invalidateInodeL1(ino)
 		invalidateL2 = true
@@ -325,7 +329,7 @@ func (c *FS) commitWriteThrough(
 		if hasPrevAttr {
 			prevRev = prevAttr.Revision
 		}
-		if len(normalized) == 0 && hasPrevAttr && prevAttr.Size == attr.Size && prevRev == attr.Revision && !concurrentLocal {
+		if len(normalized) == 0 && hasPrevAttr && prevAttr.Size == attr.Size && prevRev == attr.Revision {
 			c.meta.putAttrIfNewer(attr, now)
 		} else {
 			hasSizeChange := !hasPrevAttr || prevAttr.Size != attr.Size
@@ -333,7 +337,7 @@ func (c *FS) commitWriteThrough(
 			// reusing untouched cached blocks or patching partial blocks: a CAS
 			// retry after a concurrent client's mutation jumps by >=2 revisions,
 			// so stale prevRev bytes must never be merged with our partial write.
-			contiguous := prevRev > 0 && attr.Revision == prevRev+1 && !concurrentLocal && (len(normalized) > 0 || hasSizeChange)
+			contiguous := prevRev > 0 && attr.Revision == prevRev+1 && (len(normalized) > 0 || hasSizeChange)
 			l2Writes, invalidateL2 = c.data.applyWriteThroughL1(
 				ino, prevRev, attr.Revision, attr.Size, normalized, touched, contiguous, now,
 			)
@@ -423,6 +427,7 @@ func (c *FS) onEvent(ev inofs.CacheEvent) {
 		if ev.Ino != 0 {
 			c.bumpInodeExtGen(ev.Ino)
 			c.meta.invalidateAttr(ev.Ino)
+			c.meta.forgetInoRev(ev.Ino)
 			c.meta.invalidateDir(ev.Ino)
 			c.data.invalidateInode(ev.Ino)
 		}
@@ -474,14 +479,16 @@ func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	case lookupHitNegative:
 		return inofs.Attr{}, inofs.ErrNotFound
 	case lookupHitPositive:
-		if attr, ok := c.meta.getAttr(childIno, now); ok {
-			if c.tryAcquireLookupPin(ctx, attr.Ino) {
-				return attr, nil
+		if !c.isWriteActive(childIno) {
+			if attr, ok := c.meta.getAttr(childIno, now); ok {
+				if c.tryAcquireLookupPin(ctx, attr.Ino) {
+					return attr, nil
+				}
+				c.meta.invalidateDentry(parent, name)
+				c.meta.invalidateAttr(childIno)
+				c.meta.invalidateDirListingOnly(parent)
+				break
 			}
-			c.meta.invalidateDentry(parent, name)
-			c.meta.invalidateAttr(childIno)
-			c.meta.invalidateDirListingOnly(parent)
-			break
 		}
 		if !c.tryAcquireLookupPin(ctx, childIno) {
 			c.meta.invalidateDentry(parent, name)
@@ -539,7 +546,7 @@ func (c *FS) SeedPublishedRoot(root inofs.Attr, probeStart time.Time) {
 
 func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 	bypass := inofs.BypassCacheFrom(ctx)
-	if !bypass {
+	if !bypass && !c.isWriteActive(ino) {
 		now := time.Now()
 		if attr, ok := c.meta.getAttr(ino, now); ok {
 			return attr, nil
@@ -557,6 +564,8 @@ func (c *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 		if revAdvanced, _ := c.meta.putAttrIfUnchanged(attr, fence, time.Now()); revAdvanced {
 			c.data.invalidateInode(attr.Ino)
 		}
+	} else {
+		c.meta.observeRev(attr.Ino, attr.Revision)
 	}
 	return attr, nil
 }
@@ -1519,14 +1528,16 @@ func (c *FS) ReadAt(ctx context.Context, ino uint64, off int64, dst []byte) (int
 	var knownRev int64
 	var knownSize int64
 	var hasKnownAttr bool
-	if attr, ok := c.meta.getAttr(ino, now); ok {
-		if attr.Kind == inofs.KindRegular && !attr.Virtual && off >= attr.Size {
-			return 0, nil
-		}
-		hasKnownAttr = true
-		knownRev = attr.Revision
-		if !attr.Virtual {
-			knownSize = attr.Size
+	if !c.isWriteActive(ino) {
+		if attr, ok := c.meta.getAttr(ino, now); ok {
+			if attr.Kind == inofs.KindRegular && !attr.Virtual && off >= attr.Size {
+				return 0, nil
+			}
+			hasKnownAttr = true
+			knownRev = attr.Revision
+			if !attr.Virtual {
+				knownSize = attr.Size
+			}
 		}
 	}
 

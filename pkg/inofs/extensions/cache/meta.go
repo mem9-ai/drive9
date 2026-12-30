@@ -84,6 +84,7 @@ type metaCache struct {
 	attrResetGen   uint64
 	nextAttrMutSeq uint64
 	inoAttrMutSeq  map[uint64]uint64
+	inoMaxRev      map[uint64]int64
 
 	attrMap  map[uint64]*list.Element
 	attrLRU  *list.List
@@ -103,6 +104,7 @@ func newMetaCache(cfg Config) *metaCache {
 		dirMutGen:      make(map[uint64]uint64),
 		attrResetGen:   1,
 		inoAttrMutSeq:  make(map[uint64]uint64),
+		inoMaxRev:      make(map[uint64]int64),
 		attrMap:        make(map[uint64]*list.Element),
 		attrLRU:        list.New(),
 		dentMap:        make(map[dentryKey]*list.Element),
@@ -261,6 +263,40 @@ func (m *metaCache) bumpInoAttrMut(ino uint64) {
 	m.mu.Unlock()
 }
 
+func (m *metaCache) observeRevLocked(ino uint64, rev int64) {
+	if ino == 0 || rev <= 0 {
+		return
+	}
+	if cur, exists := m.inoMaxRev[ino]; exists {
+		if rev > cur {
+			m.inoMaxRev[ino] = rev
+		}
+		return
+	}
+	if len(m.inoMaxRev) >= maxTrackedAttrMutSeq {
+		clear(m.inoMaxRev)
+	}
+	m.inoMaxRev[ino] = rev
+}
+
+func (m *metaCache) observeRev(ino uint64, rev int64) {
+	if ino == 0 || rev <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.observeRevLocked(ino, rev)
+	m.mu.Unlock()
+}
+
+func (m *metaCache) forgetInoRev(ino uint64) {
+	if ino == 0 {
+		return
+	}
+	m.mu.Lock()
+	delete(m.inoMaxRev, ino)
+	m.mu.Unlock()
+}
+
 func (m *metaCache) hasFreshDir(dirIno uint64, now time.Time) bool {
 	if !m.dirEnabled() {
 		return false
@@ -301,11 +337,12 @@ func (m *metaCache) getAttr(ino uint64, now time.Time) (inofs.Attr, bool) {
 	return item.attr, true
 }
 
-// putAttrIfNewer caches attr unless a strictly newer revision is already
-// cached. Returns true if a cached revision advanced so callers invalidate
-// stale data blocks for that inode.
+// putAttrIfNewer caches attr unless a strictly newer revision has already been
+// observed or cached. Returns true if a cached revision advanced so callers
+// invalidate stale data blocks for that inode.
 func (m *metaCache) putAttrIfNewer(attr inofs.Attr, now time.Time) bool {
 	if !m.attrEnabled() {
+		m.observeRev(attr.Ino, attr.Revision)
 		return false
 	}
 	m.mu.Lock()
@@ -315,6 +352,7 @@ func (m *metaCache) putAttrIfNewer(attr inofs.Attr, now time.Time) bool {
 
 func (m *metaCache) putAttrIfUnchanged(attr inofs.Attr, fence attrFence, now time.Time) (bool, bool) {
 	if !m.attrEnabled() {
+		m.observeRev(attr.Ino, attr.Revision)
 		return false, false
 	}
 	m.mu.Lock()
@@ -326,6 +364,12 @@ func (m *metaCache) putAttrIfUnchanged(attr inofs.Attr, fence attrFence, now tim
 }
 
 func (m *metaCache) putAttrIfNewerLocked(attr inofs.Attr, now time.Time) bool {
+	if attr.Revision > 0 {
+		if maxRev := m.inoMaxRev[attr.Ino]; maxRev > attr.Revision {
+			return false
+		}
+		m.observeRevLocked(attr.Ino, attr.Revision)
+	}
 	if !m.attrEnabled() {
 		return false
 	}
@@ -699,19 +743,26 @@ func (m *metaCache) warmDirEntriesLocked(dirIno uint64, entries []inofs.DirEntry
 			continue
 		}
 		if entry.Attr != nil && m.attrEnabled() && (childAttrAllowed == nil || childAttrAllowed(entry.Ino)) {
-			if elem, ok := m.attrMap[entry.Ino]; ok {
-				item := elem.Value.(*attrEntry)
-				if entry.Attr.Revision == 0 || item.attr.Revision <= entry.Attr.Revision {
-					if item.attr.Revision > 0 && entry.Attr.Revision > item.attr.Revision {
-						revAdvancedInos = append(revAdvancedInos, entry.Ino)
-					}
-					item.attr = *entry.Attr
-					item.expiresAt = now.Add(m.cfg.AttrTTL)
-					m.attrLRU.MoveToFront(elem)
-				}
+			if entry.Attr.Revision > 0 && entry.Attr.Revision < m.inoMaxRev[entry.Ino] {
+				// Stale revision behind observed high-water mark; do not install.
 			} else {
-				ae := &attrEntry{ino: entry.Ino, attr: *entry.Attr, expiresAt: now.Add(m.cfg.AttrTTL)}
-				m.attrMap[entry.Ino] = m.attrLRU.PushFront(ae)
+				if entry.Attr.Revision > 0 {
+					m.observeRevLocked(entry.Ino, entry.Attr.Revision)
+				}
+				if elem, ok := m.attrMap[entry.Ino]; ok {
+					item := elem.Value.(*attrEntry)
+					if entry.Attr.Revision == 0 || item.attr.Revision <= entry.Attr.Revision {
+						if item.attr.Revision > 0 && entry.Attr.Revision > item.attr.Revision {
+							revAdvancedInos = append(revAdvancedInos, entry.Ino)
+						}
+						item.attr = *entry.Attr
+						item.expiresAt = now.Add(m.cfg.AttrTTL)
+						m.attrLRU.MoveToFront(elem)
+					}
+				} else {
+					ae := &attrEntry{ino: entry.Ino, attr: *entry.Attr, expiresAt: now.Add(m.cfg.AttrTTL)}
+					m.attrMap[entry.Ino] = m.attrLRU.PushFront(ae)
+				}
 			}
 		}
 		if m.posEntryEnabled() {
@@ -776,8 +827,13 @@ func (m *metaCache) installDirLocked(dirIno uint64, entries []inofs.DirEntry, no
 		cp := entry
 		cp.Attr = nil
 		if !attrEnabled && entry.Attr != nil && (childAttrAllowed == nil || childAttrAllowed(entry.Ino)) {
-			attrCopy := *entry.Attr
-			cp.Attr = &attrCopy
+			if entry.Attr.Revision == 0 || entry.Attr.Revision >= m.inoMaxRev[entry.Ino] {
+				if entry.Attr.Revision > 0 {
+					m.observeRevLocked(entry.Ino, entry.Attr.Revision)
+				}
+				attrCopy := *entry.Attr
+				cp.Attr = &attrCopy
+			}
 		}
 		children[entry.Name] = cachedDirChild{
 			entry:        cp,
@@ -922,6 +978,7 @@ func (m *metaCache) commitMkdir(parent uint64, name string, attr inofs.Attr, fen
 		return true, revAdvanced
 	}
 
+	m.observeRevLocked(attr.Ino, attr.Revision)
 	m.invalidateAttrLocked(attr.Ino)
 	m.invalidateDirLocked(attr.Ino)
 	return false, false
@@ -967,6 +1024,7 @@ func (m *metaCache) resetAll() {
 	m.dirMutGen = make(map[uint64]uint64)
 	m.attrResetGen++
 	m.inoAttrMutSeq = make(map[uint64]uint64)
+	m.inoMaxRev = make(map[uint64]int64)
 	m.attrMap = make(map[uint64]*list.Element)
 	m.attrLRU.Init()
 	m.dentMap = make(map[dentryKey]*list.Element)

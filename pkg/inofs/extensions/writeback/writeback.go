@@ -313,7 +313,7 @@ func (b *inodeBuf) clearInFlightMetaLocked() {
 
 const (
 	maxTrackedFlushGens = 65_536
-	maxFlushAttrRetries = 8
+	maxFlushAttrRetries = 16
 )
 
 /* FS Implementation */
@@ -1512,7 +1512,7 @@ func (w *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	}
 
 	outerReceipt := inofs.LookupPinFrom(ctx)
-	for attempt := 0; ; attempt++ {
+	for attempt := 0; attempt < maxFlushAttrRetries; attempt++ {
 		w.mu.Lock()
 		resParent := w.resolveInoLocked(parent)
 		dk := dentryKey{parent: resParent, name: name}
@@ -1550,7 +1550,7 @@ func (w *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 		}
 
 		out, retry, oerr := w.overlayLookupAttrWithPin(
-			dk, attr, preFlushGen, attempt+1 < maxFlushAttrRetries, innerReceipt, outerReceipt,
+			dk, attr, preFlushGen, innerReceipt, outerReceipt,
 		)
 		if innerReceipt != nil {
 			innerReceipt.ReleaseAll(w.pinner)
@@ -1563,13 +1563,13 @@ func (w *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 		}
 		return out, oerr
 	}
+	return inofs.Attr{}, inofs.ErrAgain
 }
 
 func (w *FS) overlayLookupAttrWithPin(
 	dk dentryKey,
 	attr inofs.Attr,
 	preFlushGen uint64,
-	allowRetry bool,
 	innerReceipt, outerReceipt *inofs.LookupPinReceipt,
 ) (inofs.Attr, bool, error) {
 	w.mu.Lock()
@@ -1578,16 +1578,14 @@ func (w *FS) overlayLookupAttrWithPin(
 	if _, unlinking := w.pendingUnlinks[dk]; unlinking || w.unlinkedInos[attr.Ino] {
 		return inofs.Attr{}, false, inofs.ErrNotFound
 	}
-	if allowRetry {
-		if _, pending := w.pendingDentries[dk]; pending || w.inodeFlushedSinceLocked(attr.Ino, preFlushGen) {
-			return inofs.Attr{}, true, nil
-		}
+	if _, pending := w.pendingDentries[dk]; pending || w.inodeFlushedSinceLocked(attr.Ino, preFlushGen) {
+		return inofs.Attr{}, true, nil
 	}
 	return w.overlayAttrLocked(attr, innerReceipt, outerReceipt), false, nil
 }
 
 func (w *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
-	for attempt := 0; ; attempt++ {
+	for attempt := 0; attempt < maxFlushAttrRetries; attempt++ {
 		w.mu.Lock()
 		resolved := w.resolveInoLocked(ino)
 		if w.unlinkedInos[resolved] {
@@ -1623,7 +1621,7 @@ func (w *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 		stale := w.inodeFlushedSinceLocked(resolved, preFlushGen) ||
 			(attr.Ino != resolved && w.inodeFlushedSinceLocked(attr.Ino, preFlushGen)) ||
 			(curResolved != resolved && w.inodeFlushedSinceLocked(curResolved, preFlushGen))
-		if stale && attempt+1 < maxFlushAttrRetries {
+		if stale {
 			w.mu.Unlock()
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return inofs.Attr{}, ctxErr
@@ -1634,6 +1632,7 @@ func (w *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 		w.mu.Unlock()
 		return out, nil
 	}
+	return inofs.Attr{}, inofs.ErrAgain
 }
 
 func (w *FS) overlayAttrWithPin(

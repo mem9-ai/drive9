@@ -163,6 +163,8 @@ func TestV2FullStackAppendNeverRegressesSizeUnderConcurrentGetAttrAndReadDirPlus
 
 	var (
 		stopReaders atomic.Bool
+		readDirOps  atomic.Int64
+		getAttrOps  atomic.Int64
 		errMu       sync.Mutex
 		errs        []string
 		wgReaders   sync.WaitGroup
@@ -187,14 +189,19 @@ func TestV2FullStackAppendNeverRegressesSizeUnderConcurrentGetAttrAndReadDirPlus
 					files[i].mu.Unlock()
 				}
 				var dirOut gofuse.OpenOut
-				if st := a.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: appendDirOut.NodeId}}, &dirOut); st == gofuse.OK {
+				if st := a.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: appendDirOut.NodeId}}, &dirOut); st != gofuse.OK {
+					recordErr("reader OpenDir failed: %v", st)
+				} else {
 					clear(buf)
 					dlist := gofuse.NewDirEntryList(buf, 0)
 					if st := a.ReadDirPlus(nil, &gofuse.ReadIn{
 						InHeader: gofuse.InHeader{NodeId: appendDirOut.NodeId},
 						Fh:       dirOut.Fh,
 						Offset:   0,
-					}, dlist); st == gofuse.OK {
+					}, dlist); st != gofuse.OK {
+						recordErr("reader ReadDirPlus failed: %v", st)
+					} else {
+						readDirOps.Add(1)
 						for _, pe := range parseAdapterDirPlusEntries(buf) {
 							if pe.out.NodeId == 0 {
 								continue
@@ -221,7 +228,10 @@ func TestV2FullStackAppendNeverRegressesSizeUnderConcurrentGetAttrAndReadDirPlus
 						continue
 					}
 					var attrOut gofuse.AttrOut
-					if st := a.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: ino}}, &attrOut); st == gofuse.OK {
+					if st := a.GetAttr(nil, &gofuse.GetAttrIn{InHeader: gofuse.InHeader{NodeId: ino}}, &attrOut); st != gofuse.OK {
+						recordErr("reader GetAttr(%s) failed: %v", files[i].name, st)
+					} else {
+						getAttrOps.Add(1)
 						if attrOut.Size < committedBefore {
 							recordErr("GetAttr regressed size for %s: got %d < committedBefore %d", files[i].name, attrOut.Size, committedBefore)
 						}
@@ -337,6 +347,9 @@ func TestV2FullStackAppendNeverRegressesSizeUnderConcurrentGetAttrAndReadDirPlus
 	if len(errs) > 0 {
 		t.Fatalf("full-stack O_APPEND + concurrent GetAttr/ReadDirPlus failures (%d): %s", len(errs), errs[0])
 	}
+	if readDirOps.Load() == 0 || getAttrOps.Load() == 0 {
+		t.Fatalf("expected concurrent reads to exercise assertions: readDirOps=%d getAttrOps=%d", readDirOps.Load(), getAttrOps.Load())
+	}
 }
 
 // TestV2FullStackDeepMkdirOpenDirRmdirUnderSiblingRenameLoop reproduces the
@@ -358,9 +371,10 @@ func TestV2FullStackDeepMkdirOpenDirRmdirUnderSiblingRenameLoop(t *testing.T) {
 	}
 
 	var (
-		stop    atomic.Bool
-		renames atomic.Int64
-		wg      sync.WaitGroup
+		stop      atomic.Bool
+		renames   atomic.Int64
+		renameErr atomic.Value
+		wg        sync.WaitGroup
 	)
 	wg.Add(1)
 	go func() {
@@ -371,6 +385,7 @@ func TestV2FullStackDeepMkdirOpenDirRmdirUnderSiblingRenameLoop(t *testing.T) {
 				InHeader: gofuse.InHeader{NodeId: sibDir.NodeId},
 				Newdir:   sibDir.NodeId,
 			}, from, to); st != gofuse.OK {
+				renameErr.Store(fmt.Sprintf("sibling Rename(%s -> %s): %v", from, to, st))
 				return
 			}
 			from, to = to, from
@@ -453,6 +468,9 @@ func TestV2FullStackDeepMkdirOpenDirRmdirUnderSiblingRenameLoop(t *testing.T) {
 
 	stop.Store(true)
 	wg.Wait()
+	if errMsg, ok := renameErr.Load().(string); ok && errMsg != "" {
+		t.Fatalf("sibling rename worker failed: %s", errMsg)
+	}
 	if renames.Load() == 0 {
 		t.Fatal("expected concurrent sibling renames to run")
 	}

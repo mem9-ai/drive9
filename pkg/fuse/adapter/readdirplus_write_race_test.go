@@ -1006,3 +1006,316 @@ func TestReadDirPlusSkipsEntryOutOnCacheEventsAndBoundedTrackerReset(t *testing.
 		t.Fatal("expected bounded map reset to invalidate earlier snapshot")
 	}
 }
+
+func TestInoWriteTrackerBoundedWhileWriteActive(t *testing.T) {
+	a := New(inofs.NewMemFS(), Config{FSName: "drive9-tracker-bound-active"})
+
+	const (
+		activeIno uint64 = 42
+		idleIno   uint64 = 99
+	)
+	// Hold an active in-flight write on activeIno across more than maxInoWriteEntries
+	// distinct inode writes.
+	endActive := a.beginInoWrite(activeIno)
+	snapBeforeSeq, snapBeforeReset := a.snapshotInoWrite()
+
+	for i := uint64(1); i <= maxInoWriteEntries+5; i++ {
+		ino := 200_000 + i
+		if i%2 == 0 {
+			a.beginInoWrite(ino)()
+		} else {
+			a.bumpInoWrite(ino)
+		}
+	}
+
+	a.inoMutMu.Lock()
+	mapLen := len(a.inoWriteGen)
+	activeCount := a.inoActiveWrites[activeIno]
+	resetGen := a.inoWriteResetGen
+	a.inoMutMu.Unlock()
+
+	if mapLen > maxInoWriteEntries {
+		t.Fatalf("inoWriteGen exceeded bound while another write was active: len=%d max=%d", mapLen, maxInoWriteEntries)
+	}
+	if mapLen > 16 {
+		t.Fatalf("inoWriteGen did not reset after passing bound: len=%d, want small post-reset count", mapLen)
+	}
+	if activeCount != 1 {
+		t.Fatalf("inoActiveWrites[activeIno] = %d, want 1", activeCount)
+	}
+	if resetGen == snapBeforeReset {
+		t.Fatalf("expected inoWriteResetGen to advance past %d", snapBeforeReset)
+	}
+
+	// Pre-reset snapshots fail conservatively for every inode.
+	if a.inoWriteUnchanged(activeIno, snapBeforeSeq, snapBeforeReset) {
+		t.Fatal("expected activeIno unchanged==false against pre-reset snapshot")
+	}
+	if a.inoWriteUnchanged(idleIno, snapBeforeSeq, snapBeforeReset) {
+		t.Fatal("expected idleIno unchanged==false against pre-reset snapshot")
+	}
+
+	// Even against a post-reset snapshot, activeIno must STILL report unchanged==false
+	// because inoActiveWrites[activeIno] > 0 remained intact across the reset.
+	snapDuringSeq, snapDuringReset := a.snapshotInoWrite()
+	if a.inoWriteUnchanged(activeIno, snapDuringSeq, snapDuringReset) {
+		t.Fatal("expected activeIno unchanged==false while still in-flight after map reset")
+	}
+	if !a.inoWriteUnchanged(idleIno, snapDuringSeq, snapDuringReset) {
+		t.Fatal("expected unrelated idleIno unchanged==true against post-reset snapshot")
+	}
+
+	// Completing the active write advances inoWriteGen[activeIno], so the
+	// mid-flight snapshot stays invalidated while a fresh post-write snapshot succeeds.
+	endActive()
+	if a.inoWriteUnchanged(activeIno, snapDuringSeq, snapDuringReset) {
+		t.Fatal("expected activeIno unchanged==false for mid-flight snapshot after write completed")
+	}
+	snapAfterSeq, snapAfterReset := a.snapshotInoWrite()
+	if !a.inoWriteUnchanged(activeIno, snapAfterSeq, snapAfterReset) {
+		t.Fatal("expected activeIno unchanged==true for fresh snapshot after write completed")
+	}
+}
+
+func TestReadDirPlusRevalidatesEarlierEntryOutMutatedWhileResolvingLaterEntry(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("MutateEarlierEntryDuringLaterGetAttr", func(t *testing.T) {
+		fs := newGatedTryPinnerFS()
+		fs.stripDirAttrs = true
+
+		var (
+			lookupsMu sync.Mutex
+			lookups   []string
+		)
+		a := New(fs, Config{
+			FSName:    "drive9-rdp-revalidate-getattr",
+			Exclusive: true,
+			AttrTTL:   time.Hour,
+			EntryTTL:  time.Hour,
+			OnEntryLookup: func(_, _ uint64, name string) {
+				lookupsMu.Lock()
+				lookups = append(lookups, name)
+				lookupsMu.Unlock()
+			},
+		})
+		if err := a.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = a.Stop(ctx) })
+
+		var aOut, bOut gofuse.CreateOut
+		if st := a.Create(nil, &gofuse.CreateIn{
+			InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+			Flags:    uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL),
+			Mode:     0o644,
+		}, "a", &aOut); st != gofuse.OK {
+			t.Fatalf("Create a: %v", st)
+		}
+		if _, st := a.Write(nil, &gofuse.WriteIn{
+			InHeader: gofuse.InHeader{NodeId: aOut.NodeId},
+			Fh:       aOut.Fh,
+		}, []byte("abc")); st != gofuse.OK {
+			t.Fatalf("Write a: %v", st)
+		}
+
+		if st := a.Create(nil, &gofuse.CreateIn{
+			InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+			Flags:    uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL),
+			Mode:     0o644,
+		}, "b", &bOut); st != gofuse.OK {
+			t.Fatalf("Create b: %v", st)
+		}
+		if _, st := a.Write(nil, &gofuse.WriteIn{
+			InHeader: gofuse.InHeader{NodeId: bOut.NodeId},
+			Fh:       bOut.Fh,
+		}, []byte("bbbb")); st != gofuse.OK {
+			t.Fatalf("Write b: %v", st)
+		}
+		a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: bOut.NodeId}, Fh: bOut.Fh})
+		a.Forget(aOut.NodeId, 1)
+		a.Forget(bOut.NodeId, 1)
+		lookupsMu.Lock()
+		lookups = nil
+		lookupsMu.Unlock()
+
+		var dirOut gofuse.OpenOut
+		if st := a.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}}, &dirOut); st != gofuse.OK {
+			t.Fatalf("OpenDir: %v", st)
+		}
+
+		// Entry "a" is serialized first with Size=3. While resolving later entry "b",
+		// mutate "a" from size 3 to 6 and fire EventDataChanged for "a".
+		var once sync.Once
+		fs.mu.Lock()
+		fs.onGetAttr = func(ino uint64) {
+			if ino == bOut.NodeId {
+				once.Do(func() {
+					if _, st := a.Write(nil, &gofuse.WriteIn{
+						InHeader: gofuse.InHeader{NodeId: aOut.NodeId},
+						Fh:       aOut.Fh,
+						Offset:   3,
+					}, []byte("def")); st != gofuse.OK {
+						t.Errorf("concurrent Write a during b GetAttr: %v", st)
+					}
+					fs.EventHub().Publish(inofs.CacheEvent{
+						Kind: inofs.EventDataChanged,
+						Ino:  aOut.NodeId,
+					})
+				})
+			}
+		}
+		fs.mu.Unlock()
+
+		buf := make([]byte, 4096)
+		dlist := gofuse.NewDirEntryList(buf, 0)
+		if st := a.ReadDirPlus(nil, &gofuse.ReadIn{
+			InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+			Fh:       dirOut.Fh,
+			Offset:   0,
+		}, dlist); st != gofuse.OK {
+			t.Fatalf("ReadDirPlus: %v", st)
+		}
+		a.ReleaseDir(&gofuse.ReleaseIn{Fh: dirOut.Fh})
+		a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: aOut.NodeId}, Fh: aOut.Fh})
+
+		entries := parseFuseDirPlusEntriesWithAttr(buf)
+		entryA := findParsedPlusEntry(t, entries, "a")
+		if entryA.direntIno != aOut.NodeId {
+			t.Fatalf("a direntIno = %d, want %d", entryA.direntIno, aOut.NodeId)
+		}
+		if entryA.entryOut.NodeId != 0 || entryA.entryOut.Size != 0 {
+			t.Fatalf("a mutated during b resolution must have zeroed EntryOut, got NodeId=%d Size=%d",
+				entryA.entryOut.NodeId, entryA.entryOut.Size)
+		}
+		if got := fs.pinCount(aOut.NodeId); got != 0 {
+			t.Fatalf("a leaked lookup pin after post-loop invalidation: pinCount=%d, want 0", got)
+		}
+
+		entryB := findParsedPlusEntry(t, entries, "b")
+		if entryB.entryOut.NodeId != bOut.NodeId || entryB.entryOut.Size != 4 {
+			t.Fatalf("b = (NodeId=%d, Size=%d), want (%d, 4)",
+				entryB.entryOut.NodeId, entryB.entryOut.Size, bOut.NodeId)
+		}
+		if got := fs.pinCount(bOut.NodeId); got != 1 {
+			t.Fatalf("b pinCount = %d, want 1", got)
+		}
+
+		lookupsMu.Lock()
+		gotLookups := append([]string(nil), lookups...)
+		lookupsMu.Unlock()
+		if len(gotLookups) != 1 || gotLookups[0] != "b" {
+			t.Fatalf("OnEntryLookup = %v, want [b]", gotLookups)
+		}
+
+		a.Forget(bOut.NodeId, 1)
+		if pinOps, unpinOps := fs.pinTotals(); pinOps != unpinOps {
+			t.Fatalf("pin/unpin mismatch: pinOps=%d unpinOps=%d", pinOps, unpinOps)
+		}
+	})
+
+	t.Run("EventDataChangedOnlyDuringLaterLookup", func(t *testing.T) {
+		fs := newGatedTryPinnerFS()
+		fs.zeroDirInoFor = map[string]bool{"b": true}
+
+		a := New(fs, Config{
+			FSName:    "drive9-rdp-revalidate-lookup-event",
+			Exclusive: true,
+			AttrTTL:   time.Hour,
+			EntryTTL:  time.Hour,
+		})
+		if err := a.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = a.Stop(ctx) })
+
+		var aOut, bOut gofuse.CreateOut
+		if st := a.Create(nil, &gofuse.CreateIn{
+			InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+			Flags:    uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL),
+			Mode:     0o644,
+		}, "a", &aOut); st != gofuse.OK {
+			t.Fatalf("Create a: %v", st)
+		}
+		if _, st := a.Write(nil, &gofuse.WriteIn{
+			InHeader: gofuse.InHeader{NodeId: aOut.NodeId},
+			Fh:       aOut.Fh,
+		}, []byte("abc")); st != gofuse.OK {
+			t.Fatalf("Write a: %v", st)
+		}
+		a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: aOut.NodeId}, Fh: aOut.Fh})
+
+		if st := a.Create(nil, &gofuse.CreateIn{
+			InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+			Flags:    uint32(os.O_RDWR | os.O_CREATE | os.O_EXCL),
+			Mode:     0o644,
+		}, "b", &bOut); st != gofuse.OK {
+			t.Fatalf("Create b: %v", st)
+		}
+		if _, st := a.Write(nil, &gofuse.WriteIn{
+			InHeader: gofuse.InHeader{NodeId: bOut.NodeId},
+			Fh:       bOut.Fh,
+		}, []byte("bbbb")); st != gofuse.OK {
+			t.Fatalf("Write b: %v", st)
+		}
+		a.Release(nil, &gofuse.ReleaseIn{InHeader: gofuse.InHeader{NodeId: bOut.NodeId}, Fh: bOut.Fh})
+		a.Forget(aOut.NodeId, 1)
+		a.Forget(bOut.NodeId, 1)
+
+		var dirOut gofuse.OpenOut
+		if st := a.OpenDir(nil, &gofuse.OpenIn{InHeader: gofuse.InHeader{NodeId: inofs.RootIno}}, &dirOut); st != gofuse.OK {
+			t.Fatalf("OpenDir: %v", st)
+		}
+
+		// "a" uses embedded e.Attr (Size=3). While resolving "b" via Lookup,
+		// simulate a remote update to "a" (Size 3 -> 6) + EventDataChanged.
+		var once sync.Once
+		fs.mu.Lock()
+		fs.onLookup = func(name string) {
+			if name == "b" {
+				once.Do(func() {
+					if _, err := fs.MemFS.WriteAt(ctx, aOut.NodeId, 3, []byte("def")); err != nil {
+						t.Errorf("backend WriteAt a: %v", err)
+					}
+					fs.EventHub().Publish(inofs.CacheEvent{
+						Kind: inofs.EventDataChanged,
+						Ino:  aOut.NodeId,
+					})
+				})
+			}
+		}
+		fs.mu.Unlock()
+
+		buf := make([]byte, 4096)
+		dlist := gofuse.NewDirEntryList(buf, 0)
+		if st := a.ReadDirPlus(nil, &gofuse.ReadIn{
+			InHeader: gofuse.InHeader{NodeId: inofs.RootIno},
+			Fh:       dirOut.Fh,
+			Offset:   0,
+		}, dlist); st != gofuse.OK {
+			t.Fatalf("ReadDirPlus: %v", st)
+		}
+		a.ReleaseDir(&gofuse.ReleaseIn{Fh: dirOut.Fh})
+
+		entries := parseFuseDirPlusEntriesWithAttr(buf)
+		entryA := findParsedPlusEntry(t, entries, "a")
+		if entryA.entryOut.NodeId != 0 || entryA.entryOut.Size != 0 {
+			t.Fatalf("a invalidated by EventDataChanged during b Lookup had NodeId=%d Size=%d, want 0, 0",
+				entryA.entryOut.NodeId, entryA.entryOut.Size)
+		}
+		if got := fs.pinCount(aOut.NodeId); got != 0 {
+			t.Fatalf("a leaked lookup pin: pinCount=%d, want 0", got)
+		}
+
+		entryB := findParsedPlusEntry(t, entries, "b")
+		if entryB.entryOut.NodeId != bOut.NodeId || entryB.entryOut.Size != 4 {
+			t.Fatalf("b = (NodeId=%d, Size=%d), want (%d, 4)",
+				entryB.entryOut.NodeId, entryB.entryOut.Size, bOut.NodeId)
+		}
+		a.Forget(bOut.NodeId, 1)
+
+		if pinOps, unpinOps := fs.pinTotals(); pinOps != unpinOps {
+			t.Fatalf("pin/unpin mismatch: pinOps=%d unpinOps=%d", pinOps, unpinOps)
+		}
+	})
+}

@@ -3979,3 +3979,255 @@ func TestCacheUnrelatedSiblingRenameLoopDoesNotFailMkdirAndReadDirWithEAgain(t *
 			evicted, renameCount.Load(), recentLen)
 	}
 }
+
+type stagedWriteSegmentsFS struct {
+	inofs.BaseFS
+	mem *inofs.MemFS
+
+	onAfterWriteSegments  func(ctx context.Context, ino uint64, segs []inofs.WriteSegment, attr inofs.Attr)
+	onBeforeWriteSegments func(ctx context.Context, ino uint64, segs []inofs.WriteSegment)
+}
+
+func (f *stagedWriteSegmentsFS) WriteSegments(ctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64) (inofs.Attr, error) {
+	if f.onBeforeWriteSegments != nil {
+		f.onBeforeWriteSegments(ctx, ino, segs)
+	}
+	attr, err := f.mem.WriteSegments(ctx, ino, segs, expectedSize)
+	if err == nil && f.onAfterWriteSegments != nil {
+		f.onAfterWriteSegments(ctx, ino, segs, attr)
+	}
+	return attr, err
+}
+
+func TestCacheOverlappingWritesPreserveRevisionHighWaterMarkAndBypassActiveL1(t *testing.T) {
+	t.Run("delayed_write_a_rev2_after_b_rev3_while_c_active", func(t *testing.T) {
+		ctx := context.Background()
+		mem := inofs.NewMemFS()
+		aCommitted := make(chan struct{})
+		releaseA := make(chan struct{})
+		cEntered := make(chan struct{})
+		releaseC := make(chan struct{})
+
+		var aOnce, cOnce sync.Once
+		var releaseAOnce, releaseCOnce sync.Once
+		unblockA := func() { releaseAOnce.Do(func() { close(releaseA) }) }
+		unblockC := func() { releaseCOnce.Do(func() { close(releaseC) }) }
+		t.Cleanup(unblockA)
+		t.Cleanup(unblockC)
+
+		backend := &stagedWriteSegmentsFS{
+			BaseFS: inofs.BaseFS{Inner: mem},
+			mem:    mem,
+			onAfterWriteSegments: func(_ context.Context, _ uint64, segs []inofs.WriteSegment, _ inofs.Attr) {
+				// Write A commits rev 2 (offset 0, 10 bytes) then delays its response.
+				if len(segs) == 1 && segs[0].Offset == 0 {
+					aOnce.Do(func() {
+						close(aCommitted)
+						<-releaseA
+					})
+				}
+			},
+			onBeforeWriteSegments: func(_ context.Context, _ uint64, segs []inofs.WriteSegment) {
+				// Write C pauses in flight after invalidating attrMap, before committing rev 4.
+				if len(segs) == 1 && segs[0].Offset == 30 {
+					cOnce.Do(func() {
+						close(cEntered)
+						<-releaseC
+					})
+				}
+			},
+		}
+
+		c := New(backend, Config{
+			Exclusive:       true,
+			AttrTTL:         time.Hour,
+			EntryTTL:        time.Hour,
+			DirTTL:          time.Hour,
+			BlockSize:       4096,
+			ReadaheadBlocks: -1,
+		})
+		t.Cleanup(func() { _ = c.Stop(ctx) })
+
+		attr, fh, err := c.Create(ctx, inofs.RootIno, "doc.txt", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		_ = fh.Release(ctx)
+
+		// 1. Write A commits rev 2 (size 10), then delays returning to cache.FS.
+		aDone := make(chan inofs.Attr, 1)
+		aErr := make(chan error, 1)
+		go func() {
+			got, werr := c.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{
+				Offset: 0,
+				Data:   bytes.Repeat([]byte("A"), 10),
+			}}, nil)
+			if werr != nil {
+				aErr <- werr
+				return
+			}
+			aDone <- got
+		}()
+		<-aCommitted
+
+		// 2. Write B commits rev 3 (size 30) and finishes while A is still delayed.
+		bAttr, err := c.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{
+			Offset: 10,
+			Data:   bytes.Repeat([]byte("B"), 20),
+		}}, nil)
+		if err != nil {
+			t.Fatalf("Write B: %v", err)
+		}
+		if bAttr.Size != 30 || bAttr.Revision <= attr.Revision+1 {
+			t.Fatalf("unexpected Write B attr: %+v", bAttr)
+		}
+		c.meta.mu.Lock()
+		maxRevAfterB := c.meta.inoMaxRev[attr.Ino]
+		c.meta.mu.Unlock()
+		if maxRevAfterB != bAttr.Revision {
+			t.Fatalf("inoMaxRev after Write B = %d, want %d", maxRevAfterB, bAttr.Revision)
+		}
+
+		// 3. Write C starts (invalidating attrMap) and pauses while still active.
+		cDone := make(chan inofs.Attr, 1)
+		cErr := make(chan error, 1)
+		go func() {
+			got, werr := c.WriteSegments(ctx, attr.Ino, []inofs.WriteSegment{{
+				Offset: 30,
+				Data:   bytes.Repeat([]byte("C"), 30),
+			}}, nil)
+			if werr != nil {
+				cErr <- werr
+				return
+			}
+			cDone <- got
+		}()
+		<-cEntered
+
+		// 4. Write A's delayed rev 2 response returns while Write C is still active.
+		unblockA()
+		select {
+		case err := <-aErr:
+			t.Fatalf("Write A failed: %v", err)
+		case aAttr := <-aDone:
+			if aAttr.Size != 10 || aAttr.Revision >= bAttr.Revision {
+				t.Fatalf("unexpected Write A attr: %+v (B=%+v)", aAttr, bAttr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Write A timed out")
+		}
+
+		// attrMap must NOT be poisoned with Write A's stale rev 2 / size 10.
+		if leaked, ok := c.meta.getAttr(attr.Ino, time.Now()); ok {
+			t.Fatalf("delayed Write A poisoned attrMap while Write C is active: %+v", leaked)
+		}
+
+		// Readers (GetAttr & Lookup) must never observe rev 2's older size 10.
+		gotGA, err := c.GetAttr(ctx, attr.Ino)
+		if err != nil || gotGA.Size != 30 || gotGA.Revision != bAttr.Revision {
+			t.Fatalf("GetAttr while Write C active = (%+v, %v), want size=30 rev=%d", gotGA, err, bAttr.Revision)
+		}
+		gotLookup, err := c.Lookup(ctx, inofs.RootIno, "doc.txt")
+		if err != nil || gotLookup.Size != 30 || gotLookup.Revision != bAttr.Revision {
+			t.Fatalf("Lookup while Write C active = (%+v, %v), want size=30 rev=%d", gotLookup, err, bAttr.Revision)
+		}
+
+		// Even if an attrMap entry existed while Write C is active, GetAttr and
+		// Lookup fast-path L1 hits must bypass attrMap while isWriteActive is true.
+		c.meta.putAttrIfNewer(inofs.Attr{Ino: attr.Ino, Kind: inofs.KindRegular, Size: 999, Revision: bAttr.Revision}, time.Now())
+		gotGA2, err := c.GetAttr(ctx, attr.Ino)
+		if err != nil || gotGA2.Size != 30 {
+			t.Fatalf("GetAttr did not bypass attrMap while write active: got=(%+v, %v), want size=30", gotGA2, err)
+		}
+		gotLookup2, err := c.Lookup(ctx, inofs.RootIno, "doc.txt")
+		if err != nil || gotLookup2.Size != 30 {
+			t.Fatalf("Lookup did not bypass attrMap while write active: got=(%+v, %v), want size=30", gotLookup2, err)
+		}
+
+		// 5. Complete Write C and verify final state (size 60, rev 4, exact bytes).
+		unblockC()
+		select {
+		case err := <-cErr:
+			t.Fatalf("Write C failed: %v", err)
+		case cAttr := <-cDone:
+			if cAttr.Size != 60 || cAttr.Revision <= bAttr.Revision {
+				t.Fatalf("unexpected Write C attr: %+v", cAttr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Write C timed out")
+		}
+
+		finalAttr, err := c.GetAttr(ctx, attr.Ino)
+		if err != nil || finalAttr.Size != 60 {
+			t.Fatalf("final GetAttr = (%+v, %v), want size=60", finalAttr, err)
+		}
+		buf := make([]byte, 64)
+		n, err := c.ReadAt(ctx, attr.Ino, 0, buf)
+		want := string(bytes.Repeat([]byte("A"), 10)) + string(bytes.Repeat([]byte("B"), 20)) + string(bytes.Repeat([]byte("C"), 30))
+		if err != nil || string(buf[:n]) != want {
+			t.Fatalf("final ReadAt = (%q, %v), want %q", string(buf[:n]), err, want)
+		}
+	})
+
+	t.Run("meta_inoMaxRev_survives_invalidate_and_clears_on_remove_or_reset", func(t *testing.T) {
+		now := time.Now()
+		mc := newMetaCache(Config{
+			AttrTTL:         time.Hour,
+			EntryTTL:        time.Hour,
+			DirTTL:          time.Hour,
+			MaxAttrEntries:  64,
+			MaxEntryEntries: 64,
+			MaxDirEntries:   16,
+		})
+
+		rev3 := inofs.Attr{Ino: 77, Kind: inofs.KindRegular, Size: 30, Revision: 3}
+		rev2 := inofs.Attr{Ino: 77, Kind: inofs.KindRegular, Size: 10, Revision: 2}
+		rev4 := inofs.Attr{Ino: 77, Kind: inofs.KindRegular, Size: 60, Revision: 4}
+
+		mc.putAttrIfNewer(rev3, now)
+		mc.invalidateAttr(77)
+
+		// After invalidateAttr, rev2 must still be rejected by inoMaxRev=3.
+		mc.putAttrIfNewer(rev2, now)
+		if got, ok := mc.getAttr(77, now); ok {
+			t.Fatalf("stale rev2 installed after invalidateAttr: %+v", got)
+		}
+
+		// Stale ReadDir entry with rev2 must also be rejected.
+		mc.putDir(inofs.RootIno, []inofs.DirEntry{{
+			Ino:  77,
+			Name: "f.txt",
+			Kind: inofs.KindRegular,
+			Attr: &rev2,
+		}}, now)
+		if got, ok := mc.getAttr(77, now); ok {
+			t.Fatalf("stale rev2 installed by putDir after invalidateAttr: %+v", got)
+		}
+		if entries, ok := mc.getDir(inofs.RootIno, now); !ok || len(entries) != 1 || entries[0].Attr != nil {
+			t.Fatalf("getDir returned stale rev2 attr: ok=%v entries=%+v", ok, entries)
+		}
+
+		// Newer rev4 succeeds.
+		mc.putAttrIfNewer(rev4, now)
+		if got, ok := mc.getAttr(77, now); !ok || got.Revision != 4 || got.Size != 60 {
+			t.Fatalf("rev4 getAttr = (%+v, %v), want rev=4 size=60", got, ok)
+		}
+
+		// EventInodeRemoved (forgetInoRev) allows a recycled inode at rev1 to cache again.
+		mc.invalidateAttr(77)
+		mc.forgetInoRev(77)
+		rev1 := inofs.Attr{Ino: 77, Kind: inofs.KindRegular, Size: 1, Revision: 1}
+		mc.putAttrIfNewer(rev1, now)
+		if got, ok := mc.getAttr(77, now); !ok || got.Revision != 1 || got.Size != 1 {
+			t.Fatalf("post-forgetInoRev rev1 getAttr = (%+v, %v), want rev=1 size=1", got, ok)
+		}
+
+		// resetAll clears inoMaxRev as well.
+		mc.putAttrIfNewer(rev4, now)
+		mc.resetAll()
+		mc.putAttrIfNewer(rev1, now)
+		if got, ok := mc.getAttr(77, now); !ok || got.Revision != 1 {
+			t.Fatalf("post-resetAll rev1 getAttr = (%+v, %v), want rev=1", got, ok)
+		}
+	})
+}

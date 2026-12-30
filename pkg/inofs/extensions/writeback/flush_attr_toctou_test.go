@@ -30,12 +30,14 @@ type toctouHookFS struct {
 	onLookup        func(ctx context.Context, parent uint64, name string, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error)
 	onReadDir       func(ctx context.Context, ino uint64, callNum int, base func() ([]inofs.DirEntry, error)) ([]inofs.DirEntry, error)
 	onReadDirPage   func(ctx context.Context, ino uint64, cursor string, limit int, callNum int, base func() (inofs.DirPage, error)) (inofs.DirPage, error)
+	onCopyFileRange func(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64, base func() (int64, error)) (int64, error)
 	pinOnReadLookup atomic.Bool
 }
 
 var (
 	_ inofs.Filesystem  = (*toctouHookFS)(nil)
 	_ inofs.DirStreamFS = (*toctouHookFS)(nil)
+	_ inofs.CopyRangeFS = (*toctouHookFS)(nil)
 	_ inofs.InodePinner = (*toctouHookFS)(nil)
 )
 
@@ -164,6 +166,19 @@ func (h *toctouHookFS) ReadDirPage(ctx context.Context, ino uint64, cursor strin
 	}
 	if fn != nil {
 		return fn(ctx, ino, cursor, limit, callNum, base)
+	}
+	return base()
+}
+
+func (h *toctouHookFS) CopyFileRange(ctx context.Context, srcIno uint64, srcOff int64, dstIno uint64, dstOff int64, length int64) (int64, error) {
+	h.mu.Lock()
+	fn := h.onCopyFileRange
+	h.mu.Unlock()
+	base := func() (int64, error) {
+		return h.mem.CopyFileRange(ctx, srcIno, srcOff, dstIno, dstOff, length)
+	}
+	if fn != nil {
+		return fn(ctx, srcIno, srcOff, dstIno, dstOff, length, base)
 	}
 	return base()
 }
@@ -839,5 +854,266 @@ func TestInodeFlushGenBoundedCapacityFallback(t *testing.T) {
 	afterClear := wb.flushCommitGen
 	if wb.inodeFlushedSinceLocked(42, afterClear) {
 		t.Fatalf("expected false for snapshot taken after map clear")
+	}
+}
+
+func TestCopyFileRangePartialErrorRecordsFlushCommit(t *testing.T) {
+	partialErr := errors.New("simulated partial copy error")
+
+	cases := []struct {
+		name      string
+		cfg       Config
+		dirtySrc  bool
+		copyBytes int64
+	}{
+		{
+			name:      "PolicyWriteSync",
+			cfg:       Config{Policy: PolicyWriteSync},
+			dirtySrc:  false,
+			copyBytes: 20,
+		},
+		{
+			name: "CleanPassThrough",
+			cfg: Config{
+				Policy:              PolicyWriteBack,
+				SyncMode:            SyncStrict,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				StreamingChunkBytes: -1,
+			},
+			dirtySrc:  false,
+			copyBytes: 20,
+		},
+		{
+			name: "StreamingFlushPath",
+			cfg: Config{
+				Policy:              PolicyWriteBack,
+				SyncMode:            SyncStrict,
+				Exclusive:           true,
+				FlushInterval:       time.Hour,
+				StreamingChunkBytes: 64,
+			},
+			dirtySrc:  true,
+			copyBytes: 64,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			wb, err := New(hook, tc.cfg)
+			if err != nil {
+				t.Fatalf("new writeback FS: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+			srcAttr, sf, err := wb.Create(ctx, inofs.RootIno, "src.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create src: %v", err)
+			}
+			t.Cleanup(func() { _ = sf.Release(ctx) })
+			srcPayload := make([]byte, tc.copyBytes)
+			for i := range srcPayload {
+				srcPayload[i] = byte('A' + (i % 26))
+			}
+			if _, err := sf.WriteAt(ctx, 0, srcPayload); err != nil {
+				t.Fatalf("write src: %v", err)
+			}
+			if !tc.dirtySrc {
+				if err := sf.Fsync(ctx, false); err != nil {
+					t.Fatalf("fsync src: %v", err)
+				}
+			}
+
+			dstAttr, df, err := wb.Create(ctx, inofs.RootIno, "dst.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create dst: %v", err)
+			}
+			t.Cleanup(func() { _ = df.Release(ctx) })
+			if _, err := df.WriteAt(ctx, 0, []byte("012345678901234567890123456")); err != nil { // 27B
+				t.Fatalf("write dst: %v", err)
+			}
+			if err := df.Fsync(ctx, false); err != nil {
+				t.Fatalf("fsync dst: %v", err)
+			}
+
+			dstVis := dstAttr.Ino
+			dstReal := resolveBackendIno(wb, dstVis)
+
+			const partialBytes int64 = 10
+			staleSnapshotted := make(chan struct{})
+			copyCompleted := make(chan struct{})
+
+			hook.mu.Lock()
+			hook.getAttrCalls[dstReal] = 0
+			hook.onCopyFileRange = func(
+				ctx context.Context,
+				srcIno uint64,
+				srcOff int64,
+				dstIno uint64,
+				dstOff int64,
+				length int64,
+				_ func() (int64, error),
+			) (int64, error) {
+				// Commit a partial prefix to dst on the backend and return (partialBytes, partialErr).
+				n, cerr := hook.mem.CopyFileRange(ctx, srcIno, srcOff, dstIno, dstOff, partialBytes)
+				if cerr != nil {
+					return n, cerr
+				}
+				return n, partialErr
+			}
+			hook.onGetAttr = func(ctx context.Context, ino uint64, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+				if ino != dstReal || callNum != 1 {
+					return base()
+				}
+				staleAttr, gerr := base()
+				if gerr != nil {
+					return inofs.Attr{}, gerr
+				}
+				if staleAttr.Size != 27 {
+					t.Errorf("pre-copy Inner.GetAttr size = %d, want 27", staleAttr.Size)
+				}
+				close(staleSnapshotted)
+				<-copyCompleted
+				return staleAttr, nil
+			}
+			hook.mu.Unlock()
+
+			type getAttrRes struct {
+				attr inofs.Attr
+				err  error
+			}
+			resCh := make(chan getAttrRes, 1)
+			go func() {
+				a, gerr := wb.GetAttr(ctx, dstVis)
+				resCh <- getAttrRes{attr: a, err: gerr}
+			}()
+
+			<-staleSnapshotted
+			copied, cerr := wb.CopyFileRange(ctx, srcAttr.Ino, 0, dstVis, 27, tc.copyBytes)
+			if copied != partialBytes || !errors.Is(cerr, partialErr) {
+				close(copyCompleted)
+				t.Fatalf("CopyFileRange = (%d, %v), want (%d, %v)", copied, cerr, partialBytes, partialErr)
+			}
+			close(copyCompleted)
+
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("GetAttr returned error: %v", res.err)
+			}
+			wantSize := int64(27) + partialBytes
+			if res.attr.Size != wantSize {
+				t.Fatalf("GetAttr returned stale Size=%d after partial CopyFileRange error, want %d", res.attr.Size, wantSize)
+			}
+			if got := hook.getAttrCount(dstReal); got != 2 {
+				t.Fatalf("Inner.GetAttr calls = %d, want 2 (stale + retry)", got)
+			}
+		})
+	}
+}
+
+func TestGetAttrRetryExhaustionReturnsErrAgain(t *testing.T) {
+	ctx := context.Background()
+	hook := newToctouHookFS()
+	wb := newTOCTOUTestWB(t, hook)
+
+	visIno, realIno, _ := setupFile27Dirty54(t, ctx, wb, "exhaust_getattr.log")
+
+	hook.mu.Lock()
+	hook.getAttrCalls[realIno] = 0
+	hook.onGetAttr = func(ctx context.Context, ino uint64, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+		if ino != realIno {
+			return base()
+		}
+		staleAttr, err := base()
+		if err != nil {
+			return inofs.Attr{}, err
+		}
+		// Simulate a flush commit completing during every Inner.GetAttr attempt.
+		wb.mu.Lock()
+		wb.recordInodeFlushCommitLocked(realIno)
+		wb.mu.Unlock()
+		return staleAttr, nil
+	}
+	hook.mu.Unlock()
+
+	attr, err := wb.GetAttr(ctx, visIno)
+	if !errors.Is(err, inofs.ErrAgain) {
+		t.Fatalf("GetAttr exhaustion err = %v (attr=%+v), want ErrAgain", err, attr)
+	}
+	if attr.Size != 0 {
+		t.Fatalf("GetAttr exhaustion returned non-zero attr size %d, want 0", attr.Size)
+	}
+	if got := hook.getAttrCount(realIno); got != maxFlushAttrRetries {
+		t.Fatalf("Inner.GetAttr calls = %d, want %d", got, maxFlushAttrRetries)
+	}
+}
+
+func TestLookupRetryExhaustionReturnsErrAgainAndReleasesPins(t *testing.T) {
+	ctx := context.Background()
+	hook := newToctouHookFS()
+	hook.pinOnReadLookup.Store(true)
+	wb := newTOCTOUTestWB(t, hook)
+
+	attr0, f, err := wb.Create(ctx, inofs.RootIno, "exhaust_lookup.log", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := f.WriteAt(ctx, 0, []byte("012345678901234567890123456")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := f.Fsync(ctx, false); err != nil {
+		t.Fatalf("fsync: %v", err)
+	}
+	visIno := attr0.Ino
+	realIno := resolveBackendIno(wb, visIno)
+	if err := f.Release(ctx); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if pins := hook.pinCount(realIno); pins != 0 {
+		t.Fatalf("baseline pinCount(%d) = %d, want 0", realIno, pins)
+	}
+
+	hook.mu.Lock()
+	hook.lookupCalls = 0
+	hook.onLookup = func(ctx context.Context, parent uint64, name string, callNum int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+		if name != "exhaust_lookup.log" {
+			return base()
+		}
+		staleAttr, lerr := base()
+		if lerr != nil {
+			return inofs.Attr{}, lerr
+		}
+		// Simulate a flush commit completing during every Inner.Lookup attempt.
+		wb.mu.Lock()
+		wb.recordInodeFlushCommitLocked(realIno)
+		wb.mu.Unlock()
+		return staleAttr, nil
+	}
+	hook.mu.Unlock()
+
+	outerReceipt := inofs.NewLookupPinReceipt()
+	lookupCtx := inofs.WithLookupPin(ctx, outerReceipt)
+
+	attr, err := wb.Lookup(lookupCtx, inofs.RootIno, "exhaust_lookup.log")
+	if !errors.Is(err, inofs.ErrAgain) {
+		t.Fatalf("Lookup exhaustion err = %v (attr=%+v), want ErrAgain", err, attr)
+	}
+	if attr.Size != 0 {
+		t.Fatalf("Lookup exhaustion returned non-zero attr size %d, want 0", attr.Size)
+	}
+	hook.mu.Lock()
+	calls := hook.lookupCalls
+	hook.mu.Unlock()
+	if calls != maxFlushAttrRetries {
+		t.Fatalf("Inner.Lookup calls = %d, want %d", calls, maxFlushAttrRetries)
+	}
+	if outerReceipt.Take(visIno) {
+		t.Fatalf("Lookup exhaustion must not adopt a pin into outerReceipt")
+	}
+	outerReceipt.ReleaseAll(wb)
+	if pins := hook.pinCount(realIno); pins != 0 {
+		t.Fatalf("inner lookup pin leak after Lookup exhaustion: pinCount(%d) = %d, want 0", realIno, pins)
 	}
 }
