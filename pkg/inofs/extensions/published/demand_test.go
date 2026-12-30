@@ -2353,3 +2353,51 @@ func TestDemandConcurrentPageCommit(t *testing.T) {
 		})
 	}
 }
+
+func TestDemandTargetOnlyClient(t *testing.T) {
+	s := &demandServer{t: t, files: 2, driveID: "drive_a"}
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	off := false
+	r, err := New(Config{Main: newFakeMain(), Cache: cache.Config{PrefetchOnReadDir: &off}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := r.Stop(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	spec := TargetSpec{FSID: s.driveID, Client: client.New(srv.URL, "test")}
+	for round := 1; round <= 2; round++ {
+		target, err := r.NewTarget(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.ActivateBinding(target, "/deps"); err != nil {
+			t.Fatal(err)
+		}
+		root, err := r.Lookup(t.Context(), inofs.RootIno, "deps")
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := demandEntries(t, r, root.Ino, 2)
+		if s.batchCount() != round-1 || len(s.calls("read-plan")) != 0 {
+			t.Fatal("listing fetched content")
+		}
+		f := openDemand(t, r, entries[0].Ino)
+		if s.batchCount() != round {
+			t.Fatalf("round %d: first Open batches=%d", round, s.batchCount())
+		}
+		checkDemandRead(t, f, demandID(1))
+		checkDemandRead(t, openDemand(t, r, entries[1].Ino), demandID(2))
+		if s.batchCount() != round || len(s.calls("read-plan")) != 0 {
+			t.Fatal("did not reuse batch")
+		}
+		slots := reflect.ValueOf(target.branch.(*cache.FS)).Elem().FieldByName("cfg").FieldByName("DemandSlots")
+		if cap(r.cfg.Cache.DemandSlots) != 4 || slots.Pointer() != reflect.ValueOf(r.cfg.Cache.DemandSlots).Pointer() {
+			t.Fatal("target did not inherit the router slots")
+		}
+		r.Unbind()
+	}
+}

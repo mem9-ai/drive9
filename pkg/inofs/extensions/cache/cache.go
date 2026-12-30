@@ -1863,6 +1863,10 @@ func (c *FS) readDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	startGen := c.cacheGen.Load()
 	now := time.Now()
 	if isCacheCursor {
+		var fence dirPrefetchFence
+		if pending != nil && c.data.published != nil {
+			fence = c.meta.dirPrefetchSnapshot(ino)
+		}
 		entries, hit := c.cachedDir(ino, now)
 		if hit || cursor != "" {
 			if c.data.published == nil {
@@ -1879,7 +1883,6 @@ func (c *FS) readDirPage(ctx context.Context, ino uint64, cursor string, limit i
 			// A synthetic cursor can outlive its listing. Refresh the snapshot,
 			// but only the requested slice belongs to this traversal.
 			c.recordCacheHit("dir", hit)
-			var fence dirPrefetchFence
 			if !hit {
 				startGen = c.cacheGen.Load()
 				fence = c.meta.dirPrefetchSnapshot(ino)
@@ -1892,6 +1895,21 @@ func (c *FS) readDirPage(ctx context.Context, ino uint64, cursor string, limit i
 				return inofs.DirPage{}, err
 			}
 			page := sliceDirPage(entries, startIdx, limit)
+			if hit && pending != nil {
+				// Validate each receiver independently, but index the shared page once.
+				var remember sync.Once
+				*pending = func(commit bool, _ map[string]inofs.Attr) (inofs.DirPage, error) {
+					if !commit {
+						return page, nil
+					}
+					current, err := c.meta.deliverPage(ino, page, fence)
+					if err == nil {
+						remember.Do(func() { c.rememberPublished(current.Entries, startGen) })
+					}
+					return current, err
+				}
+				return page, nil
+			}
 			accept := func() (inofs.DirPage, error) {
 				if !hit {
 					if _, err := c.observePage(ino, "", inofs.DirPage{Entries: entries}, startGen, fence, page.Entries); err != nil {

@@ -56,7 +56,7 @@ type TargetSpec struct {
 
 func (c Config) withDefaults() Config {
 	out := c
-	if out.Client != nil && out.Cache.DemandSlots == nil {
+	if out.Cache.DemandSlots == nil {
 		out.Cache.DemandSlots = make(chan struct{}, 4)
 	}
 	if out.ReadOnly == nil {

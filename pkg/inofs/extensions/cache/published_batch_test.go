@@ -843,3 +843,44 @@ func TestPublishedWholeRead(t *testing.T) {
 		}
 	}
 }
+
+func TestPublishedDeferredCacheHit(t *testing.T) {
+	for _, stage := range []string{"before-first", "before-second", "reset"} {
+		t.Run(stage, func(t *testing.T) {
+			entries := []inofs.DirEntry{candidateEntry(2, 3), candidateEntry(3, 4)}
+			c, backend := newCandidateCache(t, entries, func(cfg *Config) {
+				cfg.PreparePublishedPage = func(context.Context, uint64, string, int) (inofs.DirPage, inofs.PublishedPageAction, error) {
+					t.Fatal("unexpected page fetch")
+					return inofs.DirPage{}, nil, inofs.ErrNoSys
+				}
+			})
+			seedPinFile(t, backend, 2, []byte("old"))
+			seedPinFile(t, backend, 3, []byte("data"))
+			c.meta.putDir(1, entries, time.Now())
+			page, accept, err := c.PreparePublishedPage(t.Context(), 1, "", 2)
+			if err != nil || accept == nil || len(page.Entries) != 2 || page.Entries[0].Attr == nil || page.Entries[0].Attr.Revision != 2 {
+				t.Fatalf("prepare cached page: %+v %v", page, err)
+			}
+			if stage == "before-second" {
+				if got, err := accept(true, nil); err != nil || len(got.Entries) != 2 || len(c.data.published.byIno) != 2 {
+					t.Fatalf("first receiver: %+v %v", got, err)
+				}
+			}
+			if stage == "reset" {
+				c.meta.resetAll()
+			} else {
+				entries[0].Attr.Revision = 7
+				c.RefreshPublished(*entries[0].Attr)
+			}
+			if got, err := accept(true, nil); !errors.Is(err, inofs.ErrAgain) || len(got.Entries) != 0 {
+				t.Errorf("stale page delivered: %+v err=%v", got, err)
+			}
+			if stage != "before-second" && len(c.data.published.byIno) != 0 {
+				t.Error("rejected page created candidates")
+			}
+			if stage == "before-second" && c.data.published.byIno[3] == nil {
+				t.Error("second receiver removed a valid sibling")
+			}
+		})
+	}
+}
