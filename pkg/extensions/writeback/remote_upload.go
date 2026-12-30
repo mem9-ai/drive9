@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"syscall"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
@@ -82,21 +83,18 @@ func needsModeCreate(kind staging.PendingKind, expectedRevision int64, hasMode b
 	return kind == staging.PendingNew && expectedRevision == 0 && shouldApplyRemoteMode(kind, hasMode, mode)
 }
 
-// A write-only token may create a file without permission to HEAD it.
+// A resumed reservation needs a successful HEAD to verify its occupant.
 func statReservation(ctx context.Context, c *client.Client, path string) (*client.StatResult, error) {
 	st, err := c.StatCtx(ctx, path)
 	if client.IsNotFound(err) {
 		return nil, client.ErrResourceMismatch
-	}
-	if client.IsForbidden(err) {
-		return nil, nil
 	}
 	return st, err
 }
 
 func verifyEmptyReservation(ctx context.Context, c *client.Client, path string, created client.CreateFileResult) error {
 	st, err := statReservation(ctx, c, path)
-	if err != nil || st == nil {
+	if err != nil {
 		return err
 	}
 	if (created.ResourceID != "" && st.ResourceID != created.ResourceID) || st.Revision != created.Revision || st.Size != 0 {
@@ -158,13 +156,13 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 			if err != nil {
 				return err
 			}
-			if st != nil && st.Revision == created.Revision && st.Size != 0 {
+			if st.Revision == created.Revision && st.Size != 0 {
 				return client.ErrResourceMismatch
 			}
 		}
 		return nil
 	}
-	if err := chmodRemote(ctx, c, path, *created, perm, resumed); err != nil {
+	if err := chmodRemote(ctx, c, path, *created, perm); err != nil {
 		return err
 	}
 	created.Mode = &perm
@@ -176,36 +174,27 @@ func setAttrUnsupported(me *client.V2MetaError) bool {
 		(me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusMethodNotAllowed || me.StatusCode == http.StatusNotImplemented)
 }
 
-// Only a fresh reservation can use the legacy pathname fallback.
-func chmodRemote(ctx context.Context, c *client.Client, path string, target client.CreateFileResult, perm uint32, verifyPath bool) error {
-	if target.ResourceID != "" && c.ViewBinding().LayerID == "" {
-		_, err := c.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{
-			NodeID: target.ResourceID, ExpectedRevision: target.Revision, Mode: &perm,
-		})
-		var me *client.V2MetaError
-		if !errors.As(err, &me) {
-			return err
-		}
-		if me.Code == client.V2MetaErrCodeNotFound {
-			return client.ErrResourceMismatch
-		}
-		if !setAttrUnsupported(me) {
-			return err
-		}
-		// The name could have changed during the unsupported inode request.
-		verifyPath = true
+// Only the reserved inode may receive the create mode, even on the first attempt.
+func chmodRemote(ctx context.Context, c *client.Client, path string, target client.CreateFileResult, perm uint32) error {
+	if target.ResourceID == "" || c.ViewBinding().LayerID != "" {
+		return fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
 	}
-	return retryPostUploadMode(ctx, func() error {
-		// Only the first pathname chmod immediately after create can
-		// rely on the create response. No content PUT has run yet.
-		if verifyPath {
-			if err := verifyEmptyReservation(ctx, c, path, target); err != nil {
-				return err
-			}
-		}
-		verifyPath = true
-		return c.ChmodCtx(ctx, path, perm)
+	_, err := c.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{
+		NodeID: target.ResourceID, ExpectedRevision: target.Revision, Mode: &perm,
 	})
+	var me *client.V2MetaError
+	if !errors.As(err, &me) {
+		return err
+	}
+	switch {
+	case me.Code == client.V2MetaErrCodeNotFound:
+		return client.ErrResourceMismatch
+	case me.Code == client.V2MetaErrCodeRevisionConflict:
+		return client.ErrConflict
+	case setAttrUnsupported(me):
+		return fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
+	}
+	return err
 }
 
 func uploadBufferedRemoteFileWithRevision(ctx context.Context, c *client.Client, remotePath string, data []byte, expectedRevision int64) (int64, error) {

@@ -67,10 +67,12 @@ type fakeV2 struct {
 	// identity (as a server implementing the echo contract does).
 	createEcho   bool
 	nativeCreate bool
+	noSetAttr    bool
 	denyChmod    bool
 	createModes  map[string]uint32
 	// A lost POST can be replayed only against the original inode.
 	loseCreateReply bool
+	losePatchReply  bool
 	createKeys      []string
 	createdID       string
 	createRev       int64
@@ -78,6 +80,7 @@ type fakeV2 struct {
 	// noIdentityCapability makes /v1/status withhold completion_identity_v1,
 	// like a server that predates the contract.
 	noIdentityCapability bool
+	beforeCreate         func() // before the name is visible, outside f.mu
 	// afterCreate runs (under f.mu) right after a create landed: the window
 	// a replacement can occupy before any follow-up stat.
 	afterCreate func(path string)
@@ -209,11 +212,54 @@ func newFakeV2(t *testing.T) *fakeV2 {
 		var req client.V2MetaSetAttrRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
+			return
 		}
 		f.mu.Lock()
+		defer f.mu.Unlock()
 		f.setattrs = append(f.setattrs, req)
-		f.mu.Unlock()
-		http.NotFound(w, r)
+		if f.noSetAttr {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if f.denyChmod {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(client.V2MetaErrorResponse{
+				Code: client.V2MetaErrCodeAccessDenied, Errno: int(syscall.EACCES), Message: "chmod permission required",
+			})
+			return
+		}
+		var path string
+		for p, id := range f.ids {
+			if id == req.NodeID {
+				path = p
+				break
+			}
+		}
+		if path == "" {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(client.V2MetaErrorResponse{
+				Code: client.V2MetaErrCodeNotFound, Errno: int(syscall.ENOENT), Message: "not found",
+			})
+			return
+		}
+		rev := f.rev(path)
+		if req.ExpectedRevision > 0 && rev != req.ExpectedRevision {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(client.V2MetaErrorResponse{
+				Code: client.V2MetaErrCodeRevisionConflict, Errno: int(syscall.EAGAIN), Message: "revision conflict",
+			})
+			return
+		}
+		if req.Mode != nil {
+			if f.createModes == nil {
+				f.createModes = make(map[string]uint32)
+			}
+			f.createModes[path] = *req.Mode & 0o7777
+		}
+		_ = json.NewEncoder(w).Encode(client.V2MetaAttrResponse{Attr: client.V2MetaAttr{
+			NodeID: req.NodeID, Mode: f.createModes[path], Revision: rev,
+		}})
 	})
 	mux.HandleFunc("/v1/fs/", func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/v1/fs")
@@ -357,6 +403,11 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			}
 			f.patches++
 			f.patchPaths = append(f.patchPaths, path)
+			if f.nativeCreate && body.ExpectedRevision != f.rev(path) {
+				f.mu.Unlock()
+				http.Error(w, "revision conflict", http.StatusConflict)
+				return
+			}
 			f.lastPatch = &fakePatch{path: path, newSize: body.NewSize, dirty: body.DirtyBlocks}
 			f.mu.Unlock()
 			blocks := make([]client.ExtentWritePlanBlock, 0, len(body.DirtyBlocks))
@@ -367,6 +418,9 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			_ = json.NewEncoder(w).Encode(client.ExtentWritePlan{UploadID: "u1", NewSize: body.NewSize, Blocks: blocks})
 		case http.MethodPost:
 			if _, isCreate := r.URL.Query()["create"]; isCreate {
+				if f.beforeCreate != nil {
+					f.beforeCreate()
+				}
 				f.mu.Lock()
 				defer f.mu.Unlock()
 				key := r.Header.Get("X-Dat9-Create-Id")
@@ -667,6 +721,11 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			}
 			if hook := f.afterComplete; hook != nil {
 				hook(landedPath)
+			}
+			if f.losePatchReply && strings.HasPrefix(r.URL.Path, "/v2/uploads/u1/") {
+				f.mu.Unlock()
+				w.WriteHeader(http.StatusBadGateway)
+				return
 			}
 			f.mu.Unlock()
 			// Echo the landed object's identity: the client captures it
@@ -4033,14 +4092,16 @@ func TestFreshCreateMarkerDoesNotSurviveReuse(t *testing.T) {
 	first := inoFor(br.fullPath("/d/reuse.bin"))
 	br.freshCreate[first] = true
 	br.createIDs[first] = "old"
+	br.reservedCreate[first] = client.CreateFileResult{Revision: 1, ResourceID: "old"}
 	br.pendingCreateMode[first] = createModeRetry{mode: 0o600}
 	br.mu.Unlock()
 	br.ForgetPath("/d/reuse.bin")
 	br.mu.Lock()
 	_, stillFresh := br.freshCreate[first]
+	_, reserved := br.reservedCreate[first]
 	_, pendingMode := br.pendingCreateMode[first]
 	br.mu.Unlock()
-	if stillFresh || pendingMode || br.hasCreateID(first) {
+	if stillFresh || reserved || pendingMode || br.hasCreateID(first) {
 		t.Fatal("creation state survived the incarnation's retirement")
 	}
 	// The reused path is an ordinary open: an existing empty occupant must be
@@ -4211,10 +4272,9 @@ func TestLocalSetAttrBeforeMaterializationPreservesModeAndMtime(t *testing.T) {
 		t.Fatalf("release: %v", err)
 	}
 	f.mu.Lock()
-	gotMode := f.chmods["/d/unzip-item.bin"]
-	f.mu.Unlock()
-	if gotMode != 0o755 {
-		t.Fatalf("remote mode after release = %#o, want 0o755", gotMode)
+	defer f.mu.Unlock()
+	if got := f.createModes["/d/unzip-item.bin"]; got != 0o755 || len(f.chmods) != 0 {
+		t.Fatalf("remote mode after release = %#o, want 0o755 without pathname chmod, got %v", got, f.chmods)
 	}
 }
 
@@ -4358,15 +4418,167 @@ func TestExtentLostCreateReply(t *testing.T) {
 	}
 }
 
+func TestExtentLostCreateAndPatchReplies(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+	}{
+		{"landed", nil},
+		{"sparse", nil},
+		{"replacement-during-read", client.ErrResourceMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeV2(t)
+			f.nativeCreate, f.loseCreateReply, f.losePatchReply = true, true, true
+			f.createModes = make(map[string]uint32)
+			b, ino := newFreshExtentBridge(t, f, 0o600)
+			want := "\x00data\x00"
+			if tc.name == "sparse" {
+				want = strings.Repeat("\x00", len(want))
+				b.recordTruncate(ino, int64(len(want)))
+			} else {
+				sum := sha256Hex([]byte("data"))
+				b.StageBlockForTest(sum, []byte("data"))
+				b.AddPendingForTest(ino, 0, 1, sum, 4, int64(len(want)))
+			}
+			ctx := t.Context()
+			if err := b.FlushFile(ctx, ino); err == nil || !b.hasCreateID(ino) {
+				t.Fatalf("lost create reply = %v, want retained create key", err)
+			}
+			// The completion lands, but even the immediate HEAD fails.
+			f.setAfterComplete(func(string) { f.statFail["/tmp"] = true })
+			if err := b.FlushFile(ctx, ino); err == nil || b.hasCreateID(ino) || !b.HasUncommitted(ino) {
+				t.Fatalf("lost PATCH reply = %v, want confirmed reservation", err)
+			}
+			f.mu.Lock()
+			delete(f.statFail, "/tmp")
+			reserved := b.reservedCreate[ino]
+			if reserved.ResourceID != f.createdID || reserved.Revision != 1 || f.createRev != 2 {
+				t.Errorf("reservation = %+v, remote = %s/%d", reserved, f.createdID, f.createRev)
+			}
+			f.mu.Unlock()
+			var read atomic.Bool
+			onRead := func(string, string, context.Context) {
+				read.Store(true)
+				if tc.wantErr != nil {
+					f.mu.Lock()
+					f.ids["/tmp"] = "replacement"
+					f.mu.Unlock()
+				}
+			}
+			f.onGetObj.Store(&onRead)
+			err := b.FlushFile(ctx, ino)
+			if !errors.Is(err, tc.wantErr) || !read.Load() || b.HasUncommitted(ino) != (tc.wantErr != nil) {
+				t.Fatalf("retry = %v, read = %t, uncommitted = %t", err, read.Load(), b.HasUncommitted(ino))
+			}
+			if rev, size := b.publishedState(ino); err == nil && (rev != 2 || size != int64(len(want)) || b.isFreshCreate(ino)) {
+				t.Errorf("settled at revision %d, size %d, fresh = %t", rev, size, b.isFreshCreate(ino))
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if len(f.createKeys) != 2 || f.createKeys[0] != f.createKeys[1] || f.patches != 1 || f.extent["/tmp"] != want {
+				t.Errorf("creates = %v, patches = %d, data = %q", f.createKeys, f.patches, f.extent["/tmp"])
+			}
+		})
+	}
+}
+
+func TestExtentReservedPatchRejectsSameInodeEdit(t *testing.T) {
+	f := newFakeV2(t)
+	f.nativeCreate = true
+	f.createModes = make(map[string]uint32)
+	b, ino := newFreshExtentBridge(t, f, 0o600)
+	sum := sha256Hex([]byte("data"))
+	b.StageBlockForTest(sum, []byte("data"))
+	b.AddPendingForTest(ino, 0, 0, sum, 4, 4)
+	// Another writer wins revision 2 before our first conditional PATCH.
+	f.setAfterCreate(func(path string) {
+		f.createRev, f.extent[path] = 2, "edit"
+		f.blocks[sha256Hex([]byte("edit"))] = []byte("edit")
+	})
+	for range 2 {
+		if err := b.FlushFile(t.Context(), ino); !errors.Is(err, client.ErrConflict) {
+			t.Fatalf("flush = %v, want conflict", err)
+		}
+	}
+	if staged, ok := b.blocks.stagedBytes(sum); !ok || string(staged) != "data" || !b.HasPending(ino) || b.hasCreateID(ino) {
+		t.Fatalf("lost pending image or reverted to create replay: staged = %q", staged)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.createKeys) != 1 || f.patches != 1 || f.createRev != 2 || f.extent["/tmp"] != "edit" {
+		t.Errorf("creates = %v, patches = %d, remote = %q rev %d", f.createKeys, f.patches, f.extent["/tmp"], f.createRev)
+	}
+}
+
+func TestExtentChmodDuringCreate(t *testing.T) {
+	for _, data := range []string{"", "data"} {
+		t.Run(fmt.Sprintf("size=%d", len(data)), func(t *testing.T) {
+			f := newFakeV2(t)
+			f.nativeCreate = true
+			f.createModes = make(map[string]uint32)
+			b, ino := newFreshExtentBridge(t, f, 0o600)
+			h := New(Options{Engine: &Engine{Bridge: b}})
+			h.register("/tmp", uint64(ino), 1, fs.Caller{})
+			flush := b.MaterializeEmpty
+			if data != "" {
+				sum := sha256Hex([]byte(data))
+				b.StageBlockForTest(sum, []byte(data))
+				b.AddPendingForTest(ino, 0, 0, sum, int64(len(data)), int64(len(data)))
+				flush = b.FlushFile
+			}
+			ctx := t.Context()
+			done := make(chan struct{})
+			// The request already carries 0600, but HEAD would still return 404.
+			f.beforeCreate = func() {
+				go func() {
+					defer close(done)
+					_, err := h.Do(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/tmp", HasMode: true, Mode: 0o400},
+						func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+							return fs.Result{}, b.client().ChmodCtx(ctx, op.Path, op.Mode)
+						})
+					if err != nil {
+						t.Errorf("chmod: %v", err)
+					}
+				}()
+				select {
+				case <-done:
+					t.Error("chmod completed while the create was still in flight")
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+			if err := flush(ctx, ino); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("chmod blocked after publication")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.createModes["/tmp"] != 0o400 || f.extent["/tmp"] != data {
+				t.Errorf("remote mode = %04o, data = %q", f.createModes["/tmp"], f.extent["/tmp"])
+			}
+		})
+	}
+}
+
 func TestExtentRetriesUnconfirmedCreateMode(t *testing.T) {
-	for _, path := range []string{"finalize", "materialize", "sparse", "written"} {
+	for _, path := range []string{"finalize", "materialize", "sparse", "written", "changed-mode", "remote-chmod"} {
 		t.Run(path, func(t *testing.T) {
 			f := newFakeV2(t)
-			f.nativeCreate, f.denyChmod = true, true // No create mode echo, no v2 setattr.
-			const mode = 0o600
+			f.nativeCreate, f.denyChmod = true, true
+			mode := uint32(0o600)
 			b, ino := newFreshExtentBridge(t, f, mode)
 			flush := b.FlushFileFinal
 			switch path {
+			case "changed-mode":
+				// The server echoes 0600, but a newer local mode needs a chmod.
+				mode = 0o400
+				f.createModes = make(map[string]uint32)
+				f.setAfterCreate(func(string) { b.SetModeLocal(ino, mode) })
+				flush = b.MaterializeEmpty
 			case "materialize":
 				flush = b.MaterializeEmpty
 			case "sparse":
@@ -4379,34 +4591,156 @@ func TestExtentRetriesUnconfirmedCreateMode(t *testing.T) {
 			for attempt := 1; attempt <= 2; attempt++ {
 				err := flush(t.Context(), ino)
 				_, pending := b.pendingCreateMode[ino]
-				if !client.IsForbidden(err) || !pending || !b.isFreshCreate(ino) || b.commitErr[ino] == nil ||
+				if !client.IsV2MetaAccessDenied(err) || !pending || !b.isFreshCreate(ino) || b.commitErr[ino] == nil ||
 					b.publicationIdentity(ino) == "" || b.publishedRevision(ino) != 1 {
 					t.Fatalf("attempt %d: err=%v pending=%t commitErr=%v identity=%q", attempt, err, pending, b.commitErr[ino], b.publicationIdentity(ino))
 				}
 				f.mu.Lock()
-				_, applied := f.createModes["/tmp"]
+				remoteMode, applied := f.createModes["/tmp"]
+				if applied != (path == "changed-mode") || applied && remoteMode != 0o600 {
+					t.Errorf("attempt %d: unexpected create mode %v", attempt, f.createModes)
+				}
 				if len(f.setattrs) != attempt {
 					t.Errorf("attempt %d: setattr requests = %+v", attempt, f.setattrs)
 				} else if req := f.setattrs[attempt-1]; req.NodeID != f.ids["/tmp"] || req.ExpectedRevision != 1 || req.Mode == nil || *req.Mode != mode {
 					t.Errorf("attempt %d: unfenced setattr = %+v", attempt, req)
 				}
-				if f.chmods["/tmp"] != mode || applied || f.patches != 0 || len(f.createKeys) != 1 {
+				if len(f.chmods) != 0 || f.patches != 0 || len(f.createKeys) != 1 {
 					t.Errorf("attempt %d: chmods=%v modes=%v patches=%d creates=%d", attempt, f.chmods, f.createModes, f.patches, len(f.createKeys))
 				}
-				delete(f.chmods, "/tmp")
 				f.mu.Unlock()
 			}
 			f.mu.Lock()
 			f.denyChmod = false
 			f.mu.Unlock()
+			if path == "remote-chmod" {
+				// The inode is already visible, so this chmod reaches the next handler.
+				h := New(Options{Engine: &Engine{Bridge: b}})
+				h.register("/tmp", uint64(ino), 1, fs.Caller{})
+				mode = 0o400
+				_, err := h.Do(t.Context(), &fs.Op{Kind: fs.OpSetAttr, Path: "/tmp", HasMode: true, Mode: mode},
+					func(ctx context.Context, op *fs.Op) (fs.Result, error) {
+						_, err := b.client().V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{NodeID: b.publicationIdentity(ino), Mode: &op.Mode})
+						return fs.Result{}, err
+					})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := flush(t.Context(), ino); err != nil {
 				t.Fatal(err)
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if _, pending := b.pendingCreateMode[ino]; pending || b.HasUncommitted(ino) || b.isFreshCreate(ino) ||
-				b.hasCreateID(ino) || f.createModes["/tmp"] != mode || len(f.createKeys) != 1 {
+				b.hasCreateID(ino) || f.createModes["/tmp"] != mode || len(f.createKeys) != 1 || len(f.chmods) != 0 {
 				t.Fatalf("after chmod: pending=%t uncommitted=%t modes=%v creates=%d", pending, b.HasUncommitted(ino), f.createModes, len(f.createKeys))
+			}
+		})
+	}
+}
+
+func TestExtentCreateModeRetryRequiresReservedInode(t *testing.T) {
+	for _, data := range []string{"", "data"} {
+		for _, tc := range []struct {
+			name    string
+			wantErr error
+		}{
+			{"replacement", client.ErrResourceMismatch},
+			{"unsupported", syscall.EOPNOTSUPP},
+			{"revision-conflict", client.ErrConflict},
+		} {
+			t.Run(fmt.Sprintf("%s/size=%d", tc.name, len(data)), func(t *testing.T) {
+				f := newFakeV2(t)
+				f.nativeCreate, f.denyChmod = true, true
+				b, ino := newFreshExtentBridge(t, f, 0o600)
+				if data != "" {
+					sum := sha256Hex([]byte(data))
+					b.StageBlockForTest(sum, []byte(data))
+					b.AddPendingForTest(ino, 0, 0, sum, int64(len(data)), int64(len(data)))
+				}
+				if err := b.FlushFileFinal(t.Context(), ino); !client.IsV2MetaAccessDenied(err) {
+					t.Fatalf("initial chmod = %v, want access denied", err)
+				}
+				id := b.publicationIdentity(ino)
+				// Change the occupant after the retry has observed our reservation.
+				f.setAfterHead(func(path string) {
+					f.afterHead = nil
+					f.denyChmod = false
+					f.noSetAttr = tc.name == "unsupported"
+					f.createModes = map[string]uint32{path: 0o644}
+					if tc.name == "revision-conflict" {
+						f.createRev++
+					} else {
+						f.ids[path] = "replacement"
+					}
+				})
+				err := b.FlushFileFinal(t.Context(), ino)
+				if !errors.Is(err, tc.wantErr) || !b.HasUncommitted(ino) {
+					t.Fatalf("retry = %v, want %v with pending state", err, tc.wantErr)
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if len(f.setattrs) != 2 || f.setattrs[1].NodeID != id || f.setattrs[1].ExpectedRevision != 1 ||
+					len(f.chmods) != 0 || f.createModes["/tmp"] != 0o644 || f.patches != 0 {
+					t.Errorf("setattrs=%+v chmods=%v modes=%v patches=%d", f.setattrs, f.chmods, f.createModes, f.patches)
+				}
+			})
+		}
+	}
+}
+
+func createExtentWithMode(t *testing.T, h *Handler, mode uint32) *engineHandle {
+	t.Helper()
+	res, err := h.Do(t.Context(), &fs.Op{Kind: fs.OpCreate, Path: "/tmp",
+		Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, Mode: mode, HasMode: true},
+		func(context.Context, *fs.Op) (fs.Result, error) { return fs.Result{}, syscall.ENOENT })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.Handle.(*engineHandle)
+}
+
+func TestEmptyExtentReleaseRejectsForeignOccupant(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+	}{
+		{"occupied", client.ErrConflict},
+		{"replaced-placeholder", client.ErrResourceMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newFakeV2(t)
+			f.createModes = make(map[string]uint32)
+			h := newTestHandler(t, f, 0)
+			eh := createExtentWithMode(t, h, 0o600)
+			if tc.name == "replaced-placeholder" {
+				if err := eh.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+				f.remove("/tmp")
+			}
+			other := client.New(f.URL, "")
+			mode := uint32(0o644)
+			occupant, err := other.CreateFileWithModeCtx(ctx, "/tmp", client.ContentLayoutSingle, &mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := eh.Release(ctx); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("release = %v, want %v", err, tc.wantErr)
+			}
+			b := h.opts.Engine.Bridge
+			b.mu.Lock()
+			fresh, commitErr := b.freshCreate[eh.ino], b.commitErr[eh.ino]
+			b.mu.Unlock()
+			if ino, ok := b.LocalResolve("/tmp"); !ok || ino != eh.ino || !fresh || !errors.Is(commitErr, tc.wantErr) {
+				t.Errorf("retained inode=%d mapped=%t fresh=%t commitErr=%v", ino, ok, fresh, commitErr)
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.ids["/tmp"] != occupant.ResourceID || f.createModes["/tmp"] != mode || len(f.chmods) != 0 || len(f.setattrs) != 0 {
+				t.Errorf("ids=%v modes=%v chmods=%v setattrs=%v", f.ids, f.createModes, f.chmods, f.setattrs)
 			}
 		})
 	}
@@ -4417,7 +4751,7 @@ func TestEmptyExtentCreateAppliesPrivateMode(t *testing.T) {
 		for _, tc := range []struct {
 			name, data string
 			native     bool
-			wantChmod  bool
+			wantDenied bool
 		}{
 			{"empty", "", true, false},
 			{"written", "data", true, false},
@@ -4427,35 +4761,36 @@ func TestEmptyExtentCreateAppliesPrivateMode(t *testing.T) {
 			t.Run(fmt.Sprintf("%04o/%s", mode, tc.name), func(t *testing.T) {
 				f := newFakeV2(t)
 				f.nativeCreate, f.denyChmod = tc.native, true
-				if !tc.wantChmod {
+				if !tc.wantDenied {
 					f.createModes = make(map[string]uint32)
 				}
 				h := newTestHandler(t, f, 0)
-				res, err := h.Do(t.Context(), &fs.Op{Kind: fs.OpCreate, Path: "/tmp",
-					Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, Mode: mode, HasMode: true},
-					func(context.Context, *fs.Op) (fs.Result, error) { return fs.Result{}, syscall.ENOENT })
-				if err != nil {
-					t.Fatal(err)
-				}
+				eh := createExtentWithMode(t, h, mode)
 				if tc.data != "" {
-					if err := res.Handle.Write(t.Context(), 0, []byte(tc.data)); err != nil {
+					if err := eh.Write(t.Context(), 0, []byte(tc.data)); err != nil {
 						t.Fatal(err)
 					}
 				}
-				err = res.Handle.Release(t.Context())
+				err := eh.Release(t.Context())
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				if !tc.native || tc.wantChmod {
-					chmod, attempted := f.chmods["/tmp"]
-					if err == nil || f.patches != 0 || len(f.creates) != 0 || attempted != tc.wantChmod || attempted && chmod != mode {
-						t.Fatalf("unsafe create: err=%v patches=%d streams=%v chmods=%v", err, f.patches, f.creates, f.chmods)
+				if len(f.chmods) != 0 || len(f.creates) != 0 {
+					t.Fatalf("unexpected pathname chmods=%v or streams=%v", f.chmods, f.creates)
+				}
+				if tc.wantDenied && (!client.IsV2MetaAccessDenied(err) || len(f.setattrs) == 0 ||
+					f.setattrs[0].Mode == nil || *f.setattrs[0].Mode != mode) {
+					t.Fatalf("setattr requests = %+v, err = %v, want access denied for mode %04o", f.setattrs, err, mode)
+				}
+				if !tc.native || tc.wantDenied {
+					if err == nil || f.patches != 0 {
+						t.Fatalf("unsafe create: err=%v patches=%d", err, f.patches)
 					}
 					return
 				}
 				gotMode, applied := f.createModes["/tmp"]
 				gotData, exists := f.extent["/tmp"]
-				if err != nil || !applied || gotMode != mode || !exists || gotData != tc.data || len(f.chmods) != 0 || len(f.creates) != 0 {
-					t.Fatalf("err = %v, modes = %v, extents = %v, chmods = %v, streams = %v", err, f.createModes, f.extent, f.chmods, f.creates)
+				if err != nil || !applied || gotMode != mode || !exists || gotData != tc.data {
+					t.Fatalf("err = %v, modes = %v, extents = %v", err, f.createModes, f.extent)
 				}
 			})
 		}

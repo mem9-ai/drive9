@@ -177,10 +177,14 @@ func TestHandlerLifecycleRealPathClosedEmptyReleaseFailureRetainsUntilDrain(t *t
 
 	f.mu.Lock()
 	_, created := f.classic["/d/closed-empty.bin"]
-	chmodMode := f.chmods["/d/closed-empty.bin"]
+	gotMode := f.createModes["/d/closed-empty.bin"]
+	pathnameChmods := len(f.chmods)
+	setattrCount := len(f.setattrs)
 	f.mu.Unlock()
 	require.True(t, created)
-	require.Equal(t, uint32(0o600), chmodMode)
+	require.Equal(t, uint32(0o600), gotMode)
+	require.Zero(t, pathnameChmods)
+	require.Equal(t, 1, setattrCount)
 	require.Equal(t, 0, h.opts.Engine.Bridge.PendingCommitCount())
 }
 

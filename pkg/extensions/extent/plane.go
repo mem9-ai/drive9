@@ -545,9 +545,7 @@ func (h *Handler) Do(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, e
 				return res, err
 			}
 		}
-		if res, handled := h.setAttrLocalOnly(ctx, op); handled {
-			return res, nil
-		}
+		return h.setAttr(ctx, op, next)
 	case fs.OpFallocate:
 		// VFS owns this op end to end: it validates against the kernel's
 		// limits, takes the handle's write lock, and drives Meta.Fallocate
@@ -1076,25 +1074,59 @@ func (h *Handler) lookupLocalOnly(ctx context.Context, path string) (*fs.Attr, b
 	return attr, true
 }
 
-// setAttrLocalOnly absorbs mode/mtime updates on a fresh engine file that has
-// not yet materialized server-side, preventing fchmod/futimens before close()
-// from falling through to the classic terminal and returning ENOENT.
-func (h *Handler) setAttrLocalOnly(ctx context.Context, op *fs.Op) (fs.Result, bool) {
-	if h.opts.Engine == nil {
-		return fs.Result{}, false
-	}
-	h.mu.Lock()
-	_, open := h.handles[op.Path]
-	h.mu.Unlock()
-	if !open {
-		return fs.Result{}, false
+func (h *Handler) setAttr(ctx context.Context, op *fs.Op, next fs.Next) (fs.Result, error) {
+	if h.opts.Engine == nil || h.opts.Engine.Bridge == nil {
+		return next(ctx, op)
 	}
 	br := h.opts.Engine.Bridge
 	ino, ok := br.LocalResolve(op.Path)
 	if !ok {
+		return next(ctx, op)
+	}
+	// Publication may have named the file while we waited. Decide whether
+	// to accept a local mode under the same lock as create and cleanup.
+	unlock := br.lockCommit(ino)
+	if current, ok := br.LocalResolve(op.Path); !ok || current != ino {
+		unlock()
+		return next(ctx, op)
+	}
+	if res, handled := h.setAttrLocalOnly(ctx, op, ino); handled {
+		unlock()
+		return res, nil
+	}
+	br.mu.Lock()
+	_, pending := br.pendingCreateMode[ino]
+	br.mu.Unlock()
+	if !op.HasMode || !pending {
+		unlock()
+		return next(ctx, op)
+	}
+	// Serialize the remote chmod with retries so they cannot restore the
+	// original create mode after the newer chmod succeeds.
+	defer unlock()
+	res, err := next(ctx, op)
+	if err == nil {
+		br.mu.Lock()
+		if _, pending := br.pendingCreateMode[ino]; pending {
+			br.modes[ino] = op.Mode & 0o7777
+		}
+		br.mu.Unlock()
+	}
+	return res, err
+}
+
+// setAttrLocalOnly absorbs mode/mtime updates on a fresh engine file that has
+// not yet materialized server-side, preventing fchmod/futimens before close()
+// from falling through to the classic terminal and returning ENOENT.
+func (h *Handler) setAttrLocalOnly(ctx context.Context, op *fs.Op, ino meta.Ino) (fs.Result, bool) {
+	h.mu.Lock()
+	_, open := h.handles[op.Path]
+	h.mu.Unlock()
+	br := h.opts.Engine.Bridge
+	if !open || !br.needsFreshIdentity(ino) {
 		return fs.Result{}, false
 	}
-	if _, err := br.StatLocal(ctx, op.Path); err == nil || !client.IsNotFound(err) {
+	if _, err := br.StatLocal(ctx, op.Path); !client.IsNotFound(err) {
 		return fs.Result{}, false
 	}
 	if op.HasMode {
@@ -1383,10 +1415,7 @@ func (h *Handler) tryTruncate(ctx context.Context, op *fs.Op, next fs.Next) (fs.
 	// Mixed setattr: if still local-only, apply locally; otherwise forward rest.
 	rest := *op
 	rest.HasSize = false
-	if res, localHandled := h.setAttrLocalOnly(ctx, &rest); localHandled {
-		return res, nil, true
-	}
-	res, err := next(ctx, &rest)
+	res, err := h.setAttr(ctx, &rest, next)
 	if err == nil && res.Attr != nil {
 		if size, ok := h.opts.Engine.LocalAttr(ctx, op.Path); ok && size > res.Attr.Size {
 			res.Attr.Size = size

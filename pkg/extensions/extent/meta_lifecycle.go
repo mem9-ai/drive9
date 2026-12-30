@@ -51,6 +51,9 @@ func (b *Bridge) hasUncommittedLocked(ino meta.Ino) bool {
 	if len(b.pending[ino]) > 0 || b.commitErr[ino] != nil || b.createIDs[ino] != "" {
 		return true
 	}
+	if _, ok := b.reservedCreate[ino]; ok {
+		return true
+	}
 	if _, ok := b.truncs[ino]; ok {
 		return true
 	}

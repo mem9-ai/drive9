@@ -11360,6 +11360,9 @@ func verifySelfLanding(ctx context.Context, c *client.Client, rp string, size in
 	if resourceID != "" && st.ResourceID != resourceID {
 		return 0, client.ErrResourceMismatch
 	}
+	if st.Revision <= baseRev && st.Size == 0 && !st.HasMode {
+		return 0, nil
+	}
 	if !modeMatches(st) {
 		return 0, client.ErrConflict
 	}

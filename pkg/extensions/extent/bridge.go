@@ -108,9 +108,10 @@ type Bridge struct {
 	// any pathname occupant (an unbound fresh descriptor must not PATCH
 	// whoever happens to hold the name).
 	freshCreate map[meta.Ino]bool
-	// Keep the same key across lost replies and the exact chmod target
-	// across failures, including a requested mode of 0000.
+	// Replay the key only until the empty extent and its mode are confirmed.
+	// The first PATCH stays bound to that reservation across lost replies.
 	createIDs         map[meta.Ino]string
+	reservedCreate    map[meta.Ino]client.CreateFileResult
 	pendingCreateMode map[meta.Ino]createModeRetry
 	// layoutPendingID is the resource identity of OUR landed upload for
 	// an inode, carried forward as X-Dat9-Expected-Resource on PATCH commits.
@@ -248,6 +249,7 @@ func NewBridge(cfg Config) *Bridge {
 		layoutPendingID:   make(map[meta.Ino]string),
 		freshCreate:       make(map[meta.Ino]bool),
 		createIDs:         make(map[meta.Ino]string),
+		reservedCreate:    make(map[meta.Ino]client.CreateFileResult),
 		pendingCreateMode: make(map[meta.Ino]createModeRetry),
 		commitErr:         make(map[meta.Ino]error),
 		closedRetained:    make(map[meta.Ino]struct{}),
@@ -317,6 +319,7 @@ func (b *Bridge) ResetForGeneration(cl *client.Client) {
 	b.layoutPendingID = make(map[meta.Ino]string)
 	b.freshCreate = make(map[meta.Ino]bool)
 	b.createIDs = make(map[meta.Ino]string)
+	b.reservedCreate = make(map[meta.Ino]client.CreateFileResult)
 	b.pendingCreateMode = make(map[meta.Ino]createModeRetry)
 	b.commitErr = make(map[meta.Ino]error)
 	b.closedRetained = make(map[meta.Ino]struct{})

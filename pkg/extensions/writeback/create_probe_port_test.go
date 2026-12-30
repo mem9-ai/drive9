@@ -3501,11 +3501,6 @@ func TestWriteAndFchmodWithoutV2SetAttr(t *testing.T) {
 					setattr.Add(1)
 					http.NotFound(w, r)
 					return
-				case r.URL.Query().Has("create"):
-					// This server returns an inode but does not apply create modes.
-					b.Seed("/file", nil)
-					_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: b.ObjectID("/file")})
-					return
 				case r.Method == http.MethodPut:
 					n, _ := b.Node("/file")
 					if n.Mode != 0o600 || r.Header.Get("X-Dat9-Expected-Revision") != "1" || r.Header.Get("X-Dat9-Expected-Resource") != n.ResourceID {
@@ -3524,10 +3519,10 @@ func TestWriteAndFchmodWithoutV2SetAttr(t *testing.T) {
 				t.Fatal(err)
 			}
 			var wantErr error = syscall.EOPNOTSUPP
-			wantMode, wantSetattr, wantChmod := uint32(0o600), int32(3), 1
+			wantMode, wantSetattr, wantChmod := uint32(0o600), int32(2), 0
 			if exclusive {
 				// Exclusive mounts can still apply the explicit chmod by path.
-				wantErr, wantMode, wantSetattr, wantChmod = nil, 0o640, 1, 2
+				wantErr, wantMode, wantSetattr, wantChmod = nil, 0o640, 0, 1
 			}
 			if err := h.Flush(ctx); !errors.Is(err, wantErr) {
 				t.Fatalf("flush = %v, want %v", err, wantErr)
@@ -3870,14 +3865,15 @@ func stageQueuedCreate(t *testing.T, q *CommitQueue, data []byte, spill bool) *C
 }
 
 func TestCommitQueueResumeEmptyReservation(t *testing.T) {
+	mismatch := func(err error) bool { return errors.Is(err, client.ErrResourceMismatch) }
 	for _, tc := range []struct {
-		name    string
-		wantErr error
+		name  string
+		check func(error) bool
 	}{
-		{"intact", nil},
-		{"write-only", nil},
-		{"deleted", client.ErrResourceMismatch},
-		{"replaced", client.ErrResourceMismatch},
+		{"intact", func(err error) bool { return err == nil }},
+		{"write-only", client.IsForbidden},
+		{"deleted", mismatch},
+		{"replaced", mismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := testbackend.NewBackend()
@@ -3908,10 +3904,10 @@ func TestCommitQueueResumeEmptyReservation(t *testing.T) {
 				t.Fatal("missing checkpointed reservation")
 			}
 			err := q.CommitNow(t.Context(), entry)
-			if !errors.Is(err, tc.wantErr) || rec.count("HEAD") != 1 || rec.count("CREATE") != 1 || rec.count("PUT") != 0 {
-				t.Fatalf("resume = %v, want %v, requests = %v", err, tc.wantErr, rec.snapshot())
+			if !tc.check(err) || rec.count("HEAD") != 1 || rec.count("CREATE") != 1 || rec.count("PUT") != 0 {
+				t.Fatalf("resume = %v, requests = %v", err, rec.snapshot())
 			}
-			if pending := tc.wantErr != nil; q.index.HasPending("/file") != pending || q.shadows.Has("/file") != pending {
+			if pending := tc.name != "intact"; q.index.HasPending("/file") != pending || q.shadows.Has("/file") != pending {
 				t.Errorf("after resume, want pending metadata and shadow present=%t", pending)
 			}
 		})
@@ -3921,41 +3917,48 @@ func TestCommitQueueResumeEmptyReservation(t *testing.T) {
 func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 	const layerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
 	for _, tc := range []struct {
-		name, failOp string
+		name         string
 		noID         bool
-		status       int
+		wantSetattrs int32
+		wantErr      error
 	}{
-		{"layer", "CHMOD", false, http.StatusServiceUnavailable},
-		{"legacy", "CHMOD", true, http.StatusServiceUnavailable},
-		{"v1-chmod-retry", "CHMOD", false, http.StatusNotFound},
-		{"legacy-after-chmod", "PUT", true, http.StatusServiceUnavailable},
+		{"layer", false, 0, syscall.EOPNOTSUPP},
+		{"legacy", true, 0, syscall.EOPNOTSUPP},
+		{"unsupported", false, 2, syscall.EOPNOTSUPP},
+		{"setattr-retry", false, 2, client.ErrResourceMismatch},
+		{"legacy-after-chmod", true, 0, client.ErrResourceMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := testbackend.NewBackend()
 			rec := &methodRecorder{}
-			foreign := "foreign"
-			wantHeads := 1
-			if tc.name == "v1-chmod-retry" {
-				foreign = ""  // Same revision and size, only the ID differs.
-				wantHeads = 2 // Verify before both pathname attempts.
-			}
+			var setattrs atomic.Int32
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1/views/"+layerID)
 				switch {
 				case r.URL.Query().Has("create"):
 					b.Seed("/file", nil)
-					result := client.CreateFileResult{Revision: 1}
+					result := map[string]any{"revision": 1}
 					if !tc.noID {
-						result.ResourceID = b.ObjectID("/file")
+						result["resource_id"] = b.ObjectID("/file")
+					}
+					if tc.name == "legacy-after-chmod" {
+						b.SetNodeMode("/file", 0o600)
+						result["mode"] = 0o600
 					}
 					_ = json.NewEncoder(w).Encode(result)
 					return
 				case r.URL.Path == "/v2/meta/setattr":
-					http.NotFound(w, r)
-					return
-				case rec.tag(r) == tc.failOp && rec.count(tc.failOp) == 1:
-					b.Seed("/file", []byte(foreign))
-					w.WriteHeader(tc.status)
+					attempt := setattrs.Add(1)
+					if tc.name == "unsupported" {
+						http.NotFound(w, r)
+						return
+					}
+					if attempt == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+				case r.Method == http.MethodPut && rec.count("PUT") == 1:
+					w.WriteHeader(http.StatusServiceUnavailable)
 					return
 				}
 				b.ServeHTTP(w, r)
@@ -3972,17 +3975,34 @@ func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 			}
 			entry := stageQueuedCreate(t, q, []byte("private"), false)
 			err := q.CommitNow(t.Context(), entry)
-			if tc.status == http.StatusServiceUnavailable {
-				var se *client.StatusError
-				if !errors.As(err, &se) || se.StatusCode != tc.status {
-					t.Fatalf("first commit = %v, want transient failure", err)
+			foreign := "" // Same revision and size, only the ID differs.
+			wantPuts, wantHeads := 0, 0
+			switch tc.name {
+			case "setattr-retry":
+				var me *client.V2MetaError
+				if !errors.As(err, &me) || me.StatusCode != http.StatusServiceUnavailable {
+					t.Fatalf("first commit = %v, want transient setattr failure", err)
 				}
-				err = q.CommitNow(t.Context(), entry)
+			case "legacy-after-chmod":
+				var se *client.StatusError
+				if !errors.As(err, &se) || se.StatusCode != http.StatusServiceUnavailable {
+					t.Fatalf("first commit = %v, want transient PUT failure", err)
+				}
+				foreign = "foreign"
+				wantPuts, wantHeads = 1, 1
+			default:
+				if !errors.Is(err, syscall.EOPNOTSUPP) {
+					t.Fatalf("first commit = %v, want EOPNOTSUPP", err)
+				}
 			}
+			b.Seed("/file", []byte(foreign))
+			id := b.ObjectID("/file")
+			err = q.CommitNow(t.Context(), entry)
 			n, _ := b.Node("/file")
-			if !errors.Is(err, client.ErrResourceMismatch) || !q.index.HasPending("/file") ||
-				n.Mode != 0o644 || string(n.Data) != foreign || rec.count("CHMOD") != 1 || rec.count("HEAD") != wantHeads {
-				t.Fatalf("retry = %v, replacement = %+v, requests = %v", err, n, rec.snapshot())
+			if !errors.Is(err, tc.wantErr) || !q.index.HasPending("/file") || !q.shadows.Has("/file") ||
+				n.ResourceID != id || n.Mode != 0o644 || string(n.Data) != foreign || setattrs.Load() != tc.wantSetattrs ||
+				rec.count("CREATE") != 1 || rec.count("CHMOD") != 0 || rec.count("PUT") != wantPuts || rec.count("HEAD") != wantHeads {
+				t.Fatalf("retry = %v, replacement = %+v, setattrs = %d, requests = %v", err, n, setattrs.Load(), rec.snapshot())
 			}
 		})
 	}
@@ -4776,23 +4796,39 @@ func checkSettledCreate(t *testing.T, h fs.Handle, rev int64, resourceID string)
 }
 
 func TestCloseSyncLegacyCreateWithoutResourceID(t *testing.T) {
-	for _, data := range []string{"", "private"} {
-		t.Run(fmt.Sprintf("size=%d", len(data)), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, data            string
+		omitMode, replacement bool
+	}{
+		{"size=0", "", false, false},
+		{"size=7", "private", false, false},
+		{"missing-mode-empty", "private", true, false},
+		{"missing-mode-nonempty", "private", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			b := testbackend.NewBackend()
 			rec := &methodRecorder{}
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.URL.Query().Has("create"):
 					b.Seed("/file", nil)
-					_, _ = w.Write([]byte(`{"revision":1}`))
+					b.SetNodeMode("/file", 0o600)
+					_ = json.NewEncoder(w).Encode(map[string]any{"revision": 1, "mode": 0o600})
 					return
-				case r.URL.Query().Has("chmod") && rec.count("CHMOD") == 1:
-					w.WriteHeader(http.StatusServiceUnavailable)
-					return
+				case tc.omitMode && r.Method == http.MethodHead:
+					if n, ok := b.Node("/file"); ok {
+						w.Header().Set("X-Dat9-Revision", fmt.Sprint(n.Rev))
+						w.Header().Set("Content-Length", fmt.Sprint(len(n.Data)))
+						return
+					}
 				case r.Method == http.MethodPut:
 					n, _ := b.Node("/file")
 					if n.Mode != 0o600 || r.Header.Get("X-Dat9-Expected-Revision") != "1" || len(r.Header.Values("X-Dat9-Expected-Resource")) != 0 {
-						t.Errorf("legacy PUT before chmod or with wrong preconditions: mode=%o headers=%v", n.Mode, r.Header)
+						t.Errorf("legacy PUT without private reservation or with wrong preconditions: mode=%o headers=%v", n.Mode, r.Header)
+					}
+					if tc.omitMode && rec.count("PUT") == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
 					}
 				}
 				b.ServeHTTP(w, r)
@@ -4801,28 +4837,40 @@ func TestCloseSyncLegacyCreateWithoutResourceID(t *testing.T) {
 			ctx := t.Context()
 			h := openCloseSyncCreate(t, newTestClient(ts.URL), 0o600, Options{})
 			wantPuts := 0
-			if data != "" {
+			if tc.data != "" {
 				wantPuts = 1
-				if err := h.Write(ctx, 0, []byte(data)); err != nil {
+				if err := h.Write(ctx, 0, []byte(tc.data)); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := h.Flush(ctx); err == nil || rec.count("CHMOD") != 1 || rec.count("PUT") != 0 {
-				t.Fatalf("first flush = %v, requests = %v, want failed chmod", err, rec.snapshot())
+			if tc.omitMode {
+				if err := h.Flush(ctx); err == nil || rec.count("PUT") != 1 {
+					t.Fatalf("first PUT = %v, requests = %v", err, rec.snapshot())
+				}
+				if tc.replacement {
+					b.Seed("/file", []byte("foreign")) // Same revision, no mode or identity on HEAD.
+					err := h.Flush(ctx)
+					_ = h.Release(ctx)
+					if n, _ := b.Node("/file"); !errors.Is(err, client.ErrConflict) || string(n.Data) != "foreign" || rec.count("PUT") != 1 || rec.count("CHMOD") != 0 {
+						t.Fatalf("retry = %v, file = %+v, requests = %v", err, n, rec.snapshot())
+					}
+					return
+				}
+				wantPuts++
 			}
 			if err := h.Flush(ctx); err != nil {
 				t.Fatal(err)
 			}
 			n, _ := b.Node("/file")
 			wantID := ""
-			if data != "" {
+			if tc.data != "" {
 				wantID = n.ResourceID
 			}
 			checkSettledCreate(t, h, n.Rev, wantID)
 			if err := h.Release(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if n.Mode != 0o600 || string(n.Data) != data || rec.count("CREATE") != 1 || rec.count("CHMOD") != 2 || rec.count("PUT") != wantPuts {
+			if n.Mode != 0o600 || string(n.Data) != tc.data || rec.count("CREATE") != 1 || rec.count("CHMOD") != 0 || rec.count("PUT") != wantPuts {
 				t.Fatalf("legacy create = %+v, requests = %v", n, rec.snapshot())
 			}
 		})
