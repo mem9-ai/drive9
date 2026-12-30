@@ -4504,7 +4504,11 @@ func TestCloseSyncLegacyCreateWithoutResourceID(t *testing.T) {
 				t.Fatal(err)
 			}
 			n, _ := b.Node("/file")
-			checkSettledCreate(t, h, n.Rev, n.ResourceID)
+			wantID := ""
+			if data != "" {
+				wantID = n.ResourceID
+			}
+			checkSettledCreate(t, h, n.Rev, wantID)
 			if err := h.Release(ctx); err != nil {
 				t.Fatal(err)
 			}
