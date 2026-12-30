@@ -610,6 +610,8 @@ func New(inner inofs.Filesystem, cfg Config) (*FS, error) {
 	}
 	cfg = cfg.withDefaults()
 	g := &FS{
+		dormantConfirmed: cfg.IndexAbsentAtMount,
+
 		BaseFS:        inofs.BaseFS{Inner: inner},
 		cfg:           cfg,
 		cl:            cfg.Client,

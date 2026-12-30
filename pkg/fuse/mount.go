@@ -40,6 +40,9 @@ type ProfilingOptions = perf.ProfilingOptions
 
 // MountConfig carries the mount inputs the fuse stack accepts.
 type MountConfig struct {
+	BootstrapMain       bool
+	initialBootstrap    *client.MountBootstrap
+	bootstrapStart      time.Time
 	Server              string
 	APIKey              string
 	Token               string
@@ -360,6 +363,7 @@ func (p WritePolicy) String() string {
 // build-up ordering. Mount converts it to the internal MountConfig — the
 // wire-level semantics are unchanged.
 type MountOptions struct {
+	BootstrapMain bool // negotiate main root startup in the worker
 	// A non-nil map opts in to local published tools and seeds a new logical mount.
 	PublishedTools         map[string]string
 	Server                 string        // drive9 server URL
@@ -554,6 +558,7 @@ func mountConfigFromOptions(opts *MountOptions) MountConfig {
 		ParallelReadBlockSize:         opts.ParallelReadBlockSize,
 		SyncRead:                      opts.SyncRead,
 		DirectMountStrict:             opts.DirectMountStrict,
+		BootstrapMain:                 opts.BootstrapMain,
 		GVisorCompat:                  opts.GVisorCompat,
 		LegacyInterruptibleMutations:  opts.LegacyInterruptibleMutations,
 		AllowOther:                    opts.AllowOther,
@@ -925,7 +930,9 @@ func mountWithConfig(cfg MountConfig) error {
 	} else {
 		baseClient = client.New(cfg.Server, cfg.APIKey)
 	}
-	baseClient.Warm(context.Background())
+	if !cfg.BootstrapMain {
+		baseClient.Warm(context.Background())
+	}
 	// v1: one actor id tags this mount's own writes AND filters its SSE
 	// echo — separate ids would make every local commit look like a remote
 	// change and trigger needless kernel invalidations.
@@ -1448,6 +1455,10 @@ func resolveSyncModeByRTT(serverURL string) string {
 		return "interactive"
 	}
 	_ = resp.Body.Close()
+	return syncModeForRTT(rtt)
+}
+
+func syncModeForRTT(rtt time.Duration) string {
 	if rtt > 10*time.Millisecond {
 		return "interactive"
 	}
@@ -1586,6 +1597,8 @@ func newGoFuseMountOptionsFor(goos string, cfg MountConfig) *gofuse.MountOptions
 		DirectMountStrict:    cfg.DirectMountStrict,
 	}
 	if goos == "linux" {
+		// Try mount(2) as root. Keep fusermount fallback in containers without CAP_SYS_ADMIN.
+		opts.DirectMount = cfg.BootstrapMain && os.Geteuid() == 0 && !cfg.DirectMountStrict
 		if cfg.ReadAheadKB != nil {
 			// Bind the post-WaitMount BDI update to this server, even if the
 			// target is replaced by another Drive9 mount before we open it.

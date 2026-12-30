@@ -27,6 +27,7 @@ const (
 )
 
 type mountFuseOptions struct {
+	BootstrapMain                bool
 	PublishedTools               map[string]string
 	Server                       string
 	APIKey                       string

@@ -791,7 +791,9 @@ func (s *supervisor) waitForLayerLease(sigCh <-chan os.Signal, delay time.Durati
 
 func (s *supervisor) waitWorkerReady(sigCh <-chan os.Signal) error {
 	deadline := s.cfg.Now().Add(workerReadyTimeout)
-	ready := s.readyPID
+	s.mu.Lock()
+	ready, workerPID := s.readyPID, s.state.WorkerPID
+	s.mu.Unlock()
 	canProbe := ready == nil
 	for s.cfg.Now().Before(deadline) {
 		select {
@@ -817,7 +819,7 @@ func (s *supervisor) waitWorkerReady(sigCh <-chan os.Signal) error {
 			select {
 			case pid := <-ready:
 				ready = nil
-				canProbe = pid > 0 && pid == s.state.WorkerPID
+				canProbe = pid > 0 && pid == workerPID
 			case <-time.After(200 * time.Millisecond):
 			}
 			continue

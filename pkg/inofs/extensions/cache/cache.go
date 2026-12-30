@@ -61,14 +61,15 @@ type FS struct {
 	inoWriteSeq    map[uint64]uint64
 	extResetGen    atomic.Uint64
 
-	bgMu         sync.Mutex
-	bgStopped    bool
-	bgNextID     uint64
-	bgCancels    map[uint64]context.CancelFunc
-	bgWG         sync.WaitGroup
-	bgSem        chan struct{}
-	readaheadSem chan struct{}
-	dirPrefetch  *lookupDirPrefetcher
+	bgMu            sync.Mutex
+	bgStopped       bool
+	bgNextID        uint64
+	bgCancels       map[uint64]context.CancelFunc
+	bgWG            sync.WaitGroup
+	bgSem           chan struct{}
+	readaheadSem    chan struct{}
+	dirPrefetch     *lookupDirPrefetcher
+	seedPrefetchGen atomic.Uint64
 
 	unsubMu sync.Mutex
 	unsub   func()
@@ -481,6 +482,30 @@ func (c *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr
 	}
 	c.noteLookupMiss(parent, name)
 	return attr, nil
+}
+
+// SeedMountRoot runs before Start. A truncated page can warm attributes and
+// dentries but must never answer a complete directory listing.
+func (c *FS) SeedMountRoot(root inofs.Attr, page inofs.DirPage, start time.Time) {
+	c.putAttrIfNewer(root, start)
+	seq, busy := c.snapshotDirParentGen()
+	if page.NextCursor == "" {
+		c.meta.putDir(root.Ino, page.Entries, start)
+		c.seedPrefetchGen.Store(c.cacheGen.Load())
+	} else {
+		c.meta.warmDirEntries(root.Ino, page.Entries, start)
+	}
+	c.recordDirChildrenParentsIfUnchanged(root.Ino, page.Entries, seq, busy)
+}
+
+// A seed bypasses the usual directory miss. Preserve the first listing's
+// optional data prefetch, without starting any work during construction.
+func (c *FS) prefetchSeed(ino uint64, entries []inofs.DirEntry) {
+	if ino == inofs.RootIno && c.seedPrefetchGen.Load() != 0 {
+		if gen := c.seedPrefetchGen.Swap(0); gen != 0 && gen == c.cacheGen.Load() {
+			c.maybeSpawnReadDirPrefetch(entries, gen)
+		}
+	}
 }
 
 // SeedPublishedRoot populates the ordinary attribute cache during target startup.
@@ -902,6 +927,7 @@ func (c *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) 
 	now := time.Now()
 	if entries, ok := c.meta.getDir(ino, now); ok {
 		c.recordCacheHit("dir", true)
+		c.prefetchSeed(ino, entries)
 		return entries, nil
 	}
 	c.recordCacheHit("dir", false)
@@ -1687,6 +1713,7 @@ func (c *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	if isCacheCursor {
 		if entries, ok := c.meta.getDir(ino, now); ok {
 			c.recordCacheHit("dir", true)
+			c.prefetchSeed(ino, entries)
 			return sliceDirPage(entries, startIdx, limit), nil
 		}
 	}

@@ -131,6 +131,11 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 			return nil, perr
 		}
 		cfg.publishedBinding = persisted
+		if cfg.BootstrapMain {
+			if err := prepareMainBootstrap(ctx, &cfg, baseClient, remoteRoot); err != nil {
+				return nil, err
+			}
+		}
 		if err := prepareV2MainStartup(ctx, cfg, baseClient, mountstate.SwitchBinding{ReadOnly: readOnly.Active()}); err != nil {
 			return nil, err
 		}
@@ -291,8 +296,10 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 		}
 	}
 
-	if err := validateRemoteRoot(ctx, viewClient, remoteRoot); err != nil {
-		return nil, err
+	if cfg.initialBootstrap == nil {
+		if err := validateRemoteRoot(ctx, viewClient, remoteRoot); err != nil {
+			return nil, err
+		}
 	}
 	memoryBudget, err := buildMountMemoryBudget(cfg)
 	if err != nil {
@@ -301,6 +308,8 @@ func prepareMountView(ctx context.Context, cfg MountConfig, baseClient *client.C
 	sharedCounters := perf.NewCounters(cfg.PerfCounters || cfg.PerfSamplesPath != "")
 	var sharedExtent *extent.Engine
 	rt, err := buildViewRuntime(cfg, viewClient, remoteRoot, actorID, initialBinding, initialLease, memoryBudget, sharedCounters, &sharedExtent)
+	// Never reuse the initial listing across a view switch or rebuild.
+	cfg.initialBootstrap = nil
 	if err != nil {
 		return nil, err
 	}

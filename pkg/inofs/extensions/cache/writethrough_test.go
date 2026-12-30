@@ -1701,3 +1701,21 @@ func BenchmarkCacheWriteThroughPatch4K(b *testing.B) {
 		}
 	}
 }
+
+func TestSeedMountRootKeepsPartialPageIncomplete(t *testing.T) {
+	for _, cursor := range []string{"", "more"} {
+		backend := newFullCountingFS()
+		c := New(backend, Config{DirTTL: time.Minute, EntryTTL: time.Minute, AttrTTL: time.Minute})
+		t.Cleanup(func() { _ = c.Stop(context.Background()) })
+		root := inofs.Attr{Ino: inofs.RootIno, Kind: inofs.KindDir}
+		child := inofs.Attr{Ino: 42, Kind: inofs.KindRegular}
+		page := inofs.DirPage{Entries: []inofs.DirEntry{{Ino: child.Ino, Kind: child.Kind, Name: "f", Attr: &child}}, NextCursor: cursor}
+		c.SeedMountRoot(root, page, time.Now())
+		if _, hit := c.meta.getDir(root.Ino, time.Now()); hit != (cursor == "") {
+			t.Errorf("cursor=%q hit=%v", cursor, hit)
+		}
+		if attr, err := c.GetAttr(t.Context(), child.Ino); err != nil || attr.Ino != 42 {
+			t.Fatalf("attribute missing (%+v, %v)", attr, err)
+		}
+	}
+}

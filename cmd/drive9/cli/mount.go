@@ -769,13 +769,19 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 		}
 	}
 
-	if resolved == MountModeFUSE || resolved == MountModeWebDAV {
+	autoUnpack := overlayProfile && len(effectivePackPaths) > 0 && !*noAutoUnpack
+	// The root FUSE worker checks migration as part of bootstrap (or its
+	// legacy status warm-up) before opening the switch journal. Launchers
+	// never need a connection for this path.
+	bootstrapMain := resolved == MountModeFUSE && runtime.GOOS != "windows" && *exclusive &&
+		tokenVal == "" && layerRef == "" && remoteRoot == "/" && !autoUnpack &&
+		len(unpackArchives) == 0 && publishedTools == nil && len(parseExtensionsFlag(*extensions)) == 0
+	if !bootstrapMain && (resolved == MountModeFUSE || resolved == MountModeWebDAV) {
 		if err := refuseMigratedSourceMount(context.Background(), serverVal, apiKeyVal, tokenVal); err != nil {
 			return err
 		}
 	}
 
-	autoUnpack := overlayProfile && len(effectivePackPaths) > 0 && !*noAutoUnpack
 	envSuperviseOff := strings.EqualFold(strings.TrimSpace(os.Getenv("DRIVE9_MOUNT_SUPERVISE")), "off")
 	wantSupervise := !*noSupervise && !envSuperviseOff
 	supervising := *superviseForeground || (background && !*foreground && wantSupervise && runtime.GOOS != "windows")
@@ -1008,6 +1014,7 @@ func fsMountWithLeaseRecovery(args []string, background, recovering bool) (resul
 
 	// FUSE path (existing behavior).
 	opts := &mountFuseOptions{
+		BootstrapMain:                bootstrapMain,
 		PublishedTools:               publishedTools,
 		Server:                       *server,
 		APIKey:                       *apiKey,

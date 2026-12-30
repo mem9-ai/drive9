@@ -26,6 +26,7 @@ const maxMetaRetries = 5
 // EventSource over the drive9 /v2/meta/* API using pure inode-to-node_id
 // mapping with zero path reconstruction.
 type FS struct {
+	rootSeeded    bool // set during construction, before Start
 	cfg           Config
 	nodes         *nodeTable
 	hub           *inofs.EventHub
@@ -319,7 +320,7 @@ func (f *FS) Start(ctx context.Context) error {
 		if err := f.startPublished(ctx); err != nil {
 			return err
 		}
-	} else {
+	} else if !f.rootSeeded {
 		f.capsMu.RLock()
 		hasCap := f.hasCap
 		baseRootID := f.rootID
@@ -686,6 +687,17 @@ func (f *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 		return inofs.DirPage{}, mapped
 	}
 	f.recordOp("list", nil, start, 0)
+	return f.internDirPage(ino, cursor, resp), nil
+}
+
+// SeedMountRoot installs a validated main-root snapshot before Start.
+func (f *FS) SeedMountRoot(root client.V2MetaAttr, page *client.V2MetaReadDirResponse) (inofs.Attr, inofs.DirPage) {
+	attr := f.nodes.pinRoot(root.NodeID, root)
+	f.rootSeeded = true
+	return attr, f.internDirPage(attr.Ino, "", page)
+}
+
+func (f *FS) internDirPage(ino uint64, cursor string, resp *client.V2MetaReadDirResponse) inofs.DirPage {
 	entries := make([]inofs.DirEntry, 0, len(resp.Entries))
 	for _, item := range resp.Entries {
 		var v2attr client.V2MetaAttr
@@ -721,7 +733,7 @@ func (f *FS) ReadDirPage(ctx context.Context, ino uint64, cursor string, limit i
 	return inofs.DirPage{
 		Entries:    entries,
 		NextCursor: nextCursor,
-	}, nil
+	}
 }
 
 func (f *FS) ReadDir(ctx context.Context, ino uint64) ([]inofs.DirEntry, error) {
