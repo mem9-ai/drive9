@@ -188,6 +188,35 @@ printf 'username=drive9\npassword=fake\n\n'
 		t.Fatalf("got %d includes", n)
 	}
 	in := "url=" + d.Prefix + "shop.git\n\n"
+	// Native Git rejects a matching bare helper even before a later reset.
+	global := os.Getenv("GIT_CONFIG_GLOBAL")
+	original, err := os.ReadFile(global)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		prefix string
+		valid  bool
+	}{
+		{"[credential]\nhelper\n", false},
+		{"[credential]\nhelper =\n", true},
+		{"[credential \"https://elsewhere.invalid\"]\nhelper\n", true},
+	} {
+		if err := os.WriteFile(global, append([]byte(tc.prefix), original...), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("git", "credential", "fill")
+		cmd.Stdin = strings.NewReader(in)
+		if err := cmd.Run(); (err == nil) != tc.valid {
+			t.Errorf("native Git: %q: %v", tc.prefix, err)
+		}
+		if err := checkGitHelperChain(d.Prefix, "shop", exe); (err == nil) != tc.valid {
+			t.Errorf("checker: %q: %v", tc.prefix, err)
+		}
+	}
+	if err := os.WriteFile(global, original, 0600); err != nil {
+		t.Fatal(err)
+	}
 	data := run(in, "credential", "fill")
 	if !strings.Contains(data, "password=fake") {
 		t.Fatal("helper not called")
@@ -586,6 +615,9 @@ func TestGitLayerDenial(t *testing.T) {
 }
 
 func TestGitBatchScopeMatches(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("requires git")
+	}
 	target := "https://example.invalid/git/team/shop.git"
 	var entries [][]byte
 	for i := 0; i < 30; i++ {

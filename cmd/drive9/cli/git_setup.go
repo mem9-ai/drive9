@@ -220,7 +220,7 @@ func gitChainIsolated(entries [][]byte, prefix, target, exe string, store bool) 
 		if k == ownKey && v == "" && explicit {
 			started = true
 		}
-		if !started && strings.HasSuffix(k, ".helper") {
+		if !started && explicit && strings.HasSuffix(k, ".helper") {
 			continue
 		}
 		dot := strings.LastIndexByte(k, '.')
