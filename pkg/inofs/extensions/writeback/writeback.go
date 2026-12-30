@@ -108,6 +108,8 @@ type inodeBuf struct {
 	flushGen           uint64
 	contentMutGen      uint64
 	maxFlushRev        int64
+	maxFlushAttr       inofs.Attr
+	hasMaxFlushAttr    bool
 	unknownFlushRevGen uint64
 	flushed            bool
 
@@ -120,6 +122,7 @@ type inodeBuf struct {
 	hasBaseRevision        bool
 	baseSize               int64
 	hasBaseSize            bool
+	baseRevUntrusted       bool
 	baseRevErr             error
 	stageOpID              string
 	inFlightOpID           string
@@ -153,10 +156,12 @@ func (b *inodeBuf) hasDirtyData() bool {
 	return !b.intervals.isEmpty() || !b.inFlight.isEmpty()
 }
 
-func (b *inodeBuf) recordFlushCommittedRevLocked(rev int64, hasRev, hadContentCommit bool) {
-	if hasRev && rev > 0 {
-		if rev > b.maxFlushRev {
-			b.maxFlushRev = rev
+func (b *inodeBuf) recordFlushCommittedAttrLocked(attr inofs.Attr, hasAttr, hadContentCommit bool) {
+	if hasAttr && attr.Revision > 0 {
+		if attr.Revision > b.maxFlushRev {
+			b.maxFlushRev = attr.Revision
+			b.maxFlushAttr = attr
+			b.hasMaxFlushAttr = true
 		}
 		return
 	}
@@ -884,6 +889,15 @@ func isNonMutatingCreateErr(err error) bool {
 		errors.Is(err, inofs.ErrReadOnly)
 }
 
+const defaultFenceLookupTimeout = 5 * time.Second
+
+func (w *FS) fenceLookupTimeout() time.Duration {
+	if d := w.cfg.commitWaitTimeout(); d > 0 {
+		return d
+	}
+	return defaultFenceLookupTimeout
+}
+
 func (w *FS) fenceAmbiguousCreateTruncateError(
 	ctx context.Context,
 	resParent uint64,
@@ -899,10 +913,27 @@ func (w *FS) fenceAmbiguousCreateTruncateError(
 		return
 	}
 
-	// Ambiguous failure (e.g. lost reply after server-side truncation): identify
-	// the target inode by (resParent, name) so we fence its content state without
-	// clearing unrelated inodes' WAL base revisions.
-	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.cfg.commitWaitTimeout())
+	// On a shared mount, a peer can rename or replace (resParent, name) before a
+	// follow-up Lookup runs, making post-failure path lookup unreliable. Fail
+	// closed across all dirty inodes so neither the truncated inode nor a moved
+	// or replaced inode can install a stale flush reply or adopt an unattributed
+	// remote revision.
+	if !w.cfg.Exclusive {
+		w.mu.Lock()
+		w.endDirectMutLocked(0, mutTok, nil)
+		w.recordInodeFlushCommitLocked(0)
+		w.recordContentMutLocked(0)
+		for _, buf := range w.inodes {
+			invalidateBufBaseAttrLocked(buf)
+		}
+		w.mu.Unlock()
+		return
+	}
+
+	// Exclusive mount: acquireNSKeys(resParent, name) serializes local namespace
+	// mutations and no peers exist, so a bounded Lookup reliably identifies the
+	// target inode without disturbing unrelated dirty inodes.
+	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.fenceLookupTimeout())
 	targetAttr, lerr := w.Inner.Lookup(lookupCtx, resParent, name)
 	cancel()
 
@@ -913,13 +944,13 @@ func (w *FS) fenceAmbiguousCreateTruncateError(
 	case lerr == nil && targetAttr.Ino > inofs.RootIno:
 		w.recordContentMutLocked(targetAttr.Ino)
 		if buf := w.inodes[targetAttr.Ino]; buf != nil {
-			clearBufBaseAttrLocked(buf)
+			invalidateBufBaseAttrLocked(buf)
 		}
 	case lerr != nil && !errors.Is(lerr, inofs.ErrNotFound):
 		// Double-fault fallback: neither Create nor Lookup identified the target.
 		w.recordContentMutLocked(0)
 		for _, buf := range w.inodes {
-			clearBufBaseAttrLocked(buf)
+			invalidateBufBaseAttrLocked(buf)
 		}
 	}
 	w.mu.Unlock()
@@ -1259,7 +1290,7 @@ func (w *FS) captureBaseRevisionIfClean(ctx context.Context, ino uint64) (int64,
 	buf := w.inodes[resolved]
 	snapSeq := w.flushDoneSeq
 	fillSnap := w.snapshotOpenAttrFillLocked(resolved)
-	needFetch := !isTemp && !IsTempIno(resolved) && (buf == nil || !buf.hasBaseRevision)
+	needFetch := !isTemp && !IsTempIno(resolved) && (buf == nil || (!buf.hasBaseRevision && !buf.baseRevUntrusted && buf.baseRevErr == nil))
 	if needFetch {
 		if a, ok := w.canReadOpenAttrLocked(resolved); ok && a.Revision > 0 {
 			w.mu.Unlock()
@@ -1307,8 +1338,13 @@ func (w *FS) refreshBaseRevLocked(
 		if isTemp || IsTempIno(resolved) {
 			return resolved, baseRev, baseSize, hasBaseRev, nil
 		}
-		if buf := w.inodes[resolved]; buf != nil && buf.hasBaseRevision {
-			return resolved, buf.baseRevision, buf.baseSize, true, nil
+		if buf := w.inodes[resolved]; buf != nil {
+			if buf.hasBaseRevision {
+				return resolved, buf.baseRevision, buf.baseSize, true, nil
+			}
+			if buf.baseRevUntrusted || buf.baseRevErr != nil {
+				return resolved, 0, 0, false, nil
+			}
 		}
 		if hasBaseRev && w.flushDoneSeq == snapSeq {
 			return resolved, baseRev, baseSize, true, nil
@@ -1323,8 +1359,13 @@ func (w *FS) refreshBaseRevLocked(
 		attr, err := w.Inner.GetAttr(ctx, target)
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
-		if buf := w.inodes[resolved]; buf != nil && buf.hasBaseRevision {
-			return resolved, buf.baseRevision, buf.baseSize, true, nil
+		if buf := w.inodes[resolved]; buf != nil {
+			if buf.hasBaseRevision {
+				return resolved, buf.baseRevision, buf.baseSize, true, nil
+			}
+			if buf.baseRevUntrusted || buf.baseRevErr != nil {
+				return resolved, 0, 0, false, nil
+			}
 		}
 		if err != nil {
 			return resolved, 0, 0, false, err
@@ -1344,11 +1385,33 @@ func (w *FS) refreshBaseRevLocked(
 	}
 }
 
+// clearBufBaseAttrLocked resets buf's WAL base metadata right before an
+// immediately following trusted capture (e.g. Open(O_TRUNC) after wiping
+// buffered intervals).
 func clearBufBaseAttrLocked(buf *inodeBuf) {
 	buf.hasBaseRevision = false
 	buf.baseRevision = 0
 	buf.hasBaseSize = false
 	buf.baseSize = 0
+	buf.baseRevUntrusted = false
+	buf.baseRevErr = nil
+	if buf.stagedOnDisk {
+		buf.stagedDirtyGen = 0
+	}
+}
+
+// invalidateBufBaseAttrLocked clears buf's WAL base revision and marks its
+// provenance untrusted so subsequent writes and WAL staging fail closed instead
+// of adopting an unattributed backend revision (which could belong to a peer
+// edit). Trusted provenance is restored only when a later non-stale local
+// commit succeeds, Open(O_TRUNC) wipes and re-stats buf, or buf flushes
+// completely and is retired.
+func invalidateBufBaseAttrLocked(buf *inodeBuf) {
+	buf.hasBaseRevision = false
+	buf.baseRevision = 0
+	buf.hasBaseSize = false
+	buf.baseSize = 0
+	buf.baseRevUntrusted = true
 	buf.baseRevErr = nil
 	if buf.stagedOnDisk {
 		buf.stagedDirtyGen = 0
@@ -1366,32 +1429,35 @@ func clearBufBaseAttrLocked(buf *inodeBuf) {
 //     follow-up GetAttr already observed this flush's committed revision (==).
 //     Preserve buf.baseRevision so any subsequent peer edit is still detected
 //     during WAL crash recovery.
-//   - committedAttr.Revision > buf.baseRevision (with no other direct content
-//     mutation currently in flight on realIno) proves this commit landed AFTER
-//     buf.baseRevision on the backend, so advancing buf.baseRevision to this
-//     commit's revision keeps single-client recovery consistent while still
-//     fencing against any later peer edit.
-//   - Otherwise (missing revision, unverified buf base, or an active direct
-//     content mutation on realIno), clear buf's base revision so the next WAL
-//     sync refreshes from the backend.
+//   - committedAttr.Revision > buf.baseRevision (outside startup Recover) proves
+//     this commit landed AFTER buf.baseRevision on the backend, so advancing
+//     buf.baseRevision to this commit's own revision preserves trusted WAL
+//     provenance across overlapping no-op direct ops (such as EOF CopyFileRange
+//     or no-op Fallocate) while still fencing against any later peer edit. If
+//     an overlapping direct content mutation actually mutates the inode or fails
+//     ambiguously, its completion path calls invalidateBufBaseAttrLocked(buf) to
+//     fail closed.
+//   - Otherwise (missing revision, unverified/invalidated buf base, or startup
+//     Recover in flight), invalidate buf's base revision so WAL staging fails
+//     closed rather than adopting an unattributed remote revision.
 //
-// Returns true when buf's base revision/size state was updated or cleared.
-func (w *FS) reconcileStaleFlushBaseAttrLocked(realIno uint64, buf *inodeBuf, committedAttr inofs.Attr, hasCommittedAttr bool) bool {
+// Returns true when buf's base revision/size state was updated or invalidated.
+func (w *FS) reconcileStaleFlushBaseAttrLocked(buf *inodeBuf, committedAttr inofs.Attr, hasCommittedAttr bool) bool {
 	if buf.hasBaseRevision && buf.baseRevision > 0 && hasCommittedAttr && committedAttr.Revision > 0 {
 		if committedAttr.Revision <= buf.baseRevision {
 			return false
 		}
-		if committedAttr.Revision > buf.baseRevision && !w.hasActiveContentMutLocked(realIno) {
+		if committedAttr.Revision > buf.baseRevision && w.inFlightRecoverMut == 0 {
 			updateBufCommittedAttrLocked(buf, committedAttr)
 			return true
 		}
 	}
-	clearBufBaseAttrLocked(buf)
+	invalidateBufBaseAttrLocked(buf)
 	return true
 }
 
 func (w *FS) setBufBaseRevisionLocked(buf *inodeBuf, rev, size int64, hasRev bool) {
-	if !hasRev || rev <= 0 || buf.hasBaseRevision {
+	if !hasRev || rev <= 0 || buf.hasBaseRevision || buf.baseRevUntrusted || buf.baseRevErr != nil {
 		return
 	}
 	buf.baseRevision = rev
@@ -1412,6 +1478,7 @@ func updateBufBaseRevisionLocked(buf *inodeBuf, attr inofs.Attr) {
 	buf.hasBaseRevision = true
 	buf.baseSize = attr.Size
 	buf.hasBaseSize = attr.Size >= 0
+	buf.baseRevUntrusted = false
 	buf.baseRevErr = nil
 }
 
@@ -2450,7 +2517,7 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			w.endDirectMutLocked(resolved, mutTok, nil)
 			w.endContentMutLocked(resolved, contentTok)
 			if buf := w.inodes[resolved]; buf != nil {
-				clearBufBaseAttrLocked(buf)
+				invalidateBufBaseAttrLocked(buf)
 			}
 			w.recordInodeFlushCommitLocked(resolved)
 			w.mu.Unlock()
@@ -2461,9 +2528,9 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		contentClean := w.endContentMutLocked(resolved, contentTok)
 		if buf := w.inodes[resolved]; buf != nil {
 			if contentClean && attr.Revision > 0 {
-				updateBufBaseRevisionLocked(buf, attr)
-			} else if !contentClean {
-				w.reconcileStaleFlushBaseAttrLocked(resolved, buf, attr, attr.Revision > 0)
+				updateBufCommittedAttrLocked(buf, attr)
+			} else {
+				w.reconcileStaleFlushBaseAttrLocked(buf, attr, attr.Revision > 0)
 			}
 		}
 		w.recordInodeFlushCommitLocked(resolved)
@@ -2472,7 +2539,7 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			w.recordContentMutLocked(attr.Ino)
 			w.deleteOpenAttrLocked(attr.Ino)
 			if buf := w.inodes[attr.Ino]; buf != nil {
-				clearBufBaseAttrLocked(buf)
+				invalidateBufBaseAttrLocked(buf)
 			}
 			w.recordInodeFlushCommitLocked(attr.Ino)
 		}
@@ -2729,7 +2796,7 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 					if contentClean && attr.Revision > 0 {
 						updateBufCommittedAttrLocked(buf, attr)
 					} else {
-						w.reconcileStaleFlushBaseAttrLocked(realIno, buf, attr, attr.Revision > 0)
+						w.reconcileStaleFlushBaseAttrLocked(buf, attr, attr.Revision > 0)
 					}
 				}
 				w.recordInodeFlushCommitLocked(realIno)
@@ -2748,7 +2815,7 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 						if contentClean && attr.Revision > 0 {
 							updateBufCommittedAttrLocked(buf, attr)
 						} else {
-							clearBufBaseAttrLocked(buf)
+							invalidateBufBaseAttrLocked(buf)
 						}
 					}
 				}
@@ -2937,7 +3004,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			w.endDirectMutLocked(resolved, mutTok, nil)
 			w.endContentMutLocked(resolved, contentTok)
 			if buf := w.inodes[resolved]; buf != nil {
-				clearBufBaseAttrLocked(buf)
+				invalidateBufBaseAttrLocked(buf)
 			}
 			w.recordInodeFlushCommitLocked(resolved)
 			w.mu.Unlock()
@@ -2993,22 +3060,33 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 				truncAttr.Ino == resolved &&
 				!w.inodeFlushedSinceLocked(resolved, fillSnap.flushGen) &&
 				!w.directMutIntervenedLocked(resolved, directMutSnap{gen: fillSnap.directGen, active: fillSnap.activeMut})
-			if buf, ok := w.inodes[resolved]; ok {
-				flushSuperseded := buf.unknownFlushRevGen != snapUnknownFlushRevGen ||
-					(buf.flushGen != snapBufFlushGen && buf.maxFlushRev > truncAttr.Revision)
-				revFresh := gerr == nil &&
-					truncAttr.Ino == resolved &&
-					buf == truncBuf &&
-					!flushSuperseded &&
-					!w.contentMutIntervenedLocked(resolved, buf, revContentSnap)
-				if revFresh && truncAttr.Revision > 0 {
-					updateBufBaseRevisionLocked(buf, truncAttr)
-					buf.stageOpID = newStageOpID()
-					if buf.stagedOnDisk {
-						buf.stagedDirtyGen = 0
+			if buf, ok := w.inodes[resolved]; ok && buf == truncBuf {
+				contentIntervened := w.contentMutIntervenedLocked(resolved, buf, revContentSnap)
+				unknownFlush := buf.unknownFlushRevGen != snapUnknownFlushRevGen
+				flushNewer := buf.flushGen != snapBufFlushGen && buf.maxFlushRev > truncAttr.Revision
+				if gerr != nil {
+					if !contentIntervened || !buf.hasBaseRevision {
+						invalidateBufBaseAttrLocked(buf)
+						buf.baseRevErr = gerr
 					}
-				} else if gerr != nil {
-					buf.baseRevErr = gerr
+				} else if truncAttr.Ino == resolved && !contentIntervened && !unknownFlush {
+					if flushNewer && buf.hasMaxFlushAttr && buf.maxFlushAttr.Revision > truncAttr.Revision {
+						updateBufBaseRevisionLocked(buf, buf.maxFlushAttr)
+						buf.stageOpID = newStageOpID()
+						if buf.stagedOnDisk {
+							buf.stagedDirtyGen = 0
+						}
+					} else if !flushNewer && truncAttr.Revision > 0 {
+						updateBufBaseRevisionLocked(buf, truncAttr)
+						buf.stageOpID = newStageOpID()
+						if buf.stagedOnDisk {
+							buf.stagedDirtyGen = 0
+						}
+					} else {
+						invalidateBufBaseAttrLocked(buf)
+					}
+				} else if !buf.hasBaseRevision {
+					invalidateBufBaseAttrLocked(buf)
 				}
 			}
 			if attrFresh {
@@ -3862,7 +3940,7 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		} else {
 			w.endContentMutLocked(resolved, contentTok)
 			if buf := w.inodes[resolved]; buf != nil {
-				clearBufBaseAttrLocked(buf)
+				invalidateBufBaseAttrLocked(buf)
 			}
 			w.recordInodeFlushCommitLocked(resolved)
 		}
@@ -3918,7 +3996,7 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		} else {
 			w.endContentMutLocked(resolved, contentTok)
 			if buf := w.inodes[resolved]; buf != nil {
-				clearBufBaseAttrLocked(buf)
+				invalidateBufBaseAttrLocked(buf)
 			}
 			w.recordInodeFlushCommitLocked(resolved)
 		}
@@ -3966,7 +4044,7 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 	} else {
 		w.endContentMutLocked(resolved, contentTok)
 		if buf := w.inodes[resolved]; buf != nil {
-			clearBufBaseAttrLocked(buf)
+			invalidateBufBaseAttrLocked(buf)
 		}
 		w.recordInodeFlushCommitLocked(resolved)
 	}
@@ -4179,25 +4257,6 @@ func (w *FS) persistStageWithStageMuLocked(
 				w.mu.Unlock()
 				return false, doneCh, nil
 			}
-		}
-		if !isTemp && w.needsBaseRevision() && (!buf.hasBaseRevision || buf.baseRevision <= 0) && buf.baseRevErr == nil {
-			var revErr error
-			var baseRev, baseSize int64
-			var hasBaseRev bool
-			resolved, baseRev, baseSize, hasBaseRev, revErr = w.refreshBaseRevLocked(ctx, ino, 0, 0, false, 0)
-			if revErr != nil {
-				w.mu.Unlock()
-				return true, nil, revErr
-			}
-			if w.unlinkedInos[resolved] {
-				w.mu.Unlock()
-				return true, nil, nil
-			}
-			if w.inodes[resolved] != buf {
-				w.mu.Unlock()
-				return false, nil, nil
-			}
-			w.setBufBaseRevisionLocked(buf, baseRev, baseSize, hasBaseRev)
 		}
 		forceRewrite = false
 

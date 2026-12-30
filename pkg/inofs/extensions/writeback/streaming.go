@@ -371,7 +371,7 @@ func (w *FS) streamFlushBatch(
 				buf.restoreInFlightTruncateLocked(false)
 				buf.unknownFlushRevGen++
 				if w.contentMutIntervenedLocked(realIno, buf, truncContentSnap) {
-					clearBufBaseAttrLocked(buf)
+					invalidateBufBaseAttrLocked(buf)
 				}
 			}
 			w.mu.Unlock()
@@ -395,7 +395,7 @@ func (w *FS) streamFlushBatch(
 			buf.inFlightPendingSize = 0
 		}
 		buf.flushGen++
-		buf.recordFlushCommittedRevLocked(tAttr.Revision, tAttr.Revision > 0, true)
+		buf.recordFlushCommittedAttrLocked(tAttr, tAttr.Revision > 0, true)
 		w.flushDoneSeq++
 		w.recordInodeFlushCommitLocked(realIno)
 		var (
@@ -404,7 +404,7 @@ func (w *FS) streamFlushBatch(
 		)
 		baseChanged := false
 		if staleTruncContentReply {
-			baseChanged = w.reconcileStaleFlushBaseAttrLocked(realIno, buf, tAttr, tAttr.Revision > 0)
+			baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, tAttr, tAttr.Revision > 0)
 		} else {
 			updateBufCommittedAttrLocked(buf, tAttr)
 			baseChanged = tAttr.Revision > 0
@@ -591,7 +591,7 @@ func (w *FS) streamFlushBatch(
 		buf.intervalGen++
 		buf.unknownFlushRevGen++
 		if staleContentReply {
-			clearBufBaseAttrLocked(buf)
+			invalidateBufBaseAttrLocked(buf)
 		} else if hasCommittedAttr {
 			updateBufCommittedAttrLocked(buf, committedAttr)
 		}
@@ -635,7 +635,7 @@ func (w *FS) streamFlushBatch(
 	buf.streamFailCount = 0
 	buf.streamBackoffUntil = time.Time{}
 	buf.flushGen++
-	buf.recordFlushCommittedRevLocked(committedAttr.Revision, hasCommittedAttr, true)
+	buf.recordFlushCommittedAttrLocked(committedAttr, hasCommittedAttr, true)
 	w.flushDoneSeq++
 	w.recordInodeFlushCommitLocked(realIno)
 	buf.streamReady = w.hasStreamableChunkLocked(buf)
@@ -658,7 +658,7 @@ func (w *FS) streamFlushBatch(
 	} else {
 		baseChanged := false
 		if staleContentReply {
-			baseChanged = w.reconcileStaleFlushBaseAttrLocked(realIno, buf, committedAttr, hasCommittedAttr)
+			baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, committedAttr, hasCommittedAttr)
 		} else if hasCommittedAttr {
 			updateBufCommittedAttrLocked(buf, committedAttr)
 			baseChanged = true

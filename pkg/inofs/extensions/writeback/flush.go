@@ -682,7 +682,7 @@ func (w *FS) commitTempBatch(
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
 				if staleContentReply {
-					w.reconcileStaleFlushBaseAttrLocked(realIno, buf, attr, attr.Revision > 0)
+					w.reconcileStaleFlushBaseAttrLocked(buf, attr, attr.Revision > 0)
 				} else {
 					updateBufCommittedAttrLocked(buf, attr)
 				}
@@ -1125,7 +1125,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			buf.inFlight.clear()
 			buf.clearInFlightMetaLocked()
 			buf.flushGen++
-			buf.recordFlushCommittedRevLocked(contentCommittedAttr.Revision, hasContentCommittedAttr, anyContentCommit)
+			buf.recordFlushCommittedAttrLocked(contentCommittedAttr, hasContentCommittedAttr, anyContentCommit)
 			w.recordInodeFlushCommitLocked(realIno)
 		} else {
 			buf.restoreInFlightTruncateLocked(remoteTruncateApplied)
@@ -1142,10 +1142,10 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		if staleContentReply {
 			if remoteDataCommitted {
 				if hasContentCommittedAttr || anyContentCommit {
-					baseChanged = w.reconcileStaleFlushBaseAttrLocked(realIno, buf, contentCommittedAttr, hasContentCommittedAttr)
+					baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, contentCommittedAttr, hasContentCommittedAttr)
 				}
 			} else {
-				clearBufBaseAttrLocked(buf)
+				invalidateBufBaseAttrLocked(buf)
 				baseChanged = true
 			}
 		} else if hasContentCommittedAttr {
@@ -1195,7 +1195,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	buf.streamBackoffUntil = time.Time{}
 	buf.streamReady = w.hasStreamableChunkLocked(buf)
 	buf.flushGen++
-	buf.recordFlushCommittedRevLocked(contentCommittedAttr.Revision, hasContentCommittedAttr, anyContentCommit)
+	buf.recordFlushCommittedAttrLocked(contentCommittedAttr, hasContentCommittedAttr, anyContentCommit)
 	w.flushDoneSeq++
 	w.recordInodeFlushCommitLocked(realIno)
 	if !buf.hasPendingFlush() {
@@ -1221,7 +1221,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		baseChanged := false
 		if staleContentReply {
 			if hasContentCommittedAttr || anyContentCommit {
-				baseChanged = w.reconcileStaleFlushBaseAttrLocked(realIno, buf, contentCommittedAttr, hasContentCommittedAttr)
+				baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, contentCommittedAttr, hasContentCommittedAttr)
 			}
 		} else if hasContentCommittedAttr {
 			updateBufCommittedAttrLocked(buf, contentCommittedAttr)

@@ -236,10 +236,7 @@ func (w *FS) CopyFileRange(
 		}
 	}
 	sameInode := resSrc == resDst
-	w.mu.Unlock()
-
 	if srcClean && dstClean {
-		w.mu.Lock()
 		mutTok := w.beginDirectMutLocked(resDst)
 		contentTok := w.beginContentMutLocked(resDst)
 		w.mu.Unlock()
@@ -249,7 +246,7 @@ func (w *FS) CopyFileRange(
 		if n > 0 || err != nil {
 			w.endContentMutLocked(resDst, contentTok)
 			if buf := w.inodes[resDst]; buf != nil {
-				clearBufBaseAttrLocked(buf)
+				invalidateBufBaseAttrLocked(buf)
 			}
 			w.recordInodeFlushCommitLocked(resDst)
 		} else {
@@ -258,6 +255,7 @@ func (w *FS) CopyFileRange(
 		w.mu.Unlock()
 		return n, err
 	}
+	w.mu.Unlock()
 
 	if w.cfg.StreamingChunkBytes > 0 && effectiveLen >= w.cfg.StreamingChunkBytes {
 		if err := w.flushInodeWithTimeout(ctx, srcIno, w.cfg.commitWaitTimeout()); err != nil {
@@ -280,7 +278,7 @@ func (w *FS) CopyFileRange(
 		if n > 0 || err != nil {
 			w.endContentMutLocked(resDst, contentTok)
 			if buf := w.inodes[resDst]; buf != nil {
-				clearBufBaseAttrLocked(buf)
+				invalidateBufBaseAttrLocked(buf)
 			}
 			w.recordInodeFlushCommitLocked(resDst)
 		} else {
