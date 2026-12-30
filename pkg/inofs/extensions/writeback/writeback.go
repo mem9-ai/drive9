@@ -103,11 +103,13 @@ type inodeBuf struct {
 	pendingSize    int64
 	meta           *dirtyMeta
 	metaGen        uint64
-	dirtyGen       uint64
-	intervalGen    uint64
-	flushGen       uint64
-	contentMutGen  uint64
-	flushed        bool
+	dirtyGen           uint64
+	intervalGen        uint64
+	flushGen           uint64
+	contentMutGen      uint64
+	maxFlushRev        int64
+	unknownFlushRevGen uint64
+	flushed            bool
 
 	stagedOnDisk           bool
 	stagedSynced           bool
@@ -149,6 +151,18 @@ type inodeBuf struct {
 
 func (b *inodeBuf) hasDirtyData() bool {
 	return !b.intervals.isEmpty() || !b.inFlight.isEmpty()
+}
+
+func (b *inodeBuf) recordFlushCommittedRevLocked(rev int64, hasRev, hadContentCommit bool) {
+	if hasRev && rev > 0 {
+		if rev > b.maxFlushRev {
+			b.maxFlushRev = rev
+		}
+		return
+	}
+	if hadContentCommit {
+		b.unknownFlushRevGen++
+	}
 }
 
 // recordDataModTimeLocked updates lastModTime for a data mutation (WriteAt,
@@ -1249,6 +1263,39 @@ func clearBufBaseAttrLocked(buf *inodeBuf) {
 	}
 }
 
+// reconcileStaleFlushBaseAttrLocked reconciles buf's WAL base revision when a
+// remote content commit finishes after an intervening content mutation on the
+// same inode (staleContentReply == true).
+//
+// Because backend revisions increase strictly monotonically per content commit:
+//   - committedAttr.Revision < buf.baseRevision proves the intervening local
+//     content mutation (e.g. Open(O_TRUNC)) committed LATER on the backend, so
+//     buf.baseRevision is still valid and must be preserved to detect any
+//     subsequent peer edit during WAL crash recovery.
+//   - committedAttr.Revision > buf.baseRevision (with no other direct content
+//     mutation currently in flight on realIno) proves this commit landed AFTER
+//     buf.baseRevision on the backend, so advancing buf.baseRevision to this
+//     commit's revision keeps single-client recovery consistent while still
+//     fencing against any later peer edit.
+//   - Otherwise (missing/equal revision, unverified buf base, or an active
+//     direct content mutation on realIno), clear buf's base revision so the
+//     next WAL sync refreshes from the backend.
+//
+// Returns true when buf's base revision/size state was updated or cleared.
+func (w *FS) reconcileStaleFlushBaseAttrLocked(realIno uint64, buf *inodeBuf, committedAttr inofs.Attr, hasCommittedAttr bool) bool {
+	if buf.hasBaseRevision && buf.baseRevision > 0 && hasCommittedAttr && committedAttr.Revision > 0 {
+		if committedAttr.Revision < buf.baseRevision {
+			return false
+		}
+		if committedAttr.Revision > buf.baseRevision && !w.hasActiveContentMutLocked(realIno) {
+			updateBufCommittedAttrLocked(buf, committedAttr)
+			return true
+		}
+	}
+	clearBufBaseAttrLocked(buf)
+	return true
+}
+
 func (w *FS) setBufBaseRevisionLocked(buf *inodeBuf, rev, size int64, hasRev bool) {
 	if !hasRev || rev <= 0 || buf.hasBaseRevision {
 		return
@@ -2322,7 +2369,7 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 			if contentClean && attr.Revision > 0 {
 				updateBufBaseRevisionLocked(buf, attr)
 			} else if !contentClean {
-				clearBufBaseAttrLocked(buf)
+				w.reconcileStaleFlushBaseAttrLocked(resolved, buf, attr, attr.Revision > 0)
 			}
 		}
 		w.recordInodeFlushCommitLocked(resolved)
@@ -2591,7 +2638,7 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 					if contentClean && attr.Revision > 0 {
 						updateBufCommittedAttrLocked(buf, attr)
 					} else {
-						clearBufBaseAttrLocked(buf)
+						w.reconcileStaleFlushBaseAttrLocked(realIno, buf, attr, attr.Revision > 0)
 					}
 				}
 				w.recordInodeFlushCommitLocked(realIno)
@@ -2808,11 +2855,12 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 	}
 	if isTrunc {
 		var (
-			hadBuf          bool
-			truncBuf        *inodeBuf
-			snapBufFlushGen uint64
-			fillSnap        openAttrFillSnap
-			revContentSnap  contentMutSnap
+			hadBuf                 bool
+			truncBuf               *inodeBuf
+			snapBufFlushGen        uint64
+			snapUnknownFlushRevGen uint64
+			fillSnap               openAttrFillSnap
+			revContentSnap         contentMutSnap
 		)
 		w.mu.Lock()
 		if buf, ok := w.inodes[resolved]; ok {
@@ -2843,6 +2891,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		fillSnap = w.snapshotOpenAttrFillLocked(resolved)
 		if truncBuf != nil {
 			snapBufFlushGen = truncBuf.flushGen
+			snapUnknownFlushRevGen = truncBuf.unknownFlushRevGen
 			revContentSnap = w.snapshotContentMutLocked(resolved, truncBuf)
 		}
 		w.mu.Unlock()
@@ -2854,10 +2903,12 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 				!w.inodeFlushedSinceLocked(resolved, fillSnap.flushGen) &&
 				!w.directMutIntervenedLocked(resolved, directMutSnap{gen: fillSnap.directGen, active: fillSnap.activeMut})
 			if buf, ok := w.inodes[resolved]; ok {
+				flushSuperseded := buf.unknownFlushRevGen != snapUnknownFlushRevGen ||
+					(buf.flushGen != snapBufFlushGen && buf.maxFlushRev >= truncAttr.Revision)
 				revFresh := gerr == nil &&
 					truncAttr.Ino == resolved &&
 					buf == truncBuf &&
-					buf.flushGen == snapBufFlushGen &&
+					!flushSuperseded &&
 					!w.contentMutIntervenedLocked(resolved, buf, revContentSnap)
 				if revFresh && truncAttr.Revision > 0 {
 					updateBufBaseRevisionLocked(buf, truncAttr)

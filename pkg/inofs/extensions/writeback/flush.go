@@ -682,7 +682,7 @@ func (w *FS) commitTempBatch(
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
 				if staleContentReply {
-					clearBufBaseAttrLocked(buf)
+					w.reconcileStaleFlushBaseAttrLocked(realIno, buf, attr, attr.Revision > 0)
 				} else {
 					updateBufCommittedAttrLocked(buf, attr)
 				}
@@ -984,15 +984,18 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	w.cfg.Perf.RecordCommitEnqueue()
 
 	var (
-		err                   error
-		committedAttr         inofs.Attr
-		hasCommittedAttr      bool
-		anyRemoteCommit       bool
-		remoteTruncateApplied bool
-		remoteDataCommitted   bool
-		writeSegsCommitted    bool
-		lastWriteAttr         inofs.Attr
-		lastWriteMtimeSent    *time.Time
+		err                     error
+		committedAttr           inofs.Attr
+		hasCommittedAttr        bool
+		contentCommittedAttr    inofs.Attr
+		hasContentCommittedAttr bool
+		anyRemoteCommit         bool
+		anyContentCommit        bool
+		remoteTruncateApplied   bool
+		remoteDataCommitted     bool
+		writeSegsCommitted      bool
+		lastWriteAttr           inofs.Attr
+		lastWriteMtimeSent      *time.Time
 	)
 	if hasTruncate && truncateFloor < finalSize && !spanRefsCoverRange(refs, truncateFloor, finalSize) {
 		floor := truncateFloor
@@ -1001,8 +1004,11 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		if serr == nil {
 			remoteTruncateApplied = true
 			anyRemoteCommit = true
+			anyContentCommit = true
 			hasCommittedAttr = true
 			committedAttr = tAttr
+			hasContentCommittedAttr = true
+			contentCommittedAttr = tAttr
 		}
 	}
 
@@ -1024,8 +1030,11 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 						remoteTruncateApplied = true
 					}
 					anyRemoteCommit = true
+					anyContentCommit = true
 					hasCommittedAttr = true
 					committedAttr = wAttr
+					hasContentCommittedAttr = true
+					contentCommittedAttr = wAttr
 					writeSegsCommitted = true
 					lastWriteAttr = wAttr
 					lastWriteMtimeSent = targetMtime
@@ -1046,8 +1055,11 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 				wAttr, werr := inofs.ForwardWriteSegments(writeCtx, w.Inner, realIno, segs, exp)
 				if werr == nil {
 					anyRemoteCommit = true
+					anyContentCommit = true
 					hasCommittedAttr = true
 					committedAttr = wAttr
+					hasContentCommittedAttr = true
+					contentCommittedAttr = wAttr
 					if final {
 						writeSegsCommitted = true
 						lastWriteAttr = wAttr
@@ -1113,25 +1125,36 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			buf.inFlight.clear()
 			buf.clearInFlightMetaLocked()
 			buf.flushGen++
+			buf.recordFlushCommittedRevLocked(contentCommittedAttr.Revision, hasContentCommittedAttr, anyContentCommit)
 			w.recordInodeFlushCommitLocked(realIno)
 		} else {
 			buf.restoreInFlightTruncateLocked(remoteTruncateApplied)
 			buf.clearInFlightMetaLocked()
 			buf.intervals.restoreUnder(&buf.inFlight)
+			buf.unknownFlushRevGen++
 			// Advance flushCommitGen even when no commit reply was observed: an
 			// ambiguous RPC error (e.g. lost reply after remote commit) may have
 			// mutated server state, so overlapping metadata reads must retry.
 			w.recordInodeFlushCommitLocked(realIno)
 		}
 		buf.intervalGen++
+		baseChanged := false
 		if staleContentReply {
-			clearBufBaseAttrLocked(buf)
-		} else if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr)
+			if remoteDataCommitted {
+				if hasContentCommittedAttr || anyContentCommit {
+					baseChanged = w.reconcileStaleFlushBaseAttrLocked(realIno, buf, contentCommittedAttr, hasContentCommittedAttr)
+				}
+			} else {
+				clearBufBaseAttrLocked(buf)
+				baseChanged = true
+			}
+		} else if hasContentCommittedAttr {
+			updateBufCommittedAttrLocked(buf, contentCommittedAttr)
+			baseChanged = true
 		}
-		if committedAttr.Revision > 0 || staleContentReply {
+		if baseChanged || contentCommittedAttr.Revision > 0 {
 			buf.stageOpID = newStageOpID()
-			if buf.stagedOnDisk {
+			if buf.stagedOnDisk && baseChanged {
 				buf.stagedDirtyGen = 0
 			}
 		} else if anyRemoteCommit || errors.Is(err, inofs.ErrIdempotencyConflict) {
@@ -1172,6 +1195,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	buf.streamBackoffUntil = time.Time{}
 	buf.streamReady = w.hasStreamableChunkLocked(buf)
 	buf.flushGen++
+	buf.recordFlushCommittedRevLocked(contentCommittedAttr.Revision, hasContentCommittedAttr, anyContentCommit)
 	w.flushDoneSeq++
 	w.recordInodeFlushCommitLocked(realIno)
 	if !buf.hasPendingFlush() {
@@ -1194,19 +1218,25 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			w.gcOpenAttrLocked(realIno)
 		}
 	} else {
+		baseChanged := false
 		if staleContentReply {
-			clearBufBaseAttrLocked(buf)
-		} else if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr)
+			if hasContentCommittedAttr || anyContentCommit {
+				baseChanged = w.reconcileStaleFlushBaseAttrLocked(realIno, buf, contentCommittedAttr, hasContentCommittedAttr)
+			}
+		} else if hasContentCommittedAttr {
+			updateBufCommittedAttrLocked(buf, contentCommittedAttr)
+			baseChanged = true
 		}
 		if !staleAttrReply && hasCommittedAttr && committedAttr.Kind == inofs.KindRegular {
 			w.setOpenAttrLocked(realIno, committedAttr)
 		} else if staleAttrReply || anyRemoteCommit || hasCommittedAttr {
 			w.deleteOpenAttrLocked(realIno)
 		}
-		buf.stageOpID = newStageOpID()
-		if buf.stagedOnDisk {
-			buf.stagedDirtyGen = 0
+		if baseChanged || hasContentCommittedAttr || anyRemoteCommit {
+			buf.stageOpID = newStageOpID()
+			if buf.stagedOnDisk && (baseChanged || !staleContentReply) {
+				buf.stagedDirtyGen = 0
+			}
 		}
 		w.syncBufAccountingLocked(buf)
 	}
