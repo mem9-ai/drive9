@@ -46,9 +46,10 @@ drive9 umount --require-drain ./work
 ## Multi-mount sync
 
 Pass **`--exclusive=false` on every FUSE mount**, including the reviewer's.
-FUSE defaults to single-writer mode on `main`. Older builds may default to
-shared mode. WebDAV (the default on macOS and Windows) rejects the
-`--exclusive` flag even when set to `false`.
+[PR #1232](https://github.com/mem9-ai/drive9/pull/1232) changed the FUSE
+default from shared to single-writer mode. The explicit flag works with
+both defaults. WebDAV (the default on macOS and Windows) rejects
+`--exclusive` even when set to `false`.
 
 Use two FUSE-capable sandboxes and the file from [Single mount](#single-mount).
 A test agent can write a result while a reviewer stays mounted.
@@ -182,10 +183,11 @@ Source files, test reports and build outputs in ordinary workspace paths
 persist in Drive9. Agents on other machines can read them directly.
 You do not need to pack the project before switching sandboxes.
 
-The built-in `coding-agent` profile keeps `node_modules` and `.venv` on
-the host. It also keeps `target` local when Git ignores it. Run
-`drive9 profile show coding-agent` to inspect the rules. To carry those
-local files to another sandbox, use the `portable` profile and `drive9 pack`.
+With the built-in `coding-agent` profile, FUSE keeps `node_modules` and
+`.venv` on the host. It also keeps `target` local when Git ignores it or
+Drive9 cannot find a Git repository. Save results that another agent needs
+in a shared path such as `reports/tests.json` outside those directories.
+Run `drive9 profile show coding-agent` to inspect the rules.
 
 ### Scoped Workspace Access
 
