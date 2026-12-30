@@ -1552,11 +1552,21 @@ func (b *Bridge) flushPendingLocked(ctx context.Context, ino meta.Ino) error {
 	return nil
 }
 
+func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path string) (client.CreateFileResult, error) {
+	var requested *uint32
+	if mode, ok := b.ModeOf(ino); ok && mode != 0o644 {
+		requested = &mode
+	}
+	return b.client().CreateFileWithModeCtx(ctx, path, client.ContentLayoutExtent, requested)
+}
+
 func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path string, size int64, snapTruncSeq uint64) error {
 	if !b.client().WarmCompletionIdentity(ctx) {
 		return fmt.Errorf("create %s: server does not advertise completion_identity_v1, so the landed object cannot be attributed to this descriptor", path)
 	}
-	rev, createdID, nativeExtent, err := b.client().CreateExtentFileCreatedCtx(ctx, path)
+	created, err := b.createEmptyExtent(ctx, ino, path)
+	rev, createdID := created.Revision, created.ResourceID
+	nativeExtent := created.ContentLayout == client.ContentLayoutExtent
 	if err != nil {
 		return err
 	}
@@ -1609,8 +1619,8 @@ func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path
 	delete(b.mtimes, ino)
 	b.mu.Unlock()
 	b.clearBufferedLength(ino, size)
-	if mode != 0 && mode != 0o644 {
-		_ = b.client().ChmodCtx(ctx, path, uint32(mode))
+	if mode != 0 && mode != 0o644 && (!nativeExtent || !created.ModeApplied(mode)) {
+		_ = b.client().ChmodCtx(ctx, path, mode)
 	}
 	return nil
 }
@@ -2806,7 +2816,9 @@ func (b *Bridge) flushFile(ctx context.Context, ino meta.Ino, finalize bool) err
 			return statErr
 		}
 		if statErr != nil && client.IsNotFound(statErr) {
-			rev, createdID, nativeExtent, err := b.client().CreateExtentFileCreatedCtx(ctx, path)
+			created, err := b.createEmptyExtent(ctx, ino, path)
+			rev, createdID := created.Revision, created.ResourceID
+			nativeExtent := created.ContentLayout == client.ContentLayoutExtent
 			if err != nil {
 				b.recordCommitErr(ino, err)
 				return err
@@ -2835,7 +2847,7 @@ func (b *Bridge) flushFile(ctx context.Context, ino meta.Ino, finalize bool) err
 				b.mu.Unlock()
 				b.recordLandedRevisionWithSize(ino, rev, 0)
 			}
-			if hasMode && mode != 0 && mode != 0o644 {
+			if hasMode && mode != 0 && mode != 0o644 && !created.ModeApplied(mode) {
 				_ = b.client().ChmodCtx(ctx, path, mode)
 			}
 		} else if wasFresh {
@@ -2934,7 +2946,9 @@ func (b *Bridge) MaterializeEmpty(ctx context.Context, ino meta.Ino) error {
 	if !b.client().WarmCompletionIdentity(ctx) {
 		return fmt.Errorf("materialize empty file %s: server does not advertise completion_identity_v1, so the created object cannot be attributed to this descriptor", path)
 	}
-	rev, createdID, nativeExtent, err := b.client().CreateExtentFileCreatedCtx(ctx, path)
+	created, err := b.createEmptyExtent(ctx, ino, path)
+	rev, createdID := created.Revision, created.ResourceID
+	nativeExtent := created.ContentLayout == client.ContentLayoutExtent
 	if err != nil {
 		return fmt.Errorf("materialize empty file %s: %w", path, err)
 	}
@@ -2957,7 +2971,7 @@ func (b *Bridge) MaterializeEmpty(ctx context.Context, ino meta.Ino) error {
 		}
 	}
 	b.mu.Unlock()
-	if hasMode && mode != 0 && mode != 0o644 {
+	if hasMode && mode != 0 && mode != 0o644 && !created.ModeApplied(mode) {
 		_ = b.client().ChmodCtx(ctx, path, mode)
 	}
 	return nil

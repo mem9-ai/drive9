@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,7 +64,8 @@ type fakeV2 struct {
 	afterComplete func(path string)
 	// createEcho makes the create response echo the created object's
 	// identity (as a server implementing the echo contract does).
-	createEcho bool
+	createEcho  bool
+	createModes map[string]uint32
 	// noIdentityCapability makes /v1/status withhold completion_identity_v1,
 	// like a server that predates the contract.
 	noIdentityCapability bool
@@ -346,11 +348,16 @@ func newFakeV2(t *testing.T) *fakeV2 {
 				f.ids[path] = fmt.Sprintf("res-%d", f.nextID)
 				createdID := f.ids[path]
 				echo := f.createEcho
+				resp := map[string]any{"revision": 1}
+				if f.createModes != nil && r.URL.Query().Has("mode") {
+					m, _ := strconv.ParseUint(r.URL.Query().Get("mode"), 10, 32)
+					f.createModes[path] = uint32(m)
+					resp["mode"] = m
+				}
 				if hook := f.afterCreate; hook != nil {
 					hook(path)
 				}
 				f.mu.Unlock()
-				resp := map[string]any{"revision": 1}
 				if echo {
 					resp["resource_id"] = createdID
 				}
@@ -4212,5 +4219,25 @@ func TestMaterializeEmptyAndSecondOpenUnderNonRootRemoteRoot(t *testing.T) {
 	copy(want, header)
 	if got := f.contentOf("/subroot/wal.db"); got != string(want) {
 		t.Fatalf("remote /subroot/wal.db = %q, want %q", got, string(want))
+	}
+}
+
+func TestEmptyExtentCreateAppliesPrivateMode(t *testing.T) {
+	f := newFakeV2(t)
+	f.createModes = make(map[string]uint32)
+	h := newTestHandler(t, f, 0)
+	res, err := h.Do(t.Context(), &fs.Op{Kind: fs.OpCreate, Path: "/tmp",
+		Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, Mode: 0o600, HasMode: true},
+		func(context.Context, *fs.Op) (fs.Result, error) { return fs.Result{}, syscall.ENOENT })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := res.Handle.Release(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.createModes["/tmp"] != 0o600 || len(f.chmods) != 0 {
+		t.Fatalf("created modes = %v, chmods = %v", f.createModes, f.chmods)
 	}
 }

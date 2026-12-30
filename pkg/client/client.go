@@ -912,29 +912,8 @@ func (c *Client) CreateFileCtx(ctx context.Context, path string) (int64, error) 
 // between, so binding its answer would let this descriptor write into a
 // stranger's file. Servers that predate the echo leave it empty.
 func (c *Client) CreateFileCreatedCtx(ctx context.Context, path string) (int64, string, error) {
-	req, err := c.newFSRequest(ctx, http.MethodPost, path, "?create=1", nil)
-	if err != nil {
-		return 0, "", err
-	}
-	resp, err := c.do(req)
-	if err != nil {
-		return 0, "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 300 {
-		return 0, "", readError(resp)
-	}
-	var result struct {
-		Revision   int64  `json:"revision"`
-		ResourceID string `json:"resource_id"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		if errors.Is(err, io.EOF) {
-			return 0, "", nil
-		}
-		return 0, "", fmt.Errorf("decode create file response: %w", err)
-	}
-	return result.Revision, result.ResourceID, nil
+	result, err := c.CreateFileWithModeCtx(ctx, path, ContentLayoutSingle, nil)
+	return result.Revision, result.ResourceID, err
 }
 
 // CreateExtentFileCreatedCtx creates an empty file requesting native extent
@@ -944,34 +923,54 @@ func (c *Client) CreateFileCreatedCtx(ctx context.Context, path string) (int64, 
 // falls back to `?create=1` with nativeExtent=false so the caller can track a
 // 0-byte placeholder and upgrade it on first write.
 func (c *Client) CreateExtentFileCreatedCtx(ctx context.Context, path string) (rev int64, resourceID string, nativeExtent bool, err error) {
-	req, err := c.newFSRequest(ctx, http.MethodPost, path, "?create=1&layout=extent", nil)
+	result, err := c.CreateFileWithModeCtx(ctx, path, ContentLayoutExtent, nil)
+	return result.Revision, result.ResourceID, result.ContentLayout == ContentLayoutExtent, err
+}
+
+// CreateFileResult describes the file created by this request. Older servers
+// may omit the identity, layout or applied mode.
+type CreateFileResult struct {
+	Revision      int64         `json:"revision"`
+	ResourceID    string        `json:"resource_id"`
+	ContentLayout ContentLayout `json:"content_layout"`
+	Mode          *uint32       `json:"mode"`
+}
+
+// ModeApplied reports whether the create response confirmed the requested permissions.
+func (r CreateFileResult) ModeApplied(mode uint32) bool {
+	return r.Mode != nil && *r.Mode == mode
+}
+
+// CreateFileWithModeCtx sets an optional initial mode, including explicit zero.
+// An extent request can fall back to a single-layout placeholder on old servers.
+func (c *Client) CreateFileWithModeCtx(ctx context.Context, path string, layout ContentLayout, mode *uint32) (CreateFileResult, error) {
+	query := "?create=1"
+	if layout == ContentLayoutExtent {
+		query += "&layout=extent"
+	}
+	if mode != nil {
+		query += "&mode=" + strconv.FormatUint(uint64(*mode), 10)
+	}
+	req, err := c.newFSRequest(ctx, http.MethodPost, path, query, nil)
 	if err != nil {
-		return 0, "", false, err
+		return CreateFileResult{}, err
 	}
 	resp, err := c.do(req)
 	if err != nil {
-		return 0, "", false, err
+		return CreateFileResult{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden {
-		rev, id, ferr := c.CreateFileCreatedCtx(ctx, path)
-		return rev, id, false, ferr
+	if layout == ContentLayoutExtent && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden) {
+		return c.CreateFileWithModeCtx(ctx, path, ContentLayoutSingle, mode)
 	}
 	if resp.StatusCode >= 300 {
-		return 0, "", false, readError(resp)
+		return CreateFileResult{}, readError(resp)
 	}
-	var result struct {
-		Revision      int64  `json:"revision"`
-		ResourceID    string `json:"resource_id"`
-		ContentLayout string `json:"content_layout"`
+	var result CreateFileResult
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil && !errors.Is(err, io.EOF) {
+		return CreateFileResult{}, fmt.Errorf("decode create file response: %w", err)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		if errors.Is(err, io.EOF) {
-			return 0, "", false, nil
-		}
-		return 0, "", false, fmt.Errorf("decode create extent file response: %w", err)
-	}
-	return result.Revision, result.ResourceID, ContentLayout(result.ContentLayout) == ContentLayoutExtent, nil
+	return result, nil
 }
 
 // Symlink creates a symbolic link at linkPath pointing to target.

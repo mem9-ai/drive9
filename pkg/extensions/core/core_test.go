@@ -717,3 +717,51 @@ func TestRootGetAttrFallsBackToListWhenStatForbidden(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateModeConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		mode         uint32
+		query, reply string
+		wantChmods   int
+	}{
+		{"native", 0o600, "create=1&mode=384", `{"revision":1,"mode":384}`, 0},
+		{"zero", 0, "create=1&mode=0", `{"revision":1,"mode":0}`, 0},
+		{"default", 0o644, "create=1", `{"revision":1}`, 0},
+		{"legacy", 0o4755, "create=1&mode=493", `{"revision":1}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var chmods, creates int
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/status":
+					_, _ = io.WriteString(w, `{}`)
+				case r.URL.RawQuery == tc.query:
+					creates++
+					_, _ = io.WriteString(w, tc.reply)
+				case r.URL.Query().Has("chmod"):
+					chmods++
+					var body struct {
+						Mode uint32 `json:"mode"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Mode != tc.mode&0o777 {
+						t.Errorf("chmod = %o, err = %v", body.Mode, err)
+					}
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					http.Error(w, "unexpected", 400)
+				}
+			}))
+			t.Cleanup(ts.Close)
+			c, err := New(client.New(ts.URL, ""), Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := dispatch(t, c, &fs.Op{Kind: fs.OpCreate, Path: "/tmp", Kernel: &gofuse.CreateIn{},
+				Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, Mode: tc.mode, HasMode: true})
+			if err != nil || res.Attr == nil || res.Attr.Mode != tc.mode || creates != 1 || chmods != tc.wantChmods {
+				t.Fatalf("create = %+v err=%v, creates=%d chmods=%d", res.Attr, err, creates, chmods)
+			}
+		})
+	}
+}

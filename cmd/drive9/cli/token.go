@@ -81,7 +81,8 @@ issue flags:
   --ttl <duration>    required positive duration, e.g. 1h, 24h
   --allow <prefix:ops>
                        repeatable; terms are pseudoroot or comma-separated
-                       read,list,search,write,delete operations
+                       read,list,search,write,delete,chmod operations
+                       chmod allows explicit mode changes up to 0777
   --json              print full JSON response
   --print             print only the bearer token
   --token-only        alias for --print
@@ -445,7 +446,7 @@ func parseTokenOps(raw string) ([]string, error) {
 			return nil, fmt.Errorf("empty op")
 		}
 		switch op {
-		case tokenScopeDirectivePseudoroot, "read", "list", "search", "write", "delete":
+		case tokenScopeDirectivePseudoroot, "read", "list", "search", "write", "delete", "chmod":
 			seen[op] = true
 		default:
 			return nil, fmt.Errorf("unknown op %q", op)
@@ -458,7 +459,7 @@ func parseTokenOps(raw string) ([]string, error) {
 		return nil, fmt.Errorf("search op requires read")
 	}
 	out := make([]string, 0, len(seen))
-	for _, op := range []string{tokenScopeDirectivePseudoroot, "read", "list", "search", "write", "delete"} {
+	for _, op := range []string{tokenScopeDirectivePseudoroot, "read", "list", "search", "write", "delete", "chmod"} {
 		if seen[op] {
 			out = append(out, op)
 		}

@@ -1530,3 +1530,33 @@ func TestGetTenantStatusBypassesLifetimeStatusCache(t *testing.T) {
 		t.Fatalf("cached status unexpectedly refetched: hits=%d", got)
 	}
 }
+
+func TestCreateFileWithModeCtx(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		layout       ContentLayout
+		mode         uint32
+		query, reply string
+		applied      bool
+	}{
+		{"private", ContentLayoutSingle, 0o600, "create=1&mode=384", `{"revision":1,"resource_id":"id","mode":384}`, true},
+		{"zero", ContentLayoutExtent, 0, "create=1&layout=extent&mode=0", `{"revision":1,"resource_id":"id","content_layout":"extent","mode":0}`, true},
+		{"legacy", ContentLayoutSingle, 0, "create=1&mode=0", `{"revision":1,"resource_id":"id"}`, false},
+		{"mismatch", ContentLayoutSingle, 0o600, "create=1&mode=384", `{"revision":1,"resource_id":"id","mode":420}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "POST" || r.URL.RawQuery != tc.query {
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+				}
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			t.Cleanup(ts.Close)
+			got, err := New(ts.URL, "").CreateFileWithModeCtx(t.Context(), "/tmp", tc.layout, &tc.mode)
+			if err != nil || got.Revision != 1 || got.ResourceID != "id" || got.ModeApplied(tc.mode) != tc.applied ||
+				(got.ContentLayout == ContentLayoutExtent) != (tc.layout == ContentLayoutExtent) {
+				t.Fatalf("create = %+v, err = %v", got, err)
+			}
+		})
+	}
+}

@@ -6269,3 +6269,20 @@ func TestRemoteFreshMountPreservesExplicitRootMode0000(t *testing.T) {
 		t.Fatalf("omitted mode default = %04o, want 0755", omittedAttr.Mode)
 	}
 }
+
+func TestRemoteCreateAndSetAttrPermissionBits(t *testing.T) {
+	ctx := t.Context()
+	rfs := newTestRemoteFS(t, newMockV2Server(t), Config{})
+	attr, file, err := rfs.Create(ctx, inofs.RootIno, "temp", 0o600, uint32(os.O_CREATE|os.O_EXCL|os.O_RDWR))
+	if err != nil || attr.Mode != 0o600 {
+		t.Fatalf("create: attr=%+v err=%v", attr, err)
+	}
+	defer func() { _ = file.Release(ctx) }()
+	// Preserve the owner mode range. The server checks scoped grants.
+	for _, mode := range []uint32{0o755, 0o644, 0o4755} {
+		got, err := rfs.SetAttr(ctx, attr.Ino, inofs.SetAttrRequest{Mode: &mode})
+		if err != nil || got.Mode != mode {
+			t.Fatalf("setattr %o: attr=%+v err=%v", mode, got, err)
+		}
+	}
+}

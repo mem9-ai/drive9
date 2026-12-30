@@ -1082,9 +1082,15 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		rev := b.nextRev
 		b.nextRev++
-		b.files[p] = &Node{Mode: 0o644, Rev: rev, Mtime: rev}
+		mode := uint32(0o644)
+		reply := map[string]any{"revision": rev}
+		if m, err := strconv.ParseUint(q.Get("mode"), 10, 12); err == nil {
+			mode = uint32(m)
+			reply["mode"] = mode
+		}
+		b.files[p] = &Node{Mode: mode, Rev: rev, Mtime: rev}
 		b.mu.Unlock()
-		b.writeJSON(w, map[string]any{"revision": rev})
+		b.writeJSON(w, reply)
 
 	case q.Has("mkdir"):
 		mode := uint32(0o755)

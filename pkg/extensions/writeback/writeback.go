@@ -573,9 +573,8 @@ type bufferingHandle struct {
 	flags uint32
 	// pendingMode defers a chmod past a dirty handle to its commit (
 	// pendingMode: applying it remotely mid-buffer would race the upload).
-	// modeMu + modeSeq serialize remote ChmodCtx calls after extent handle
-	// migration so a concurrent adoption apply can never overwrite a newer
-	// acknowledged chmod.
+	// modeMu + modeSeq serialize explicit chmod with extent migration so
+	// adoption cannot overwrite a newer acknowledged chmod.
 	modeMu         sync.Mutex
 	modeSeq        uint64
 	pendingMode    uint32
@@ -1269,7 +1268,11 @@ func (w *Writeback) wasRecentlyPromoted(path string) bool {
 // external writers) qualifies; pre-existing occupants are still caught by local
 // probeExisting / EEXIST. Default multi-mount mode, O_SYNC/O_DSYNC opens, and
 // write-sync mounts always keep synchronous server arbitration.
-func (w *Writeback) canDeferExclusiveCreate(flags uint32) bool {
+func (w *Writeback) canDeferExclusiveCreate(flags, mode uint32) bool {
+	// A deferred upload would need a separate chmod grant to set this mode.
+	if mode&0o7777 != 0o644 {
+		return false
+	}
 	if w == nil || !w.opts.Exclusive || w.opts.Policy == PolicyWriteSync || hasSyncOpenFlag(flags) {
 		return false
 	}
@@ -2802,7 +2805,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		if res, ok := w.openPendingWritable(op); ok {
 			return res, nil
 		}
-		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 && !w.canDeferExclusiveCreate(flags) {
+		if op.KernelCreate() && flags&uint32(syscall.O_EXCL) != 0 && !w.canDeferExclusiveCreate(flags, op.Mode) {
 			// O_EXCL must let the server arbitrate the create before the
 			// syscall reports success unless running in --exclusive mode.
 			if w.exclusiveAsyncNS() {
@@ -2827,11 +2830,8 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			h := &bufferingHandle{w: w, path: op.Path, inner: res.Handle, flags: flags,
 				objGen:   w.nextObjGen.Add(1),
 				baseSize: size, baseRev: rev, landedEpoch: createEpoch, forceSync: hasSyncOpenFlag(flags)}
-			mode := op.Mode & 0o7777
-			if mode != 0o644 && mode != 0 {
-				h.pendingMode = mode
-				h.hasPendingMode = true
-			}
+			// The terminal already applied the creation mode, including any
+			// legacy chmod fallback. Only a subsequent setattr is pending.
 			w.track(h)
 			res.Handle = h
 			return res, nil
@@ -4536,12 +4536,15 @@ func (w *Writeback) doSetAttrMode(ctx context.Context, op *fs.Op, next fs.Next, 
 			h = nil
 			break
 		}
-		migrated := h.extent != nil
+		// A clean, published handle has no future content commit to carry
+		// fchmod. It already identifies a file, so no read grant is needed
+		// to probe the path before changing its permissions.
+		applyNow := h.extent != nil || (!h.dirty && !h.isNew && !h.trunc && !h.unlinked && !w.hasPendingLocalState(h.path))
 		h.modeSeq++
 		mySeq := h.modeSeq
 		var size int64
 		var anonymous bool
-		if !migrated {
+		if !applyNow {
 			h.pendingMode = op.Mode & 0o7777
 			h.hasPendingMode = true
 			size = h.baseSize
@@ -4551,9 +4554,9 @@ func (w *Writeback) doSetAttrMode(ctx context.Context, op *fs.Op, next fs.Next, 
 			anonymous = h.unlinked
 		}
 		h.mu.Unlock()
-		if migrated {
-			if err := h.applyExplicitMigratedMode(ctx, op.Mode&0o7777, mySeq); err != nil {
-				return fs.Result{}, err
+		if applyNow {
+			if err := h.applyExplicitMode(ctx, op.Mode&0o7777, mySeq); err != nil {
+				return fs.Result{}, mapErr(err)
 			}
 			sz := h.sizeForAttr()
 			w.invalidate(op.Path, sz)
@@ -4902,7 +4905,7 @@ func (w *Writeback) adoptExtentHandle(h *bufferingHandle, e fs.Handle) bool {
 	return true
 }
 
-func (h *bufferingHandle) applyExplicitMigratedMode(ctx context.Context, mode uint32, mySeq uint64) error {
+func (h *bufferingHandle) applyExplicitMode(ctx context.Context, mode uint32, mySeq uint64) error {
 	if h.w == nil || h.w.opts.Client == nil {
 		return nil
 	}

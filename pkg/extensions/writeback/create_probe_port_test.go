@@ -3484,3 +3484,88 @@ func TestDrainFlushRetargetDuringPausedCacheUploadSettlesUploadedPath(t *testing
 		}
 	})
 }
+
+func TestScopedExclusiveCreateAndChmod(t *testing.T) {
+	for _, policy := range []Policy{PolicyWriteBack, PolicyCloseSync, PolicyWriteSync} {
+		t.Run(policy.String(), func(t *testing.T) {
+			ctx := t.Context()
+			b := testbackend.NewBackend()
+			var chmods atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead && r.URL.Path == "/v1/fs/config.lock" {
+					http.Error(w, "no read grant", http.StatusForbidden)
+					return
+				}
+				if r.URL.Query().Has("chmod") {
+					chmods.Add(1)
+					if r.URL.Path == "/v1/fs/private" {
+						http.Error(w, "chmod denied", http.StatusForbidden)
+						return
+					}
+				}
+				b.ServeHTTP(w, r)
+			}))
+			t.Cleanup(ts.Close)
+			cl := client.New(ts.URL, "")
+			wb, err := New(Options{Policy: policy, Client: cl})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+			terminal, err := core.New(cl, core.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch, err := fs.NewChain(wb, terminal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{"/private", "/temp", "/config.lock"} {
+				res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: path,
+					Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, Kernel: &gofuse.CreateIn{}, Mode: 0o600, HasMode: true})
+				if err != nil {
+					t.Fatalf("create %s: %v", path, err)
+				}
+				if n, ok := b.Node(path); !ok || n.Mode != 0o600 {
+					t.Fatalf("initial %s = %+v", path, n)
+				}
+				want := uint32(0o600)
+				if path != "/private" {
+					if path == "/config.lock" {
+						want = 0o755
+					} else {
+						if err := res.Handle.Write(ctx, 0, []byte("edited")); err != nil {
+							t.Fatal(err)
+						}
+						want = 0o644
+					}
+					if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: path, Handle: res.Handle, HasMode: true, Mode: want, Size: -1}); err != nil {
+						t.Fatalf("fchmod %s: %v", path, err)
+					}
+				}
+				if err := res.Handle.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := res.Handle.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := wb.Drain(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if path == "/private" && chmods.Load() != 0 {
+					t.Fatal("mktemp issued a chmod")
+				}
+				if path == "/temp" {
+					b.Seed("/document", []byte("old"))
+					if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: path, Path2: "/document"}); err != nil {
+						t.Fatal(err)
+					}
+					path = "/document"
+				}
+				if n, ok := b.Node(path); !ok || n.Mode != want || (path == "/document" && string(n.Data) != "edited") {
+					t.Fatalf("final %s = %+v, want mode %o", path, n, want)
+				}
+			}
+		})
+	}
+}
