@@ -55,6 +55,21 @@ func newMigrationServer(t *testing.T) *migrationServer {
 	mux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"inline_threshold":1,"storage_capabilities":{"completion_identity_v1":true}}`))
 	})
+	mux.HandleFunc("POST /v2/meta/setattr", func(w http.ResponseWriter, r *http.Request) {
+		var req client.V2MetaSetAttrRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Mode == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if req.NodeID == "" || req.NodeID != s.resourceID {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		s.lastChmod = *req.Mode
+		_, _ = w.Write([]byte(`{}`))
+	})
 	mux.HandleFunc("/v1/fs/", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodHead:

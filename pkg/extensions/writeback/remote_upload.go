@@ -74,36 +74,47 @@ func (r *remoteTruncateReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
-// A negotiated batch can still reject hasMode for a write-only token. Both
-// single uploads and failed batch items must establish private permissions
-// before publishing bytes. Keep the create reply across content retries.
-func needsModeCreate(c *client.Client, kind staging.PendingKind, expectedRevision int64, hasMode bool, mode uint32) bool {
-	return kind == staging.PendingNew && expectedRevision == 0 &&
-		shouldApplyRemoteMode(kind, hasMode, mode) && c.CachedBatchWriteModeSupported()
+// Close-sync must establish initial permissions even without batch support.
+// A negotiated batch can also reject hasMode for a write-only token.
+func needsModeCreate(kind staging.PendingKind, expectedRevision int64, hasMode bool, mode uint32) bool {
+	return kind == staging.PendingNew && expectedRevision == 0 && shouldApplyRemoteMode(kind, hasMode, mode)
 }
 
-func createForUpload(ctx context.Context, c *client.Client, path string, layout client.ContentLayout, mode uint32) (client.CreateFileResult, error) {
+// Checkpoint the create before chmod can fail. A retry resumes at the first
+// unfinished step, even if the server's advertised capabilities have changed.
+func createForUpload(ctx context.Context, c *client.Client, path string, layout client.ContentLayout, mode uint32, created *client.CreateFileResult, save func(client.CreateFileResult) error) error {
 	perm := remoteChmodMode(mode)
-	created, err := c.CreateFileWithModeCtx(ctx, path, layout, &perm)
-	var se *client.StatusError
-	if errors.As(err, &se) && (se.StatusCode == http.StatusBadRequest || se.StatusCode == http.StatusNotFound || se.StatusCode == http.StatusMethodNotAllowed) {
-		// Older servers may reject the create query. Preserve the absence
-		// precondition and set permissions on an empty file first.
-		created.Revision, err = c.WriteCtxConditionalWithRevision(ctx, path, nil, 0)
-	}
-	if err != nil {
-		return client.CreateFileResult{}, err
-	}
-	if created.Revision <= 0 {
-		return client.CreateFileResult{}, fmt.Errorf("create %s: missing revision for conditional upload", path)
-	}
-	if !created.ModeApplied(perm) {
-		if err := retryPostUploadMode(ctx, func() error { return c.ChmodCtx(ctx, path, perm) }); err != nil {
-			return client.CreateFileResult{}, err
+	if created.Revision == 0 {
+		result, err := c.CreateFileWithModeCtx(ctx, path, layout, &perm)
+		var se *client.StatusError
+		if errors.As(err, &se) && (se.StatusCode == http.StatusBadRequest || se.StatusCode == http.StatusNotFound || se.StatusCode == http.StatusMethodNotAllowed) {
+			// Older servers may reject the create query. Capture the empty
+			// PUT's own identity while preserving the absence precondition.
+			putCtx := client.WithCompletedResourceSink(ctx, &result.ResourceID)
+			result.Revision, err = c.WriteCtxConditionalWithRevision(putCtx, path, nil, 0)
 		}
-		created.Mode = &perm
+		if err != nil {
+			return err
+		}
+		if result.Revision <= 0 {
+			return fmt.Errorf("create %s: missing revision for conditional upload", path)
+		}
+		*created = result
 	}
-	return created, nil
+	if err := save(*created); err != nil {
+		return err
+	}
+	if created.ResourceID == "" {
+		return fmt.Errorf("create %s: missing resource ID for conditional upload", path)
+	}
+	if created.ModeApplied(perm) {
+		return nil
+	}
+	if err := retryPostUploadMode(ctx, func() error { return c.ChmodCtx(ctx, path, perm) }); err != nil {
+		return err
+	}
+	created.Mode = &perm
+	return save(*created)
 }
 
 func uploadBufferedRemoteFileWithRevision(ctx context.Context, c *client.Client, remotePath string, data []byte, expectedRevision int64) (int64, error) {

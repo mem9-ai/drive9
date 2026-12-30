@@ -477,6 +477,14 @@ func removeCacheAncestorGen(list []uint64, gen uint64) []uint64 {
 	return out
 }
 
+// inlineCreate keeps the original creation permissions and the server's
+// reservation across failures of the legacy chmod or conditional upload.
+type inlineCreate struct {
+	mode    uint32
+	seq     uint64
+	created client.CreateFileResult
+}
+
 type bufferingHandle struct {
 	w    *Writeback
 	path string
@@ -577,10 +585,13 @@ type bufferingHandle struct {
 	// pendingMode: applying it remotely mid-buffer would race the upload).
 	// modeMu + modeSeq serialize explicit chmod with extent migration so
 	// adoption cannot overwrite a newer acknowledged chmod.
-	modeMu         sync.Mutex
-	modeSeq        uint64
-	pendingMode    uint32
-	hasPendingMode bool
+	modeMu             sync.Mutex
+	modeSeq            uint64
+	pendingMode        uint32
+	hasPendingMode     bool
+	pendingModeByInode bool
+	retryMode          bool // inline content landed but the deferred chmod failed
+	create             *inlineCreate
 	// baseRev is the remote revision the buffer was opened against.
 	baseRev int64
 	// ino is the kernel inode of the opened file (0 = unresolved; claimed
@@ -873,6 +884,7 @@ func New(opts Options) (*Writeback, error) {
 			workers = defaultUploadConcurrency
 		}
 		up := NewWriteBackUploader(opts.Client, w.wbCache, workers, root)
+		up.closeSync = opts.Policy == PolicyCloseSync
 		up.TerminalFailureForPath = w.pathTerminalFailure
 		up.TerminalFailureSeq = func(localPath string) uint64 {
 			if w.queue == nil {
@@ -1013,6 +1025,7 @@ func New(opts Options) (*Writeback, error) {
 			workers = defaultUploadConcurrency
 		}
 		q := NewCommitQueue(opts.Client, opts.Staging.Shadow, opts.Staging.Pending, opts.Staging.Journal, workers, opts.CommitQueueMaxPending, root)
+		q.closeSync = opts.Policy == PolicyCloseSync
 		// Arm the extent plane's promotion rules on the queue: this is what
 		// turns a promotion-sized staged image into an extent sequential
 		// session (or an incremental PATCH) instead of a classic upload.
@@ -3284,7 +3297,7 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 			objGen:      w.nextObjGen.Add(1),
 			landedEpoch: probeEpoch,
 			forceSync:   hasSyncOpenFlag(op.Flags)}
-		if mode != defaultRegularFileMode && (mode != 0 || op.HasMode) {
+		if perm := remoteChmodMode(mode); perm != defaultRegularFileMode && (perm != 0 || op.HasMode) {
 			h.pendingMode = mode
 			h.hasPendingMode = true
 		}
@@ -4538,8 +4551,12 @@ func (w *Writeback) doSetAttrMode(ctx context.Context, op *fs.Op, next fs.Next, 
 		// fchmod. On shared main mounts the pathname may already name another
 		// inode; Layer views are fenced and do not serve /v2/meta/*.
 		applyNow := h.extent != nil || (!h.dirty && !h.isNew && !h.trunc && !h.unlinked && !w.hasPendingLocalState(h.path))
-		byInode := op.Handle != nil && !w.opts.Exclusive && h.extent == nil &&
-			(w.opts.Client == nil || w.opts.Client.ViewBinding().LayerID == "")
+		byInode := op.Handle != nil && w.sharedMain()
+		// Preserve the original create permissions before an explicit chmod
+		// replaces pendingMode. The chmod still needs its own authorization.
+		if !applyNow && h.modeSeq == 0 {
+			h.create = h.inlineCreateLocked()
+		}
 		h.modeSeq++
 		mySeq := h.modeSeq
 		var size int64
@@ -4547,6 +4564,8 @@ func (w *Writeback) doSetAttrMode(ctx context.Context, op *fs.Op, next fs.Next, 
 		if !applyNow {
 			h.pendingMode = op.Mode & 0o7777
 			h.hasPendingMode = true
+			h.pendingModeByInode = byInode
+			h.retryMode = false
 			size = h.baseSize
 			if h.buf != nil {
 				size = h.buf.Size()
@@ -4831,7 +4850,7 @@ func (w *Writeback) adoptExtentLocked(h *bufferingHandle, path, landedID string,
 		w.logMigrationRefusal(path, "engine declined: layout not extent, or the name now holds another object")
 		return nil
 	}
-	if !w.adoptExtentHandle(h, handle) {
+	if !w.adoptExtentHandle(h, handle, landedID) {
 		return handle
 	}
 	return nil
@@ -4841,7 +4860,7 @@ func (w *Writeback) adoptExtentLocked(h *bufferingHandle, path, landedID string,
 // buffering state the engine now supersedes. It re-checks the cleanliness
 // invariant under h.mu: a write that slipped in between the caller's gate
 // and this call keeps the handle on its own buffer.
-func (w *Writeback) adoptExtentHandle(h *bufferingHandle, e fs.Handle) bool {
+func (w *Writeback) adoptExtentHandle(h *bufferingHandle, e fs.Handle, landedID string) bool {
 	h.mu.Lock()
 	if h.extent != nil || h.unlinked || h.releasing || !h.landed {
 		h.mu.Unlock()
@@ -4852,6 +4871,9 @@ func (w *Writeback) adoptExtentHandle(h *bufferingHandle, e fs.Handle) bool {
 		return false
 	}
 	h.extent = e
+	if h.resourceID == "" {
+		h.resourceID = landedID
+	}
 	// A chmod that arrived while the buffer was dirty was deferred to the
 	// next publication boundary (`pendingMode`). The engine handle does not
 	// know about it and this plane will never see another boundary for this
@@ -4905,6 +4927,43 @@ func (w *Writeback) adoptExtentHandle(h *bufferingHandle, e fs.Handle) bool {
 	return true
 }
 
+func (w *Writeback) sharedMain() bool {
+	return !w.opts.Exclusive && (w.opts.Client == nil || w.opts.Client.ViewBinding().LayerID == "")
+}
+
+func (w *Writeback) setRemoteMode(ctx context.Context, path, resourceID string, mode uint32, byInode bool) error {
+	perm := remoteChmodMode(mode)
+	if !byInode {
+		return retryPostUploadMode(ctx, func() error {
+			return w.opts.Client.ChmodCtx(ctx, w.remotePath(path), perm)
+		})
+	}
+	// v1 chmod has no identity precondition. Even a fresh HEAD would
+	// race a replacement. Never retry an inode failure by pathname.
+	if resourceID == "" {
+		return syscall.ESTALE
+	}
+	_, err := w.opts.Client.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{NodeID: resourceID, Mode: &perm})
+	if client.IsV2MetaNotFound(err) {
+		return syscall.ESTALE
+	}
+	return err
+}
+
+func modeForbidden(err error) bool {
+	var me *client.V2MetaError
+	return client.IsForbidden(err) || errors.As(err, &me) && me.StatusCode == http.StatusForbidden
+}
+
+func (h *bufferingHandle) clearPendingMode(seq uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.modeSeq == seq {
+		h.pendingMode, h.hasPendingMode = 0, false
+		h.retryMode = false
+	}
+}
+
 func (h *bufferingHandle) applyExplicitMode(ctx context.Context, mode uint32, mySeq uint64, byInode bool) error {
 	if h.w == nil || h.w.opts.Client == nil {
 		return nil
@@ -4912,51 +4971,18 @@ func (h *bufferingHandle) applyExplicitMode(ctx context.Context, mode uint32, my
 	h.modeMu.Lock()
 	defer h.modeMu.Unlock()
 	h.mu.Lock()
-	unlinked := h.unlinked
-	path := h.path
-	resourceID := h.resourceID
+	path, resourceID, unlinked := h.path, h.resourceID, h.unlinked
 	h.mu.Unlock()
 	if unlinked {
 		return nil
 	}
-	perm := remoteChmodMode(mode)
-	var err error
-	if byInode {
-		// v1 chmod has no identity precondition. Even a fresh HEAD would
-		// race a replacement. Never retry an inode failure by pathname.
-		if resourceID == "" {
-			return syscall.ESTALE
-		}
-		_, err = h.w.opts.Client.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{NodeID: resourceID, Mode: &perm})
-		if client.IsV2MetaNotFound(err) {
-			return syscall.ESTALE
-		}
-	} else {
-		err = retryPostUploadMode(ctx, func() error {
-			return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), perm)
-		})
+	err := h.w.setRemoteMode(ctx, path, resourceID, mode, byInode)
+	// A token denied chmod cannot satisfy an older deferred mode either.
+	// Always report the denial to the explicit caller.
+	if err == nil || modeForbidden(err) {
+		h.clearPendingMode(mySeq)
 	}
-	if err != nil {
-		if client.IsForbidden(err) {
-			// A token that cannot chmod can never satisfy an older pre-migration
-			// deferred mode either, so clear that stale obligation, but ALWAYS
-			// propagate the 403 denial to the explicit chmod caller.
-			h.mu.Lock()
-			if h.modeSeq == mySeq {
-				h.pendingMode = 0
-				h.hasPendingMode = false
-			}
-			h.mu.Unlock()
-		}
-		return err
-	}
-	h.mu.Lock()
-	if h.modeSeq == mySeq {
-		h.pendingMode = 0
-		h.hasPendingMode = false
-	}
-	h.mu.Unlock()
-	return nil
+	return err
 }
 
 func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
@@ -4967,33 +4993,16 @@ func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
 	defer h.modeMu.Unlock()
 	h.mu.Lock()
 	mode, has, seq := h.pendingMode, h.hasPendingMode, h.modeSeq
-	unlinked := h.unlinked
-	path := h.path
+	path, resourceID, unlinked := h.path, h.resourceID, h.unlinked
 	h.mu.Unlock()
 	if !has || unlinked {
 		return nil
 	}
-	err := retryPostUploadMode(ctx, func() error {
-		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(path), mode&0o777)
-	})
-	if err != nil {
-		if client.IsForbidden(err) {
-			h.mu.Lock()
-			if h.modeSeq == seq {
-				h.pendingMode = 0
-				h.hasPendingMode = false
-			}
-			h.mu.Unlock()
-			return nil
-		}
+	err := h.w.setRemoteMode(ctx, path, resourceID, mode, h.w.sharedMain())
+	if err != nil && !modeForbidden(err) {
 		return err
 	}
-	h.mu.Lock()
-	if h.modeSeq == seq {
-		h.pendingMode = 0
-		h.hasPendingMode = false
-	}
-	h.mu.Unlock()
+	h.clearPendingMode(seq)
 	return nil
 }
 
@@ -6451,6 +6460,11 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 		}
 		return nil
 	}
+	if h.w.opts.Policy == PolicyCloseSync {
+		if err := h.prepareEmptyCreate(ctx); err != nil {
+			return err
+		}
+	}
 	if err := h.commitLocked(ctx); err != nil {
 		return err
 	}
@@ -6596,6 +6610,28 @@ func (h *bufferingHandle) waitQueuedCommit(ctx context.Context) error {
 	}
 }
 
+// prepareEmptyCreate makes an unwritten O_CREAT visible at Flush or Sync.
+// A reopened descriptor must not publish over a sibling's staged or dirty image.
+func (h *bufferingHandle) prepareEmptyCreate(ctx context.Context) error {
+	h.mu.Lock()
+	path := h.path
+	empty := h.isNew && !h.landed && h.buf == nil && !h.reopenedNoCreat && !h.unlinked && !h.closed
+	h.mu.Unlock()
+	if !empty || h.w.hasPendingLocalState(path) || h.w.dirtyLiveWriterAtPath(path, h) != nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.path != path || !h.isNew || h.landed || h.buf != nil || h.unlinked || h.closed {
+		return nil
+	}
+	if err := h.ensureBufferLocked(ctx); err != nil {
+		return err
+	}
+	h.dirty = true
+	return nil
+}
+
 // Flush implements fs.Handle.
 func (h *bufferingHandle) Flush(ctx context.Context) (err error) {
 	defer h.reportFencedBoundary(&err)
@@ -6642,31 +6678,34 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 	// Flush would otherwise PUT synchronously. Release cancels the pending
 	// callback and commits synchronously, so close(2) semantics hold.
 	if h.w.opts.Policy == PolicyCloseSync {
-		h.mu.Lock()
-		dirty, unlinked, truncPending := h.dirty, h.unlinked, h.trunc && h.buf == nil
-		isNew, landed, buffered := h.isNew, h.landed, h.buf != nil
-		reopenedNoCreat := h.reopenedNoCreat
-		curPath := h.path
-		conflictErr := h.unresolvedConflictErrLocked()
-		h.mu.Unlock()
-		// v1 createEmptyHandleRemote: an O_CREAT claim that never wrote
-		// still materializes at close(2) — deferring it to Release lets
-		// the next syscall (chmod/link/unlink/rmdir preflight) answer
-		// from a remote that has not seen the file yet. A reopened
-		// non-O_CREAT handle does not publish an empty buffer while the
-		// original handle or a dirty sibling still owns the path.
-		emptyCreate := isNew && !landed && !buffered && !reopenedNoCreat &&
-			!h.w.hasPendingLocalState(curPath) && h.w.dirtyLiveWriterAtPath(curPath, h) == nil
-		if (!dirty && !truncPending && !emptyCreate) || unlinked {
-			if !unlinked && conflictErr != nil {
-				return conflictErr
-			}
-			return nil
+		if err := h.prepareEmptyCreate(ctx); err != nil {
+			return err
 		}
 		h.mu.Lock()
+		dirty, unlinked, truncPending := h.dirty, h.unlinked, h.trunc && h.buf == nil
+		conflictErr := h.unresolvedConflictErrLocked()
+		retryMode, retryCreate := h.retryMode, h.isNew && h.stagedToCache
+		reserved := h.create != nil && h.create.created.Revision > 0
 		commitSize := h.syncWaitDeadlineSizeLocked()
 		large := h.buf != nil && h.buf.Size() >= commitInlineStreamThreshold
 		h.mu.Unlock()
+		if unlinked {
+			return nil
+		}
+		if !dirty && !truncPending {
+			if conflictErr == nil && retryCreate {
+				// A failed upload still owns the staged create and its reservation.
+				return h.syncOwnState(ctx)
+			}
+			if conflictErr == nil && retryMode {
+				return h.applyPendingMode(ctx)
+			}
+			return conflictErr
+		}
+		if reserved {
+			// A previous Sync may already own the remote reservation.
+			return h.commitLocked(ctx)
+		}
 		if large && h.w.queue != nil && h.w.opts.Staging != nil {
 			// v1 close-sync large files (uploadCloseSyncShadow): stage
 			// through the shadow spill path — bounded memory, no whole-image
@@ -6766,16 +6805,6 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 			}
 			h.mu.Unlock()
 			return nil
-		}
-		if emptyCreate {
-			// No write-cache track: materialize the empty buffer so the
-			// inline commit below publishes it.
-			if err := h.ensureBuffer(ctx); err != nil {
-				return err
-			}
-			h.mu.Lock()
-			h.dirty = true
-			h.mu.Unlock()
 		}
 		// No write-cache track: fall through to the inline commit below.
 	}
@@ -7502,6 +7531,11 @@ func (w *Writeback) acknowledgeUploadedCreateWithResource(path string, rev int64
 			h.baseRev = rev
 		}
 		if source == pendingGenCache && cacheGeneration != 0 && h.stagedCacheGen == cacheGeneration {
+			// The close-sync create applied its initial permissions. Do not
+			// carry them into the next overwrite as an explicit chmod.
+			if w.opts.Policy == PolicyCloseSync && h.modeSeq == 0 {
+				h.pendingMode, h.hasPendingMode = 0, false
+			}
 			h.recordLandedGenLocked(h.stagedCacheWgen)
 		}
 		h.mu.Unlock()
@@ -10075,7 +10109,7 @@ func (w *Writeback) acknowledgeObjGenStage(objGen, wbGen uint64, exclude *buffer
 	}
 }
 
-func (w *Writeback) acknowledgeObjGenLanding(objGen uint64, rev int64, seq uint64) {
+func (w *Writeback) acknowledgeObjGenLanding(objGen uint64, rev int64, seq uint64, resourceID string) {
 	if w == nil || objGen == 0 {
 		return
 	}
@@ -10091,6 +10125,9 @@ func (w *Writeback) acknowledgeObjGenLanding(objGen uint64, rev int64, seq uint6
 		if !sib.unlinked && !sib.closed && !sib.appendParticipant() {
 			sib.landed = true
 			sib.isNew = false
+			if resourceID != "" && sib.resourceID == "" {
+				sib.resourceID = resourceID
+			}
 			if rev > sib.baseRev {
 				sib.baseRev = rev
 			}
@@ -11092,6 +11129,21 @@ func (r *bufferReader) ReadAt(p []byte, off int64) (int, error) {
 	return got, nil
 }
 
+// inlineCreateLocked snapshots creation permissions independently of later
+// explicit chmods. Only a missing file has an absence precondition.
+func (h *bufferingHandle) inlineCreateLocked() *inlineCreate {
+	if !h.isNew || h.baseRev != 0 {
+		return nil
+	}
+	if h.create != nil {
+		return new(*h.create)
+	}
+	if h.modeSeq != 0 || !shouldApplyRemoteMode(staging.PendingNew, h.hasPendingMode, h.pendingMode) {
+		return nil
+	}
+	return &inlineCreate{mode: h.pendingMode, seq: h.modeSeq}
+}
+
 // commitInline publishes the buffer without the staging ledger, streaming
 // images at or above commitInlineStreamThreshold instead of materializing
 // them. Used by the sync policies' close path and by the async policy when
@@ -11106,6 +11158,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 	}
 	isNew := h.isNew
 	baseRev := h.baseRev
+	create := h.inlineCreateLocked()
 	commitGen := h.wgen
 	commitMutSeq := h.mutSeq
 	commitObjGen := h.objGen
@@ -11192,8 +11245,8 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 
 	var landedResourceID string
 	commitCtx := client.WithCompletedResourceSink(ctx, &landedResourceID)
-	committedRev, err := h.w.commitReaderOptHook(commitCtx, commitPath, newReader, size, isNew && size == 0, baseRev, onSelfConflict)
-	if isStatusEAGAIN(err) {
+	committedRev, err := h.commitReaderOptHook(commitCtx, commitPath, newReader, size, isNew && size == 0, create, baseRev, onSelfConflict)
+	if create == nil && isStatusEAGAIN(err) {
 		// The conflict path could not attribute the row. If this handle
 		// streamed a previous image the server still holds byte-exactly,
 		// that proof attributes the row to US: adopt it as the continuation
@@ -11209,12 +11262,19 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 					h.mu.Unlock()
 					baseRev = adopted.rev
 					landedResourceID = ""
-					committedRev, err = h.w.commitReaderOptHook(commitCtx, commitPath, newReader, size, false, baseRev, onSelfConflict)
+					committedRev, err = h.commitReaderOptHook(commitCtx, commitPath, newReader, size, false, nil, baseRev, onSelfConflict)
 				}
 			}
 		}
 	}
 	if err == nil {
+		if create != nil {
+			// A retried PUT may omit the ID. The reservation already proved it.
+			landedResourceID = create.created.ResourceID
+			if create.created.ModeApplied(remoteChmodMode(create.mode)) {
+				h.clearPendingMode(create.seq)
+			}
+		}
 		if !supersededBySibling {
 			if cachePutGen != 0 {
 				h.w.wbCache.RemoveIfPutGeneration(commitPath, cachePutGen)
@@ -11231,7 +11291,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 			}
 			h.w.landedAt(commitPath, committedRev, size, crc, img)
 			h.w.clearLinkedReaderPendingImages(commitPath)
-			h.w.acknowledgeObjGenLanding(commitObjGen, committedRev, commitMutSeq)
+			h.w.acknowledgeObjGenLanding(commitObjGen, committedRev, commitMutSeq, landedResourceID)
 			if h.w.commitSeeder != nil && image != nil && h.w.commitSeedAllowed(int64(len(image))) {
 				h.w.commitSeeder(commitPath, image, committedRev)
 			}
@@ -11246,6 +11306,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 		}
 		h.landed = true
 		h.isNew = false
+		h.create = nil
 		h.recordLandedGenLocked(commitGen)
 		if committedRev > 0 {
 			if committedRev > h.baseRev {
@@ -11344,11 +11405,10 @@ func (w *Writeback) detachCommitContext(parent context.Context, size int64) (con
 	return context.WithTimeout(context.WithoutCancel(parent), budget)
 }
 
-// commitReaderOpt is commitReader with the empty-create hint: a brand-new
-// zero-byte file lands through the create endpoint first (v1 flushHandle's
-// CreateFileCtx), falling back to the conditional write — the two endpoints
-// differ server-side in permissions and event fan-out.
-func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newReader func() io.Reader, size int64, emptyCreate bool, expectedRev int64, onSelfConflict func() (func() io.Reader, int64, bool)) (int64, error) {
+// commitReaderOptHook serializes creation and the conditional content write.
+// Only a default-mode empty create can fall back to ordinary revision discovery.
+func (h *bufferingHandle) commitReaderOptHook(ctx context.Context, path string, newReader func() io.Reader, size int64, emptyCreate bool, create *inlineCreate, expectedRev int64, onSelfConflict func() (func() io.Reader, int64, bool)) (int64, error) {
+	w := h.w
 	rp := w.remotePath(path)
 	// syncDataCommitContext + releaseTimeout: commits detach from the
 	// FUSE cancel channel (a kernel interrupt must not fail a server-side
@@ -11360,7 +11420,25 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 	}
 	unlockCommit := w.commitLocks.lock(path)
 	defer unlockCommit()
-	if emptyCreate {
+	if create != nil {
+		// Never discover a new base for a mode-bearing create: a raced
+		// occupant belongs to someone else, even at the same revision.
+		err := createForUpload(ctx, w.opts.Client, rp, client.ContentLayoutSingle, create.mode, &create.created, func(result client.CreateFileResult) error {
+			h.mu.Lock()
+			h.create = &inlineCreate{mode: create.mode, seq: create.seq, created: result}
+			h.mu.Unlock()
+			return nil
+		})
+		if err != nil {
+			return 0, mapErr(err)
+		}
+		if size == 0 {
+			w.bumpUnlinkWatchSeq(path)
+			return create.created.Revision, nil
+		}
+		expectedRev = create.created.Revision
+		ctx = client.WithExpectedResource(ctx, create.created.ResourceID)
+	} else if emptyCreate {
 		// v1 fallback order: create endpoint first; any failure (conflict
 		// against a raced create included) falls back to the conditional
 		// write below.
@@ -11419,7 +11497,7 @@ func (w *Writeback) commitReaderOptHook(ctx context.Context, path string, newRea
 			werr = w.opts.Client.WriteStreamConditional(sctx, rp, newReader(), size, nil, expected)
 		}
 		if werr != nil {
-			if errors.Is(werr, client.ErrConflict) {
+			if create == nil && errors.Is(werr, client.ErrConflict) {
 				if st, serr := w.opts.Client.StatCtx(ctx, rp); serr == nil && st != nil {
 					if st.Revision == expected || w.landedCoversInode(path, st.Revision) {
 						if st.Revision != expected && onSelfConflict != nil {
@@ -12419,9 +12497,14 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 	}
 	h.mu.Lock()
 	if h.closed || !h.dirty || h.buf == nil {
+		retryMode := !h.closed && h.retryMode
 		h.mu.Unlock()
+		if retryMode {
+			return h.applyPendingMode(ctx)
+		}
 		return nil
 	}
+	reserved := h.create != nil && h.create.created.Revision > 0
 	h.mu.Unlock()
 	if err := h.finishStreaming(ctx); err != nil {
 		return err
@@ -12432,7 +12515,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 	// publication, so a promotion-sized fresh file never became extent on
 	// them. Staging there and waiting for the landing keeps the policy's
 	// synchronous contract while still routing through the extent branch.
-	if h.w.queue != nil && h.w.opts.Staging != nil && h.extentRoutesImage() {
+	if !reserved && h.w.queue != nil && h.w.opts.Staging != nil && h.extentRoutesImage() {
 		if err := h.stageAndEnqueue(ctx); err != nil {
 			return err
 		}
@@ -13093,32 +13176,28 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 }
 
 // applyPendingMode publishes a deferred chmod once the image it describes
-// has landed (flush-time mode application). The server may briefly 404 a
-// path chmod right after its create upload — retries (postUploadMode).
+// has landed. A failed chmod can be retried without republishing the bytes.
 func (h *bufferingHandle) applyPendingMode(ctx context.Context) error {
+	h.modeMu.Lock()
+	defer h.modeMu.Unlock()
 	h.mu.Lock()
-	mode, has := h.pendingMode, h.hasPendingMode
-	h.pendingMode, h.hasPendingMode = 0, false
-	h.mu.Unlock()
-	// The presence bit alone gates publication: mode == 0 is a genuine
-	// chmod(000), not "no pending mode" (chmod 000 on a dirty open handle
-	// was silently dropped at this boundary).
-	if !has {
+	if !h.hasPendingMode || h.unlinked {
+		h.mu.Unlock()
 		return nil
 	}
-	err := retryPostUploadMode(ctx, func() error {
-		// v1 remoteChmodMode: the wire chmod carries permission bits
-		// only; the full 0o7777 stays in the local view.
-		return h.w.opts.Client.ChmodCtx(ctx, h.w.remotePath(h.path), mode&0o777)
-	})
-	if err != nil && client.IsNotFound(err) {
-		// the server can 404 a path
-		// chmod while the node is visible by stat; keep the mode local.
-		if _, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(h.path)); serr == nil {
-			return nil
+	mode, seq, byInode := h.pendingMode, h.modeSeq, h.pendingModeByInode
+	path, resourceID := h.path, h.resourceID
+	h.mu.Unlock()
+	if err := h.w.setRemoteMode(ctx, path, resourceID, mode, byInode); err != nil {
+		h.mu.Lock()
+		if h.modeSeq == seq {
+			h.retryMode = true
 		}
+		h.mu.Unlock()
+		return mapErr(err)
 	}
-	return err
+	h.clearPendingMode(seq)
+	return nil
 }
 
 type pathLock chan struct{}

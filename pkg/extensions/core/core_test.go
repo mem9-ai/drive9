@@ -765,3 +765,65 @@ func TestCreateModeConfirmation(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateModeLegacyMainRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		mode           uint32
+		hasMode, owner bool
+		wantStatus     gofuse.Status
+	}{
+		{"scoped-default", 0o644, true, false, gofuse.OK},
+		{"scoped-synthesized", 0, false, false, gofuse.OK},
+		{"scoped-local-setuid", 0o4644, true, false, gofuse.OK},
+		{"scoped-private", 0o600, true, false, gofuse.EACCES},
+		{"scoped-zero", 0, true, false, gofuse.EACCES},
+		{"owner-private", 0o600, true, true, gofuse.OK},
+		{"owner-zero", 0, true, true, gofuse.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testbackend.NewBackend()
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if q.Has("create") {
+					// Old scoped servers allow only ?create=1. The owner
+					// handler accepts the extra parameter but ignores it.
+					if r.Header.Get("Authorization") == "Bearer scoped" && q.Has("mode") {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					if tc.owner && q.Get("mode") != fmt.Sprint(tc.mode) {
+						t.Errorf("create query = %s", r.URL.RawQuery)
+					}
+					r.URL.RawQuery = "create=1"
+				}
+				b.ServeHTTP(w, r)
+			}))
+			t.Cleanup(ts.Close)
+			cl := client.NewWithToken(ts.URL, "scoped")
+			wantMode, wantPosts := uint32(0o644), 1
+			if tc.owner {
+				cl = client.New(ts.URL, "owner")
+				wantMode, wantPosts = tc.mode, 2 // create and fallback chmod
+			}
+			c, err := New(cl, Options{RemoteRoot: "/"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := dispatch(t, c, &fs.Op{Kind: fs.OpCreate, Path: "/file", Kernel: &gofuse.CreateIn{},
+				Flags: syscall.O_CREAT | syscall.O_RDWR, Mode: tc.mode, HasMode: tc.hasMode})
+			if fs.StatusOf(err) != tc.wantStatus {
+				t.Fatalf("create err=%v, want status %v", err, tc.wantStatus)
+			}
+			n, exists := b.Node("/file")
+			posts := b.Requests()["POST /v1/fs/file"]
+			if tc.wantStatus == gofuse.EACCES {
+				if exists || posts != 0 {
+					t.Fatalf("denied create reached legacy handler: exists=%t posts=%d", exists, posts)
+				}
+			} else if !exists || n.Mode != wantMode || posts != wantPosts || res.Attr == nil || res.Attr.Mode&0o777 != wantMode {
+				t.Fatalf("create attr=%+v node=%+v posts=%d, want %04o and %d posts", res.Attr, n, posts, wantMode, wantPosts)
+			}
+		})
+	}
+}

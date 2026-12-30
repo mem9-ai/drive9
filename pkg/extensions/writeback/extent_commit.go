@@ -161,7 +161,7 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	start := time.Now()
 	var upErr error
 	if extentTarget && len(entry.DirtyRanges) > 0 {
-		upErr = cq.commitExtentPatch(ectx, apiPath, entry, ra, st.Size)
+		upErr = cq.commitExtentPatch(ectx, apiPath, entry, ra, st.Size, expectedRevision)
 	} else if replacedEmpty {
 		// The removal above leaves the path absent: publish as a create
 		// (absent expected_revision — the server requires the target to
@@ -188,7 +188,7 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 
 // commitExtentPatch uploads the entry's dirty ranges as extent blocks and
 // commits with a revision CAS.
-func (cq *CommitQueue) commitExtentPatch(ctx context.Context, apiPath string, entry *CommitEntry, ra io.ReaderAt, remoteSize int64) error {
+func (cq *CommitQueue) commitExtentPatch(ctx context.Context, apiPath string, entry *CommitEntry, ra io.ReaderAt, remoteSize, expectedRevision int64) error {
 	blocks, err := extentDirtyBlocks(ra, entry.DirtyRanges, entry.Size)
 	if err != nil {
 		return err
@@ -202,7 +202,7 @@ func (cq *CommitQueue) commitExtentPatch(ctx context.Context, apiPath string, en
 	if len(blocks) == 0 {
 		return fmt.Errorf("extent patch for %s has no dirty blocks", entry.Path)
 	}
-	return cq.client.CommitExtentPatch(ctx, apiPath, entry.Size, blocks, entry.BaseRev)
+	return cq.client.CommitExtentPatch(ctx, apiPath, entry.Size, blocks, expectedRevision)
 }
 
 // extentDirtyBlocks cuts dirty ranges into extent blocks read from the

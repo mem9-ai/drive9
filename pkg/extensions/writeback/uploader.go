@@ -61,6 +61,7 @@ type SnapshotStagingGensFunc func(remotePath string) StagingGens
 // upload for a path finishes.
 type WriteBackUploader struct {
 	client      *client.Client
+	closeSync   bool
 	cache       *staging.WriteBackCache
 	remoteRoot  string
 	queueMu     sync.Mutex
@@ -731,10 +732,8 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	successGens := syncGens
 	successGens.WriteBackGen = gen
 	successGens.TerminalFailureSeq = failureSeq
-	var (
-		created    client.CreateFileResult
-		resourceID string
-	)
+	created := meta.CreatedFile()
+	var resourceID string
 	uploadCtx := client.WithCompletedResourceSink(ctx, &resourceID)
 	uploadStart := time.Now()
 	committedRev, err := u.uploadData(uploadCtx, meta, data, expectedRevision, &created)
@@ -791,14 +790,14 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 
 func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision int64, created *client.CreateFileResult) (int64, error) {
 	path := u.remotePath(meta.Path)
-	if created.Revision == 0 && needsModeCreate(u.client, meta.Kind, expectedRevision, meta.HasMode, meta.Mode) {
-		var err error
-		*created, err = createForUpload(ctx, u.client, path, client.ContentLayoutSingle, meta.Mode)
+	createMode := needsModeCreate(meta.Kind, expectedRevision, meta.HasMode, meta.Mode)
+	if created.Revision > 0 || createMode && (u.closeSync || u.client.CachedBatchWriteModeSupported()) {
+		err := createForUpload(ctx, u.client, path, client.ContentLayoutSingle, meta.Mode, created, func(result client.CreateFileResult) error {
+			return u.cache.RecordCreateIfGeneration(meta.Path, meta.PutGen(), result)
+		})
 		if err != nil {
 			return 0, err
 		}
-	}
-	if created.Revision > 0 {
 		if len(data) == 0 {
 			return created.Revision, nil
 		}
@@ -814,13 +813,19 @@ func (u *WriteBackUploader) finishSingleUpload(ctx context.Context, meta *stagin
 	if u.OnSuccess != nil && meta.LineageTrusted() && meta.SnapshotID != "" && meta.Size == int64(len(data)) && len(data) <= 1<<20 {
 		meta.LiveChecksum = payloadChecksum(data)
 	}
+	needsChmod := shouldApplyRemoteMode(meta.Kind, meta.HasMode, meta.Mode)
 	if created.Revision > 0 {
-		// The create already established the requested permissions.
-		return committedRevisionForExpectedRevision(created.Revision, committedRev), nil
+		expectedRevision = created.Revision
+		// An explicit chmod can restore 0644 over a private create.
+		needsChmod = !created.ModeApplied(remoteChmodMode(meta.Mode))
+	}
+	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
+	if !needsChmod {
+		return committedRev, nil
 	}
 	chmodCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	return committedRevisionForExpectedRevision(expectedRevision, committedRev), u.applyMode(chmodCtx, meta)
+	return committedRev, u.applyMode(chmodCtx, meta)
 }
 
 func expectedRevisionForWriteBack(meta *staging.WriteBackMeta) (int64, error) {
@@ -848,7 +853,7 @@ func (u *WriteBackUploader) remotePath(localPath string) string {
 }
 
 func (u *WriteBackUploader) applyMode(ctx context.Context, meta *staging.WriteBackMeta) error {
-	if meta == nil || !shouldApplyRemoteMode(meta.Kind, meta.HasMode, meta.Mode) {
+	if !meta.HasMode {
 		return nil
 	}
 	mode := meta.Mode & posixPermissionModeMask
@@ -1044,6 +1049,7 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 	}
 
 	threshold := u.directPutThreshold()
+	modeSupported := u.client.CachedBatchWriteModeSupported()
 	cands := make([]uploaderBatchCandidate, 0, len(distinct))
 	fallback := make([]string, 0)
 	var totalBytes int64
@@ -1088,7 +1094,8 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 		expectedRev, err := expectedRevisionForWriteBack(meta)
 		size := int64(len(data))
 		inlineOK := size == 0 || (threshold > 0 && size < threshold) || (threshold == 0 && size <= 48<<10)
-		if err != nil || !inlineOK || (meta.Kind != staging.PendingNew && meta.Kind != staging.PendingOverwrite) || totalBytes+size > maxBytes {
+		needsSingle := u.closeSync && !modeSupported && needsModeCreate(meta.Kind, expectedRev, meta.HasMode, meta.Mode)
+		if err != nil || meta.CreatedRev > 0 || needsSingle || !inlineOK || (meta.Kind != staging.PendingNew && meta.Kind != staging.PendingOverwrite) || totalBytes+size > maxBytes {
 			rel()
 			fallback = append(fallback, localPath)
 			continue
@@ -1127,7 +1134,6 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 		return true
 	}
 
-	modeSupported := u.client.CachedBatchWriteModeSupported()
 	remoteItems := make([]client.BatchWriteItem, len(cands))
 	for i, c := range cands {
 		item := client.BatchWriteItem{
@@ -1193,7 +1199,7 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 			c.meta.LiveChecksum = payloadChecksum(c.data)
 		}
 		committedRev = committedRevisionForExpectedRevision(c.expectedRev, committedRev)
-		if !remoteItems[i].HasMode {
+		if !remoteItems[i].HasMode && shouldApplyRemoteMode(c.meta.Kind, c.meta.HasMode, c.meta.Mode) {
 			chmodCtx, chmodCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			modeErr := u.applyMode(chmodCtx, c.meta)
 			chmodCancel()
@@ -1306,10 +1312,10 @@ func (u *WriteBackUploader) uploadOne(localPath string) {
 	}
 
 	// Retry with exponential backoff.
+	created := meta.CreatedFile()
 	var (
 		lastErr      error
 		committedRev int64
-		created      client.CreateFileResult
 		resourceID   string
 		repaired     bool
 	)

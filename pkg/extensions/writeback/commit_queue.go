@@ -191,6 +191,7 @@ type CommitQueue struct {
 	failureClock     uint64
 	maxPending       int
 	client           *client.Client
+	closeSync        bool
 	remoteRoot       string
 	shadows          *staging.ShadowStore
 	// retainedShadows marks a path whose landed entry must NOT have its
@@ -1803,6 +1804,11 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 		PayloadBaseRev:    meta.BaseRev,
 		PayloadBaseRevSet: true,
 		PendingIndexGen:   meta.Generation,
+		created:           meta.CreatedFile(),
+	}
+	if entry.created.Revision > 0 {
+		entry.LandedResourceID = entry.created.ResourceID
+		entry.DisableAutoResolveLWW = true
 	}
 	if cq.shadows != nil {
 		entry.ShadowGen = shadowGen
@@ -2575,6 +2581,13 @@ func (cq *CommitQueue) batchWriteEligible(entry *CommitEntry) bool {
 	if cq == nil || entry == nil || entry.canceled || entry.ShadowSpill || cq.shadows == nil || cq.client == nil {
 		return false
 	}
+	// Batch items cannot bind the upload to a reserved resource ID.
+	if entry.created.Revision > 0 {
+		return false
+	}
+	if cq.closeSync && !cq.client.CachedBatchWriteModeSupported() && needsModeCreate(entry.Kind, entry.BaseRev, entry.HasMode, entry.Mode) {
+		return false
+	}
 	if entry.Kind == staging.PendingOverwrite && entry.BaseRev <= 0 {
 		return false
 	}
@@ -3109,21 +3122,24 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		expectedRevision = resolvedRev
 	}
 
-	if entry.created.Revision == 0 && needsModeCreate(cq.client, entry.Kind, expectedRevision, entry.HasMode, entry.Mode) {
+	createMode := needsModeCreate(entry.Kind, expectedRevision, entry.HasMode, entry.Mode)
+	if entry.created.Revision > 0 || createMode && (cq.closeSync || cq.client.CachedBatchWriteModeSupported()) {
 		layout := client.ContentLayoutSingle
 		if cq.extentTakeover && entry.Size > 0 && cq.extentRouteFor(entry.Path, entry.Size) {
 			layout = client.ContentLayoutExtent
 		}
 		// A conflicting occupant is never a safe target for this create.
 		entry.DisableAutoResolveLWW = true
-		created, err := createForUpload(ctx, cq.client, apiPath, layout, entry.Mode)
+		err := createForUpload(ctx, cq.client, apiPath, layout, entry.Mode, &entry.created, func(created client.CreateFileResult) error {
+			entry.LandedResourceID = created.ResourceID
+			if cq.index == nil {
+				return nil
+			}
+			return cq.index.RecordCreateIfGeneration(entry.Path, entry.PendingIndexGen, created)
+		})
 		if err != nil {
 			return 0, err
 		}
-		entry.created = created
-		entry.LandedResourceID = created.ResourceID
-	}
-	if entry.created.Revision > 0 {
 		if entry.Size == 0 {
 			return entry.created.Revision, nil
 		}

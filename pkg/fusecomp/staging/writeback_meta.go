@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/writebuffer"
 )
@@ -30,8 +31,8 @@ var errSyncfsUnsupported = errors.New("syncfs unsupported")
 const WriteBackInMemoryDataThreshold = writeBackInMemoryDataThreshold
 
 const (
-	// PendingNew means the file was created locally and has never existed on
-	// the remote server.  Rename can use the local fast path.
+	// PendingNew means the file was created locally. A mode-bearing upload
+	// may already have reserved an empty remote inode.
 	PendingNew PendingKind = iota
 	// PendingOverwrite means the file already existed on the remote server
 	// and local edits have been cached.  Rename must upload first.
@@ -157,6 +158,12 @@ type WriteBackMeta struct {
 	HasMode          bool        `json:"has_mode,omitempty"`
 	SnapshotID       string      `json:"-"`
 	ParentSnapshotID string      `json:"-"`
+	// The empty inode reserved before publishing a PendingNew payload.
+	// Keep its revision separate from the staged bytes' BaseRev.
+	CreatedRev        int64                `json:"created_rev,omitempty"`
+	CreatedResourceID string               `json:"created_resource_id,omitempty"`
+	CreatedLayout     client.ContentLayout `json:"created_layout,omitempty"`
+	CreatedMode       *uint32              `json:"created_mode,omitempty"`
 	// SupersedesPendingGen records the pending-index generation this image
 	// composed over at staging time (0 = unknown/legacy). A later landing of
 	// this entry may retire failure state whose pending generation is at or
@@ -207,6 +214,37 @@ type WriteBackMeta struct {
 	// LiveChecksum binds only the actual uploader payload to this live
 	// snapshot id (main's liveChecksum): process-local, never serialized.
 	LiveChecksum string `json:"-"`
+}
+
+// CreatedFile returns the create reply for the pending upload, if any.
+func (m *WriteBackMeta) CreatedFile() client.CreateFileResult {
+	if m.Kind != PendingNew || m.CreatedRev <= 0 {
+		return client.CreateFileResult{}
+	}
+	return client.CreateFileResult{
+		Revision:      m.CreatedRev,
+		ResourceID:    m.CreatedResourceID,
+		ContentLayout: m.CreatedLayout,
+		Mode:          m.CreatedMode,
+	}
+}
+
+// Recheck persistence on retry, but only sync a changed reservation.
+func (m *WriteBackMeta) withCreatedFile(created client.CreateFileResult) *WriteBackMeta {
+	if m.CreatedRev == created.Revision && m.CreatedResourceID == created.ResourceID && m.CreatedLayout == created.ContentLayout &&
+		(m.CreatedMode == created.Mode || m.CreatedMode != nil && created.ModeApplied(*m.CreatedMode)) {
+		return nil
+	}
+	updated := cloneWriteBackMeta(m)
+	updated.CreatedRev = created.Revision
+	updated.CreatedResourceID = created.ResourceID
+	updated.CreatedLayout = created.ContentLayout
+	if created.Mode != nil {
+		updated.CreatedMode = new(*created.Mode)
+	} else {
+		updated.CreatedMode = nil
+	}
+	return &updated
 }
 
 // LineageTrusted reports whether the meta's snapshot lineage is
@@ -890,20 +928,42 @@ func (c *WriteBackCache) UpdateMode(remotePath string, mode uint32) error {
 	updated.Mode = mode & posixPermissionModeMask
 	updated.HasMode = true
 	updated.Generation = c.nextGen.Add(1)
-	metaPath := c.MetaFile(remotePath)
 	c.mu.Unlock()
+	return c.persistMeta(&updated)
+}
 
+// RecordCreateIfGeneration keeps the reservation with the same payload
+// across UpdateMode, without changing the generation used for cleanup.
+func (c *WriteBackCache) RecordCreateIfGeneration(remotePath string, putGen uint64, created client.CreateFileResult) error {
+	pl := c.AcquirePathLock(remotePath)
+	defer c.ReleasePathLock(remotePath, pl)
+
+	c.mu.Lock()
+	meta := c.metas[remotePath]
+	if meta == nil || meta.PutGen() != putGen || meta.Kind != PendingNew {
+		c.mu.Unlock()
+		return fmt.Errorf("writeback create: %s generation %d replaced", remotePath, putGen)
+	}
+	updated := meta.withCreatedFile(created)
+	c.mu.Unlock()
+	if updated == nil {
+		return nil
+	}
+	return c.persistMeta(updated)
+}
+
+// The caller holds the path lock through persistence and publication.
+func (c *WriteBackCache) persistMeta(updated *WriteBackMeta) error {
 	metaBytes, err := json.Marshal(updated)
 	if err != nil {
-		return fmt.Errorf("writeback marshal mode meta: %w", err)
+		return fmt.Errorf("writeback marshal meta: %w", err)
 	}
-	if err := atomicWrite(metaPath, metaBytes); err != nil {
-		return fmt.Errorf("writeback update mode meta: %w", err)
+	if err := atomicWrite(c.MetaFile(updated.Path), metaBytes); err != nil {
+		return fmt.Errorf("writeback update meta: %w", err)
 	}
 
 	c.mu.Lock()
-	cp := updated
-	c.setMetaLocked(remotePath, &cp)
+	c.setMetaLocked(updated.Path, updated)
 	c.mu.Unlock()
 	return nil
 }
@@ -1928,6 +1988,9 @@ func (c *WriteBackCache) deleteDataLocked(remotePath string) {
 
 func cloneWriteBackMeta(meta *WriteBackMeta) WriteBackMeta {
 	cp := *meta
+	if meta.CreatedMode != nil {
+		cp.CreatedMode = new(*meta.CreatedMode)
+	}
 	if cp.PutGeneration == 0 {
 		cp.PutGeneration = cp.Generation
 	}

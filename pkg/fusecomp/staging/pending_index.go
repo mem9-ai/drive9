@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/mem9-ai/drive9/pkg/client"
 )
 
 // PendingIndex is an in-memory authoritative index for pending file metadata.
@@ -1347,26 +1349,41 @@ func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
 	updated.LayerClean = false
 	updated.Generation = idx.nextGen.Add(1)
 	updated.Mtime = time.Now()
+	return idx.persistMetaLocked(&updated)
+}
 
-	metaBytes, err := json.Marshal(&updated)
-	if err != nil {
-		return fmt.Errorf("pending index marshal mode: %w", err)
+// RecordCreateIfGeneration checkpoints an empty inode or its confirmed mode
+// without advancing the pending generation owned by the commit queue.
+func (idx *PendingIndex) RecordCreateIfGeneration(remotePath string, generation uint64, created client.CreateFileResult) error {
+	pl := idx.acquirePathLock(remotePath)
+	defer idx.releasePathLock(remotePath, pl)
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	meta := idx.items[remotePath]
+	if meta == nil || meta.Generation != generation || meta.Kind != PendingNew {
+		return fmt.Errorf("pending create: %s generation %d replaced", remotePath, generation)
 	}
+	updated := meta.withCreatedFile(created)
+	if updated == nil {
+		return nil
+	}
+	return idx.persistMetaLocked(updated)
+}
+
+func (idx *PendingIndex) persistMetaLocked(updated *WriteBackMeta) error {
 	if idx.journal != nil {
-		if err := idx.journal.Append(JournalEntry{Op: JournalPendingMeta, Path: remotePath, Meta: metaBytes}); err != nil {
-			return fmt.Errorf("pending index journal mode: %w", err)
+		metaBytes, err := json.Marshal(updated)
+		if err != nil {
+			return fmt.Errorf("pending index marshal meta: %w", err)
 		}
-		if err := idx.journal.FsyncShared(); err != nil {
-			return fmt.Errorf("pending index sync mode: %w", err)
+		if err := idx.journal.AppendSync(JournalEntry{Op: JournalPendingMeta, Path: updated.Path, Meta: metaBytes}); err != nil {
+			return fmt.Errorf("pending index journal meta: %w", err)
 		}
-	} else {
-		metaPath := filepath.Join(idx.dir, HashPath(remotePath)+".meta")
-		if err := idx.writeFile(metaPath, metaBytes); err != nil {
-			return fmt.Errorf("pending index update mode: %w", err)
-		}
+	} else if err := idx.writeMetaFile(updated); err != nil {
+		return err
 	}
-	cp := updated
-	idx.items[remotePath] = &cp
+	idx.items[updated.Path] = updated
 	return nil
 }
 

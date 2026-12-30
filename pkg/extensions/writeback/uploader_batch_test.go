@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -52,14 +54,24 @@ func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
-		case r.Method == http.MethodPost && r.URL.RawQuery == "chmod":
+		case r.Method == http.MethodPost && r.URL.Query().Has("create"):
+			// A singleton left outside the batch reserves its mode before PUT.
+			path := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			mode, err := strconv.ParseUint(r.URL.Query().Get("mode"), 10, 32)
+			if err != nil {
+				t.Errorf("create %s: %v", path, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			committed[path] = client.BatchWriteItem{Path: path, Mode: uint32(mode), HasMode: true}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: path, Mode: new(uint32(mode))})
+		case r.Method == http.MethodPost && r.URL.Query().Has("chmod"):
 			chmodCalls.Add(1)
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPut:
-			mu.Lock()
-			committed[r.URL.Path[len("/v1/fs"):]] = client.BatchWriteItem{Path: r.URL.Path[len("/v1/fs"):]}
-			mu.Unlock()
-			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]int{"revision": 2})
 		default:
 			w.WriteHeader(http.StatusOK)
 		}

@@ -1438,16 +1438,18 @@ func (c *Core) resizeExtentFile(ctx context.Context, rp string, st *client.StatR
 	return updated, nil
 }
 
-// createWithMode keeps the default request compatible with older scoped
+// requestedCreateMode keeps the default request compatible with older scoped
 // servers. Only ordinary permission bits go over the v1 wire, including 0000.
-func (c *Core) createWithMode(ctx context.Context, rp string, mode uint32) (client.CreateFileResult, error) {
+func requestedCreateMode(mode uint32, hasMode bool) *uint32 {
+	if perm := mode & 0o777; perm != 0o644 && (perm != 0 || hasMode) {
+		return &perm
+	}
+	return nil
+}
+
+func (c *Core) createWithMode(ctx context.Context, rp string, requested *uint32) (client.CreateFileResult, error) {
 	commitCtx, cancel := c.namespaceMutationCommitContext(ctx)
 	defer cancel()
-	var requested *uint32
-	if mode != 0o644 {
-		perm := mode & 0o777
-		requested = &perm
-	}
 	return c.cl.CreateFileWithModeCtx(commitCtx, rp, client.ContentLayoutSingle, requested)
 }
 
@@ -1457,7 +1459,8 @@ func (c *Core) createWithMode(ctx context.Context, rp string, mode uint32) (clie
 // request mode (v1 Create answered from the inode it had just built).
 func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*client.StatResult, error) {
 	mode := op.Mode & 0o7777
-	created, err := c.createWithMode(ctx, rp, mode)
+	requested := requestedCreateMode(mode, op.HasMode)
+	created, err := c.createWithMode(ctx, rp, requested)
 	if err != nil {
 		if !errors.Is(err, client.ErrConflict) {
 			return nil, c.mapErr(err)
@@ -1487,7 +1490,7 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 		}
 		for range 12 {
 			if _, serr := c.remoteStatDetached(rp); serr != nil && client.IsNotFound(serr) {
-				created, err = c.createWithMode(ctx, rp, mode)
+				created, err = c.createWithMode(ctx, rp, requested)
 				if err == nil {
 					break
 				}
@@ -1501,16 +1504,17 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 			return nil, c.mapErr(err)
 		}
 	}
-	if mode != 0o644 && !created.ModeApplied(mode&0o777) {
+	if requested != nil && !created.ModeApplied(*requested) {
 		if err := retryPostUploadMode(ctx, func() error {
-			// v1 masks the create-mode chmod to 0o777 at the wire
-			// (remoteChmodMode); SUID/SGID stays local.
-			return c.cl.ChmodCtx(ctx, rp, mode&0o777)
+			return c.cl.ChmodCtx(ctx, rp, *requested)
 		}); err != nil {
 			return nil, c.mapErr(err)
 		}
 	}
 	if created.Revision > 0 {
+		if requested == nil {
+			mode |= 0o644
+		}
 		return &client.StatResult{
 			Size: 0, Revision: created.Revision, Mtime: time.Now().Truncate(time.Second),
 			Mode: mode, HasMode: true, Nlink: 1, ResourceID: created.ResourceID,
@@ -1685,15 +1689,15 @@ func (c *Core) mknodRegular(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	} else if !fs.IsNotFound(statErr) {
 		return fs.Result{}, statErr
 	}
-	mode := op.Mode & 0o777
-	created, createErr := c.createWithMode(ctx, rp, mode)
+	requested := requestedCreateMode(op.Mode, true)
+	created, createErr := c.createWithMode(ctx, rp, requested)
 	if createErr != nil {
 		return fs.Result{}, c.mapErr(createErr)
 	}
 	rollback := func() { _ = c.cl.DeleteFileCtx(context.WithoutCancel(ctx), rp) }
-	if mode != 0o644 && !created.ModeApplied(mode) {
+	if requested != nil && !created.ModeApplied(*requested) {
 		if err := retryPostUploadMode(ctx, func() error {
-			return c.cl.ChmodCtx(ctx, rp, mode)
+			return c.cl.ChmodCtx(ctx, rp, *requested)
 		}); err != nil {
 			rollback()
 			return fs.Result{}, c.mapErr(err)
