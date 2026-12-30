@@ -286,6 +286,135 @@ func TestConcurrentReleaseAndPathnameChmodPreservesModeAndSize(t *testing.T) {
 	}
 }
 
+func TestChmodAfterStagedModeRetired(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		queue    bool
+		byHandle bool
+		truncate bool
+	}{
+		{name: "cache/release"},
+		{name: "queue/release", queue: true},
+		{name: "cache/open-fchmod", byHandle: true},
+		{name: "queue/open-fchmod", queue: true, byHandle: true},
+		{name: "cache/open-fchmod-after-truncate", byHandle: true, truncate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			b := testbackend.NewBackend()
+			ch, wb := newUploadStack(t, b, Options{
+				Policy: PolicyWriteBack, WriteCacheDir: t.TempDir(), Exclusive: !tc.byHandle,
+			})
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+			// Flush enqueues a shadow immediately. Keep it pending until
+			// chmod has armed the handle, just like a cache awaiting Release.
+			allowUpload := make(chan struct{})
+			resume := sync.OnceFunc(func() { close(allowUpload) })
+			t.Cleanup(resume)
+			if tc.queue {
+				wb.wbCacheMaxBytes = 1
+				wb.queue.BeforeUpload = func(context.Context, string) error {
+					<-allowUpload
+					return nil
+				}
+			}
+			const path, payload = "/chmod-race", "staged payload"
+			flags := uint32(syscall.O_CREAT | syscall.O_EXCL | syscall.O_WRONLY)
+			if tc.truncate {
+				b.Seed(path, []byte("old"))
+				flags = syscall.O_TRUNC | syscall.O_WRONLY
+			}
+			res, err := ch.Dispatch(ctx, &fs.Op{
+				Kind: fs.OpCreate, Path: path, Flags: flags, Mode: 0o664, HasMode: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := res.Handle
+			if err := h.Write(ctx, 0, []byte(payload)); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Flush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if wb.opts.Staging.Pending.HasPending(path) != tc.queue || wb.wbCache.HasMeta(path) == tc.queue {
+				t.Fatal("Flush did not stage on the expected track")
+			}
+			if tc.truncate {
+				// A prior staged chmod changes the metadata generation. The
+				// payload acknowledgement must still retire the truncation.
+				if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: path, Size: -1, Mode: 0o664, HasMode: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Run the entire landing between unlocking h.mu and updating
+			// either staged entry. The worker must still see the create mode.
+			setattrs := -1
+			installTestGateHook(t, wb, func(gate string) {
+				if gate != "chmod:beforeStagedMode" {
+					return
+				}
+				if !tc.byHandle {
+					if err := h.Release(ctx); err != nil {
+						t.Fatal(err)
+					}
+				} else if !tc.queue {
+					wb.uploader.Submit(path)
+				}
+				resume()
+				if err := wb.queue.WaitIdle(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := wb.uploader.WaitIdle(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if n, ok := b.Node(path); !ok || n.Mode&0o777 != 0o664 || wb.hasPendingLocalState(path) {
+					t.Fatalf("expected retired staging and remote mode 0664, got %+v", n)
+				}
+				setattrs = b.Requests()["POST /v2/meta/setattr"]
+			})
+			op := &fs.Op{Kind: fs.OpSetAttr, Path: path, Size: -1, Mode: 0o444, HasMode: true}
+			if tc.byHandle {
+				op.Handle = h
+			}
+			got, err := ch.Dispatch(ctx, op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if setattrs < 0 {
+				t.Fatal("chmod bypassed the staged mode update")
+			}
+			if got.Attr == nil || got.Attr.Mode&0o777 != 0o444 || got.Attr.Size != int64(len(payload)) {
+				t.Fatalf("chmod attr = %+v, want mode 0444 and size %d", got.Attr, len(payload))
+			}
+			if tc.byHandle {
+				if b.Requests()["POST /v2/meta/setattr"] != setattrs+1 {
+					t.Error("expected fchmod to target the uploaded inode")
+				}
+				bh := writebackHandleOf(h)
+				bh.mu.Lock()
+				pending := bh.hasPendingMode
+				bh.mu.Unlock()
+				if pending {
+					t.Error("fchmod left a pending mode on the clean handle")
+				}
+				if err := h.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n, ok := b.Node(path); !ok || n.Mode&0o777 != 0o444 || string(n.Data) != payload {
+				t.Errorf("remote file = %+v, want mode 0444 and data %q", n, payload)
+			}
+		})
+	}
+}
+
 func TestPathnameTruncateRechecksLiveDirtySiblingAfterReleaseWait(t *testing.T) {
 	b := testbackend.NewBackend()
 	b.Seed("/sib.txt", []byte("seed"))

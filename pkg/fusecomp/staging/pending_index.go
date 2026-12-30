@@ -1410,14 +1410,21 @@ func (idx *PendingIndex) MarkUploaded(remotePath string, putGen uint64, committe
 // UpdateMode advances the metadata generation while preserving the payload's
 // PutGeneration. cloneWriteBackMeta also captures it for legacy entries.
 func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
+	_, err := idx.UpdateModeIfPending(remotePath, mode)
+	return err
+}
+
+// UpdateModeIfPending reports whether a publishable entry accepted the mode.
+// The path lock orders this decision against RemoveIfGeneration.
+func (idx *PendingIndex) UpdateModeIfPending(remotePath string, mode uint32) (bool, error) {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
 	idx.mu.RLock()
 	meta, ok := idx.items[remotePath]
-	if !ok {
+	if !ok || meta.Kind == PendingConflict || meta.LayerClean {
 		idx.mu.RUnlock()
-		return nil
+		return false, nil
 	}
 	updated := cloneWriteBackMeta(meta)
 	journal := idx.journal
@@ -1425,10 +1432,10 @@ func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
 
 	updated.Mode = mode & posixPermissionModeMask
 	updated.HasMode = true
-	updated.LayerClean = false
 	updated.Generation = idx.nextGen.Add(1)
 	updated.Mtime = time.Now()
-	return idx.publishMode(&updated, journal)
+	err := idx.publishMode(&updated, journal)
+	return err == nil, err
 }
 
 // RecordCreateIfGeneration attaches a reservation to the staged payload,

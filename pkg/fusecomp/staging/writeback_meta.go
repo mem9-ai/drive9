@@ -941,21 +941,29 @@ func (c *WriteBackCache) RemoveIfPutGeneration(remotePath string, expectedPutGen
 // UpdateMode updates the pending mode metadata for an existing cache entry.
 // Acquires per-path lock to serialize .meta writes with concurrent Put.
 func (c *WriteBackCache) UpdateMode(remotePath string, mode uint32) error {
+	_, _, err := c.UpdateModeIfPending(remotePath, mode)
+	return err
+}
+
+// UpdateModeIfPending returns the staged size and whether the mode was
+// persisted, so callers can distinguish a retired image from a successful edit.
+func (c *WriteBackCache) UpdateModeIfPending(remotePath string, mode uint32) (int64, bool, error) {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
-	if !ok {
+	if !ok || meta.Kind == PendingConflict || meta.LayerClean {
 		c.mu.Unlock()
-		return nil
+		return 0, false, nil
 	}
 	updated := cloneWriteBackMeta(meta)
 	updated.Mode = mode & posixPermissionModeMask
 	updated.HasMode = true
 	updated.Generation = c.nextGen.Add(1)
 	c.mu.Unlock()
-	return c.persistMeta(&updated)
+	err := c.persistMeta(&updated)
+	return updated.Size, err == nil, err
 }
 
 // RecordCreateIfGeneration keeps the reservation with the same payload
