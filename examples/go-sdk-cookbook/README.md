@@ -10,7 +10,7 @@ go test ./examples/go-sdk-cookbook
 
 The examples are grouped by SDK surface:
 
-- construction, status warmup, raw requests
+- construction, status warmup, mount bootstrap, raw requests
 - filesystem CRUD, metadata, search, SQL
 - uploads, downloads, append, patch, streaming writer
 - scoped tokens and vault APIs
