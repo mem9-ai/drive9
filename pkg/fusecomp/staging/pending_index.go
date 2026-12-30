@@ -1526,6 +1526,18 @@ func (idx *PendingIndex) markConflictIf(remotePath string, matches func(*WriteBa
 	return false, nil
 }
 
+// AppendCommitIfGeneration orders the path-wide commit marker with Put and
+// UpdateMode. A false result means the caller must re-read the pending metadata.
+func (idx *PendingIndex) AppendCommitIfGeneration(remotePath string, expectedGen uint64, journal *Journal) (bool, error) {
+	pl := idx.acquirePathLock(remotePath)
+	defer idx.releasePathLock(remotePath, pl)
+
+	if gen, ok := idx.pendingGeneration(remotePath); !ok || gen != expectedGen {
+		return false, nil
+	}
+	return true, journal.AppendSync(JournalEntry{Op: JournalCommit, Path: remotePath})
+}
+
 // MarkCommittedIfGeneration records the landed-image replay fence for a path
 // whose commit marker could not be made durable. It writes a dedicated fence
 // record and then deletes the pending entry, so no live reader can observe the

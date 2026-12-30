@@ -1159,6 +1159,79 @@ func TestCommitQueueUpdateModeDuringUploadFencesLatestMetadata(t *testing.T) {
 	}
 }
 
+func TestCommitQueueUpdateModeDuringChmod(t *testing.T) {
+	const path = "/script"
+	for _, completion := range []string{"journal", "fence", "after-marker"} {
+		t.Run(completion, func(t *testing.T) {
+			ledger := mustStaging(t)
+			if err := ledger.Shadow.WriteFull(path, []byte("data"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ledger.Pending.PutWithBaseRevAndMode(path, 4, staging.PendingNew, 0, 0o700, true); err != nil {
+				t.Fatal(err)
+			}
+			updateMode := func() {
+				if err := ledger.Pending.UpdateMode(path, 0o755); err != nil {
+					t.Error(err)
+				}
+				if completion == "fence" {
+					if err := ledger.Journal.Close(); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			backend := testbackend.NewBackend()
+			var chmods atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Has("chmod") {
+					if !ledger.Pending.HasPending(path) || !ledger.Shadow.Has(path) {
+						t.Error("staging retired before chmod completed")
+					}
+					switch chmods.Add(1) {
+					case 1:
+						if completion != "after-marker" {
+							updateMode()
+						}
+					case 2:
+						if n, ok := backend.Node(path); !ok || n.Mode&0o777 != 0o700 {
+							t.Errorf("remote after first chmod = %+v, want 0700", n)
+						}
+					}
+				}
+				backend.ServeHTTP(w, r)
+			}))
+			defer ts.Close()
+			q := NewCommitQueue(newTestClient(ts.URL), ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+			defer q.DrainAll()
+			successes := 0
+			q.OnSuccess = func(*CommitEntry, int64) {
+				successes++
+				// The marker is durable, but RemoveIfGeneration hasn't run yet.
+				if completion == "after-marker" && successes == 1 {
+					updateMode()
+				}
+			}
+			if err := q.CommitNow(t.Context(), q.recoveredEntry(path)); err != nil {
+				t.Fatal(err)
+			}
+			if puts := backend.Requests()["PUT /v1/fs"+path]; puts != 1 || successes != 1 {
+				t.Fatalf("PUTs = %d, success callbacks = %d, want one of each", puts, successes)
+			}
+			if n, ok := backend.Node(path); !ok || n.Mode&0o777 != 0o755 || chmods.Load() != 2 {
+				t.Fatalf("remote = %+v after %d chmods, want 0755 after two", n, chmods.Load())
+			}
+			if ledger.Pending.HasPending(path) || ledger.Shadow.Has(path) {
+				t.Fatal("successful chmod left staging behind")
+			}
+			if completion == "fence" {
+				if fence, ok := ledger.Pending.CommittedFence(path); !ok || fence.Generation != ledger.Pending.MaxGeneration() {
+					t.Fatalf("fence = %+v, want generation %d", fence, ledger.Pending.MaxGeneration())
+				}
+			}
+		})
+	}
+}
+
 func TestUploaderRetryLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cache, err := staging.NewWriteBackCache(t.TempDir())

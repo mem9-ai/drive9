@@ -110,6 +110,7 @@ type CommitEntry struct {
 	dispatched                   bool
 	retryDelay                   time.Duration
 	modeRetryRev                 *int64 // data landed, resume at chmod without replaying the PUT
+	successNotified              bool   // OnSuccess runs once across mode retries
 	settled                      bool   // under cq.mu, upload and post-upload metadata landed
 	canceled                     bool
 	cancelCommit                 context.CancelFunc
@@ -3162,93 +3163,118 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 	return cq.finishCommit(entry, committedRev, remoteModeAlreadyApplied)
 }
 
+func (cq *CommitQueue) applyCommitMode(path string, mode uint32) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	mode &= posixPermissionModeMask
+	remoteMode := remoteChmodMode(mode)
+	err := retryPostUploadMode(ctx, func() error {
+		start := time.Now()
+		applyErr := cq.client.ChmodCtx(ctx, cq.remotePath(path), remoteMode)
+		if cq.perf != nil {
+			cq.perf.recordRemoteOp(perfRemoteMutation, applyErr, time.Since(start), 0)
+		}
+		return applyErr
+	})
+	switch {
+	case err == nil:
+		return nil
+	case client.IsNotFound(err):
+		// A concurrent write may have replaced the file.
+		safeLogPrintf("commit queue: post-upload chmod not found for %s (concurrent write likely replaced it); proceeding without mode update", path)
+	case client.IsForbidden(err):
+		// A scoped key may have permission to write data but not to chmod.
+		safeLogPrintf("commit queue: post-upload chmod denied for %s (token may not chmod); proceeding without mode update", path)
+	default:
+		return fmt.Errorf("%w: chmod %s to %o: %w", errCommitPostUpload, path, mode, err)
+	}
+	return nil
+}
+
 // finishCommit resumes post-upload work without repeating publication callbacks.
 func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, remoteModeAlreadyApplied bool) error {
-	// The live pending meta carries the newest journaled mode (v1
-	// setPendingMetadataMode): prefer it over the entry's enqueue-time
-	// snapshot, which a newer chmod on an open handle (killpriv) has since
-	// superseded — applying the stale snapshot would clobber it (chmod/12).
-	applyMode, applyHasMode := entry.Mode, entry.HasMode
-	if cq.index != nil {
-		if meta, ok := cq.index.GetMeta(entry.Path); ok && meta.HasMode && (entry.PendingIndexGen == 0 || meta.PutGen() == entry.PendingIndexGen) {
-			applyMode, applyHasMode = meta.Mode, true
-		}
-	}
-	if (remoteModeAlreadyApplied && applyMode != entry.Mode) ||
-		(!remoteModeAlreadyApplied && shouldApplyRemoteMode(entry.Kind, applyHasMode, applyMode)) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		var err error
-		mode := applyMode & posixPermissionModeMask
-		remoteMode := remoteChmodMode(mode)
-		err = retryPostUploadMode(ctx, func() error {
-			start := time.Now()
-			applyErr := cq.client.ChmodCtx(ctx, cq.remotePath(entry.Path), remoteMode)
-			if cq.perf != nil {
-				cq.perf.recordRemoteOp(perfRemoteMutation, applyErr, time.Since(start), 0)
-			}
-			return applyErr
-		})
-		cancel()
-		if err != nil {
-			// Chmod is a best-effort metadata operation. The file data has
-			// already been uploaded successfully. Under concurrent writes to
-			// the same file, the server may have already moved to a newer
-			// revision (or the file may have been replaced), causing the chmod
-			// to fail with "not found". Treating this as a terminal failure
-			// blocks the commit queue path indefinitely and stalls all
-			// subsequent FUSE operations on that path. Instead, log the warning
-			// and proceed — the mode will be applied by the next successful
-			// commit for this path.
-			if client.IsNotFound(err) {
-				safeLogPrintf("commit queue: post-upload chmod not found for %s (concurrent write likely replaced it); proceeding without mode update", entry.Path)
-			} else if client.IsForbidden(err) {
-				// chmod is owner-only. A mount authenticated with an fs_scoped key can
-				// write content but may not change permission bits, and retrying cannot
-				// change that: the entry would stay pending and be denied again on every
-				// commit cycle. Content is already durable, so drop the mode and proceed.
-				safeLogPrintf("commit queue: post-upload chmod denied for %s (token may not chmod); proceeding without mode update", entry.Path)
-			} else {
-				entry.modeRetryRev = &committedRev
-				return fmt.Errorf("%w: chmod %s to %o: %w", errCommitPostUpload, entry.Path, mode, err)
-			}
-		}
-	}
-
-	// Write durable commit record BEFORE cleaning up local state so that
-	// crash recovery never re-uploads an already committed entry.
+	// Handle chmods take the index path lock independently of cq.PathLock.
+	// PutGen identifies the payload. Generation identifies the mode we applied.
+	remoteMode := entry.Mode
 	var markerErr error
-	if cq.journal != nil {
-		// Durable before cleanup: recovery reads the WAL as written, and a
-		// marker still in the page cache after a power loss is not there —
-		// the pending frames it was meant to override would replay and
-		// re-upload the pre-commit image over the committed one.
-		if err := cq.journal.AppendSync(staging.JournalEntry{
-			Op:   staging.JournalCommit,
-			Path: entry.Path,
-		}); err != nil {
-			// The upload landed and the cleanup below removes this path's
-			// shadow/pending state, so replay finds no bytes to resurrect.
-			// Report the durability fault and keep going: bailing out here
-			// would leave exactly the local state a replay needs.
-			markerErr = err
-			safeLogPrintf("commit queue: journal commit marker not durable for %s: %v (continuing cleanup)", entry.Path, err)
+	for {
+		mode, hasMode := entry.Mode, entry.HasMode
+		var appliedMetaGen uint64
+		if cq.index != nil {
+			meta, ok := cq.index.GetMeta(entry.Path)
+			if entry.PendingIndexGen != 0 {
+				if !ok || meta.PutGen() != entry.PendingIndexGen {
+					// A replacement owns the path, including its journal and shadow.
+					cq.removeFromQueue(entry)
+					return nil
+				}
+				appliedMetaGen = meta.Generation
+			}
+			if ok && meta.HasMode {
+				mode, hasMode = meta.Mode, true
+			}
+		}
+
+		// The create default only applies until the first chmod. A later
+		// UpdateMode can change the mode back to that default.
+		needChmod := entry.modeRetryRev != nil || shouldApplyRemoteMode(entry.Kind, hasMode, mode)
+		if remoteModeAlreadyApplied {
+			needChmod = mode != remoteMode
+		}
+		if needChmod {
+			if err := cq.applyCommitMode(entry.Path, mode); err != nil {
+				entry.modeRetryRev = &committedRev
+				return err
+			}
+			remoteMode, remoteModeAlreadyApplied = mode, true
+		}
+
+		// A path-wide marker must never mask a newer pending WAL frame.
+		if cq.journal != nil {
+			if appliedMetaGen != 0 {
+				var matched bool
+				matched, markerErr = cq.index.AppendCommitIfGeneration(entry.Path, appliedMetaGen, cq.journal)
+				if !matched {
+					continue
+				}
+			} else {
+				markerErr = cq.journal.AppendSync(staging.JournalEntry{Op: staging.JournalCommit, Path: entry.Path})
+			}
+			if markerErr != nil {
+				safeLogPrintf("commit queue: journal commit marker not durable for %s: %v (continuing cleanup)", entry.Path, markerErr)
+			}
+		}
+
+		// Seed the read cache and let the staging handle retain its shadow
+		// once, even if UpdateMode wins the race with retirement below.
+		if cq.OnSuccess != nil && !entry.successNotified {
+			cq.OnSuccess(entry, committedRev)
+			entry.successNotified = true
+		}
+		if appliedMetaGen == 0 {
+			break
+		}
+		if markerErr == nil {
+			if cq.index.RemoveIfGeneration(entry.Path, appliedMetaGen) {
+				break
+			}
+			continue
+		}
+
+		// The fence itself retires the pending entry. Keep the shadow until
+		// the generation matches so a racing chmod can still be retried.
+		marked, err := cq.index.MarkCommittedIfGeneration(entry.Path, appliedMetaGen, entry.ShadowGen)
+		if err != nil {
+			safeLogPrintf("commit queue: replay fence for %s failed: %v (pending entry kept)", entry.Path, err)
+			break
+		}
+		if marked {
+			break
 		}
 	}
 
-	// Notify dat9fs to seed readCache + update inode revision before
-	// cleaning up shadow (which is the data source for the cache seed).
-	if cq.OnSuccess != nil {
-		cq.OnSuccess(entry, committedRev)
-	}
-
-	// Clean up shadow and pending index. The cleanup is only safe when the local image can no longer be a replay
-	// source. Two cases keep it: a staging handle that retained newer bytes,
-	// and a removal that failed while the commit marker is not durable. Both
-	// must be detected BEFORE the pending entry is deleted, because that
-	// deletion is what makes a later landed fence a silent no-op.
-	retained := false
-	removalFailed := false
 	if cq.shadows != nil {
+		retained := false
 		if keep, ok := cq.retainedShadows.LoadAndDelete(entry.Path); ok && keep == entry.ShadowGen {
 			// The staging handle kept newer local bytes: the shadow stays as
 			// the restore source for this landing's evicted parts.
@@ -3263,18 +3289,9 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, remo
 		}
 		if !retained && entry.ShadowGen != 0 {
 			if markerErr != nil {
-				// The crash reasoning depends on this shadow staying gone, so
-				// the removal must be durable: an unsynced unlink can revert on
-				// a crash and leave the shadow as the replay source for an image
-				// whose pending entry is about to be deleted. Only a removal
-				// this entry performed counts — a newer generation that already
-				// replaced entry.ShadowGen owns the file.
-				// The durable removal reports its own verdict (under the shadow
-				// path lock). VerifyRemoved used to check from outside that lock
-				// and raced a concurrent spill, reporting a false failure.
+				// Without a durable marker, make the unlink durable too.
 				removed, derr := cq.shadows.RemoveIfGenerationDurable(entry.Path, entry.ShadowGen)
 				if removed && derr != nil {
-					removalFailed = true
 					safeLogPrintf("commit queue: shadow removal for %s was not made durable: %v", entry.Path, derr)
 				}
 			} else {
@@ -3282,43 +3299,9 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, remo
 			}
 		}
 	}
-	keepPending := false
-	if markerErr != nil && cq.index != nil && entry.PendingIndexGen != 0 {
-		// The marker is not durable and the local image survived the cleanup:
-		// record a landed replay fence. The fence is a separate durable record,
-		// so the pending entry is retired (readers see the path as clean) while
-		// recovery still refuses to re-upload the landed image from the
-		// surviving shadow. Generation-scoped on both sides: a newer staging
-		// that already replaced this one is never suppressed by it.
-		// Fence whenever the marker is not durable, even when the removal
-		// reported "not removed": a concurrent shadow write may have replaced
-		// the generation, and an unfenced WAL frame beside a live shadow is
-		// exactly what recovery must not resurrect. No-op if a newer Put
-		// already advanced the generation.
-		fenceShadowGen := entry.ShadowGen
-		if !retained && !removalFailed {
-			// The shadow is durably gone, so settle has nothing to remove.
-			fenceShadowGen = 0
-		}
-		marked, err := cq.index.MarkCommittedIfPutGeneration(entry.Path, entry.PendingIndexGen, fenceShadowGen)
-		switch {
-		case err != nil:
-			// No durable fence was established, so the pending entry must not be
-			// deleted while its shadow can still replay: keep it for retry.
-			keepPending = true
-			safeLogPrintf("commit queue: replay fence for %s failed: %v (pending entry kept)", entry.Path, err)
-		case marked:
-			safeLogPrintf("commit queue: shadow survived the cleanup for %s after a non-durable commit marker; replay fenced as committed", entry.Path)
-		}
-	}
 	cq.mu.Lock()
 	entry.settled = true
 	cq.mu.Unlock()
-	if cq.index != nil && !keepPending {
-		if entry.PendingIndexGen != 0 {
-			cq.index.RemoveIfPutGeneration(entry.Path, entry.PendingIndexGen)
-		}
-	}
 	if cq.OnCleanup != nil {
 		cq.OnCleanup(entry)
 	}
