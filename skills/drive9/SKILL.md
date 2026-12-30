@@ -15,8 +15,8 @@ Drive9 is an open-source (Apache-2.0) persistent workspace filesystem and unifie
 
 | Workload | Drive9 Primitive | Mechanism & Boundary |
 | --- | --- | --- |
-| Single agent or local build loop (sole writer) | `drive9 mount --exclusive` (FUSE) | `1h` local metadata cache TTLs, `readdir` prefetch, `50ms` small-file batching; client-side sole-writer optimization (unsafe with concurrent external writers) |
-| Multiple agents / sandboxes + laptop sharing live files | `drive9 mount` (default `--exclusive=false`) | Multi-mount POSIX FUSE with real-time Server-Sent Events (SSE) cache invalidation; use disjoint worker subdirs (same-file edits do not auto-merge) |
+| Single agent or local build loop (sole writer) | `drive9 mount --mode=fuse --exclusive` (FUSE default on `main`) | `1h` local metadata cache TTLs, `readdir` prefetch, `50ms` small-file batching; client-side sole-writer optimization (unsafe with concurrent external writers) |
+| Multiple agents / sandboxes + laptop sharing live files | `drive9 mount --mode=fuse --exclusive=false` (FUSE; or default macOS/Windows WebDAV) | Multi-mount live sync with real-time Server-Sent Events (SSE) cache invalidation (do not pass `--exclusive` on WebDAV); use disjoint worker subdirs |
 | Competing agents editing overlapping repo files | `drive9 fs layer create/merge` | Copy-on-Write LayerFS branch per agent; server-side `409 MERGE_CONFLICT` check on merge |
 | Multi-file SDK publish without torn intermediate state | `client.transaction` / `Client.Transaction` | Managed LayerFS staging + single TiDB commit; auto-cleanup on error/conflict |
 | Running commands without managing VMs or containers | `drive9 exec` / `client.exec` / `drive9/just-bash` | Unified `/workspace` runtime: pre-start server routing between lightweight virtual shell (no sandbox startup when eligible) and warm/fresh Linux sandboxes (plus in-process `Drive9Fs`) |
@@ -89,28 +89,29 @@ drive9 fs find / -name "*.md" -tag topic=pricing
 Mount a persistent Drive9 workspace locally or across multiple sandboxes simultaneously. Linux defaults to FUSE; macOS and Windows default to WebDAV unless `--mode=fuse` is specified on macOS (with FUSE installed):
 
 ```bash
-# Multi-mount live agent sync (default --exclusive=false; SSE cache invalidation active)
-mkdir -p ~/drive9-workspace
-drive9 mount :/ ~/drive9-workspace
-
-# Single-mount sole-writer acceleration (FUSE only; assumes zero concurrent external writers)
+# Single-mount sole-writer acceleration (FUSE default on main; explicit flag works across CLI versions)
+mkdir -p ~/drive9-sole-writer
 drive9 mount --mode=fuse --exclusive :/ ~/drive9-sole-writer
+
+# Multi-mount live agent sync over FUSE (pass --mode=fuse --exclusive=false on each concurrent FUSE mount)
+mkdir -p ~/drive9-workspace
+drive9 mount --mode=fuse --exclusive=false :/ ~/drive9-workspace
 
 # Flush FUSE writeback buffers before handoff or unmount (FUSE mounts only)
 drive9 mount drain ~/drive9-workspace
 drive9 umount --require-drain ~/drive9-workspace
 
-# Default macOS WebDAV mount (no writeback drain command needed)
+# Default macOS WebDAV mount (shared without --exclusive; WebDAV rejects --exclusive)
 drive9 mount :/ ~/drive9-workspace
 drive9 umount ~/drive9-workspace
 
-# Default Windows WebDAV mount (uses a drive letter)
+# Default Windows WebDAV mount (uses a drive letter; do not pass --exclusive)
 drive9 mount :/ X:
 drive9 umount X:
 ```
 
-- **Multi-mount live sync (`--exclusive=false`, default)**: Safe when a developer laptop, multiple agent sandboxes, and out-of-band `drive9 fs` / MCP / SDK writes share one workspace. SSE change streams invalidate cached directory listings and file blocks automatically across active mounts. Best for sequential handoffs and parallel workers writing to disjoint subdirectories (e.g. `:/runs/job-1/worker-a/`, `:/runs/job-1/worker-b/`). Concurrent edits to the exact same file do not auto-merge.
-- **Single-mount sole-writer mode (`--exclusive`, FUSE only)**: Extends kernel/local `attr`, `entry`, and `dir` cache TTLs to `1h`, enables `readdir` prefetch and `50ms` small-file writeback batching, disables SSE, and unlocks opt-in Linux `--kernel-writeback-cache`. Use only when a single FUSE mount is the sole writer (`--exclusive` does not block external writers on the server). Pass `--read-only` (FUSE only; rejected by default macOS/Windows WebDAV) for pure reader mounts.
+- **Single-mount sole-writer mode (`--exclusive`, FUSE default on `main`)**: Extends kernel/local `attr`, `entry`, and `dir` cache TTLs to `1h`, enables `readdir` prefetch and `50ms` small-file writeback batching, and disables remote SSE. Suitable for a sole writer or sequential handoffs (`umount` on one sandbox before `mount` on the next). Do not keep `--exclusive` enabled when other mounts or API/MCP clients write concurrently (`--exclusive` does not block external writers on the server). Pass `--read-only` (FUSE only; rejected by default macOS/Windows WebDAV) for pure reader mounts.
+- **Multi-mount live sync (`--mode=fuse --exclusive=false` on FUSE; default WebDAV on macOS/Windows)**: Because FUSE defaults to `--exclusive=true` on `main`, pass `--mode=fuse --exclusive=false` on every concurrent FUSE mount so SSE change streams stay active and invalidate cached directory listings and file blocks automatically across active mounts and out-of-band `drive9 fs` / MCP / SDK writes (do not pass `--exclusive` on default macOS/Windows WebDAV mounts). Best for parallel workers writing to disjoint subdirectories (e.g. `:/runs/job-1/worker-a/`, `:/runs/job-1/worker-b/`). Concurrent edits to the exact same file do not auto-merge.
 
 ## 3. LayerFS Copy-on-Write Branches, Transactions & Scoped Handoffs
 
