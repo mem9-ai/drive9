@@ -415,6 +415,197 @@ func TestChmodAfterStagedModeRetired(t *testing.T) {
 	}
 }
 
+func TestChmodDuringParentRenameAndReuse(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		queue    bool
+		moved    bool
+		pathname bool
+		sibling  bool
+		reopen   bool
+		external bool
+	}{
+		{name: "cache/landed"},
+		{name: "cache/moved", moved: true},
+		{name: "cache/reopened", moved: true, reopen: true},
+		{name: "cache/sibling", moved: true, sibling: true},
+		{name: "queue/landed", queue: true},
+		{name: "queue/moved", queue: true, moved: true},
+		{name: "queue/reopened", queue: true, moved: true, reopen: true},
+		{name: "queue/sibling", queue: true, moved: true, sibling: true},
+		{name: "cache/pathname", moved: true, pathname: true},
+		{name: "queue/pathname", queue: true, moved: true, pathname: true},
+		{name: "cache/external-replacement", external: true},
+		{name: "queue/external-replacement", queue: true, external: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			const old, dst = "/d/a", "/d2/a"
+			b := testbackend.NewBackend()
+			b.SeedDir("/d", 0o755)
+			var ch *fs.Chain
+			var wb *Writeback
+			if tc.queue {
+				ch, wb = newUploadStack(t, b, Options{Policy: PolicyWriteBack, WriteCacheDir: t.TempDir()})
+				wb.wbCacheMaxBytes = 1
+			} else {
+				// Without a queue, directory rename moves cached descendants
+				// instead of synchronously landing them before the RPC.
+				ch, wb, _ = newWriteCacheStack(t, PolicyWriteBack, b)
+			}
+			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+			allowFirst, allowRest := make(chan struct{}), make(chan struct{})
+			resumeFirst := sync.OnceFunc(func() { close(allowFirst) })
+			resumeRest := sync.OnceFunc(func() { close(allowRest) })
+			t.Cleanup(resumeFirst)
+			t.Cleanup(resumeRest)
+			if tc.queue {
+				wb.queue.BeforeUpload = func(ctx context.Context, _ string) error {
+					select {
+					case <-allowFirst:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+			}
+			stage := func(payload string, mode uint32) fs.Handle {
+				t.Helper()
+				h := createModeFile(t, ch, old, mode)
+				if err := h.Write(ctx, 0, []byte(payload)); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if meta, track := wb.pendingMetaTrack(old); meta == nil || (track == pendingGenQueue) != tc.queue {
+					t.Fatalf("unexpected staging at %s: %+v, track %d", old, meta, track)
+				}
+				return h
+			}
+			openReader := func() fs.Handle {
+				t.Helper()
+				res, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpCreate, Path: old, Flags: syscall.O_RDONLY})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return res.Handle
+			}
+			var reader fs.Handle
+			if tc.sibling {
+				b.Seed(old, []byte("base"))
+				reader = openReader()
+			}
+			a := stage("original A", 0o664)
+			if tc.reopen {
+				reader = openReader()
+			}
+			op := &fs.Op{Kind: fs.OpSetAttr, Path: old, Size: -1, Mode: 0o444, HasMode: true}
+			if reader != nil {
+				op.Handle = reader
+			} else if !tc.pathname {
+				op.Handle = a
+			}
+			var replacement fs.Handle
+			installTestGateHook(t, wb, func(gate string) {
+				if gate != "chmod:beforeStagedMode" {
+					return
+				}
+				if tc.queue {
+					// Rename drains queued children. Leave A's shadow and
+					// pending entry for the descendant transfer to re-enqueue.
+					if tc.moved {
+						if err := wb.queue.CancelPathPreserveLocal(old); err != nil {
+							t.Fatal(err)
+						}
+					}
+					resumeFirst()
+					if err := wb.queue.WaitIdle(ctx); err != nil {
+						t.Fatal(err)
+					}
+					// Park the next workers BEFORE they take the path locks
+					// that rename needs to finish checking the old subtree.
+					wb.queue.PathLock = func(path string) func() {
+						<-allowRest
+						return wb.pathLocks.lock(path)
+					}
+				} else if !tc.moved {
+					if err := wb.uploader.UploadSync(ctx, old); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.external {
+					// Another mount moves A. Its descriptor still has the
+					// old path, so rechecking h.path alone cannot protect B.
+					b.SeedDir("/d2", 0o755)
+					b.SeedHardlink(old, dst)
+					b.Remove(old)
+				} else if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpRename, Path: "/d", Path2: "/d2"}); err != nil {
+					t.Fatal(err)
+				}
+				if wb.hasPendingLocalState(old) || wb.hasPendingLocalState(dst) != tc.moved {
+					t.Fatal("rename did not leave the expected staged image")
+				}
+				if !tc.moved {
+					if n, ok := b.Node(dst); !ok || n.Mode&0o777 != 0o664 {
+						t.Fatalf("expected A to land with its create mode, got %+v", n)
+					}
+				}
+				if !tc.external {
+					b.SeedDir("/d", 0o755)
+				}
+				replacement = stage("replacement B", 0o600)
+			})
+			if _, err := ch.Dispatch(ctx, op); err != nil {
+				t.Fatal(err)
+			}
+			if replacement == nil {
+				t.Fatal("chmod bypassed the staged mode gate")
+			}
+			wantA, wantB := uint32(0o444), uint32(0o600)
+			if tc.pathname {
+				wantA, wantB = 0o664, 0o444
+				h := writebackHandleOf(a)
+				h.mu.Lock()
+				seq := h.modeSeq
+				h.mu.Unlock()
+				if seq != 0 {
+					t.Error("pathname chmod modified the moved handle")
+				}
+			}
+			if m, ok := wb.pendingMeta(old); !ok || !m.HasMode || m.Mode != wantB {
+				t.Fatalf("B's staged mode = %+v, want %04o", m, wantB)
+			}
+			if tc.moved {
+				if m, ok := wb.pendingMeta(dst); !ok || !m.HasMode || m.Mode != wantA {
+					t.Fatalf("A's staged mode = %+v, want %04o", m, wantA)
+				}
+			}
+			resumeRest()
+			if reader != nil {
+				if err := reader.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, h := range []fs.Handle{replacement, a} {
+				if err := h.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n, ok := b.Node(dst); !ok || n.Mode&0o777 != wantA || string(n.Data) != "original A" {
+				t.Errorf("%s = %+v, want A with mode %04o", dst, n, wantA)
+			}
+			if n, ok := b.Node(old); !ok || n.Mode&0o777 != wantB || string(n.Data) != "replacement B" {
+				t.Errorf("%s = %+v, want B with mode %04o", old, n, wantB)
+			}
+		})
+	}
+}
+
 func TestPathnameTruncateRechecksLiveDirtySiblingAfterReleaseWait(t *testing.T) {
 	b := testbackend.NewBackend()
 	b.Seed("/sib.txt", []byte("seed"))

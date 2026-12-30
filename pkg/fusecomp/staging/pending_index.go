@@ -446,11 +446,8 @@ func (idx *PendingIndex) RenamePending(oldPath, newPath string) bool {
 		return false
 	}
 	// Copy fields under read lock.
-	gen := idx.nextGen.Add(1)
 	newMeta := cloneWriteBackMeta(meta)
-	newMeta.Path = newPath
-	newMeta.Generation = gen
-	newMeta.PutGeneration = gen
+	newMeta.rename(newPath, idx.nextGen.Add(1))
 	idx.mu.RUnlock()
 
 	// Persist new meta to disk BEFORE updating memory so that crash
@@ -603,11 +600,8 @@ func (idx *PendingIndex) prepareConflictTransferLocked(oldPath, newPath string, 
 	} else if expectedNewGen != 0 {
 		return nil, nil, false, false, nil
 	}
-	gen := idx.nextGen.Add(1)
 	clone := cloneWriteBackMeta(src)
-	clone.Path = newPath
-	clone.Generation = gen
-	clone.PutGeneration = gen
+	clone.rename(newPath, idx.nextGen.Add(1))
 	// A live source was flipped to a marker at Begin so recovery cannot
 	// re-drive the old name; the prepared clone keeps the LIVE kind the
 	// destination must carry.
@@ -1241,11 +1235,8 @@ func (idx *PendingIndex) PrepareRename(oldPath, newPath string) (*WriteBackMeta,
 		idx.mu.RUnlock()
 		return nil, nil
 	}
-	gen := idx.nextGen.Add(1)
 	newMeta := cloneWriteBackMeta(meta)
-	newMeta.Path = newPath
-	newMeta.Generation = gen
-	newMeta.PutGeneration = gen
+	newMeta.rename(newPath, idx.nextGen.Add(1))
 	idx.mu.RUnlock()
 
 	metaBytes, err := json.Marshal(&newMeta)
@@ -1417,12 +1408,18 @@ func (idx *PendingIndex) UpdateMode(remotePath string, mode uint32) error {
 // UpdateModeIfPending reports whether a publishable entry accepted the mode.
 // The path lock orders this decision against RemoveIfGeneration.
 func (idx *PendingIndex) UpdateModeIfPending(remotePath string, mode uint32) (bool, error) {
+	return idx.UpdateModeIfImage(remotePath, 0, mode)
+}
+
+// UpdateModeIfImage checks the descriptor's image under the same lock as
+// Put and rename. A zero imageGen selects the current pathname.
+func (idx *PendingIndex) UpdateModeIfImage(remotePath string, imageGen uint64, mode uint32) (bool, error) {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
 	idx.mu.RLock()
 	meta, ok := idx.items[remotePath]
-	if !ok || meta.Kind == PendingConflict || meta.LayerClean {
+	if !ok || meta.Kind == PendingConflict || meta.LayerClean || imageGen != 0 && meta.ImageGen() != imageGen {
 		idx.mu.RUnlock()
 		return false, nil
 	}

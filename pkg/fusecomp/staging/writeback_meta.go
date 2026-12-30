@@ -219,6 +219,9 @@ type WriteBackMeta struct {
 	// LiveChecksum binds only the actual uploader payload to this live
 	// snapshot id (main's liveChecksum): process-local, never serialized.
 	LiveChecksum string `json:"-"`
+	// Open descriptors do not survive restart, so the image's original
+	// generation only needs to follow in-memory renames.
+	originalPutGen uint64
 }
 
 // HasCreate reports whether this upload must resume a checkpointed create.
@@ -522,6 +525,17 @@ func (m *WriteBackMeta) PutGen() uint64 {
 		return m.PutGeneration
 	}
 	return m.Generation
+}
+
+// ImageGen identifies the same staged payload across local renames and
+// metadata changes, within its own index or cache.
+func (m *WriteBackMeta) ImageGen() uint64 {
+	return cmp.Or(m.originalPutGen, m.PutGen())
+}
+
+func (m *WriteBackMeta) rename(path string, gen uint64) {
+	m.originalPutGen = m.ImageGen()
+	m.Path, m.Generation, m.PutGeneration = path, gen, gen
 }
 
 func (c *WriteBackCache) deleteMetaLocked(remotePath string) {
@@ -948,12 +962,18 @@ func (c *WriteBackCache) UpdateMode(remotePath string, mode uint32) error {
 // UpdateModeIfPending returns the staged size and whether the mode was
 // persisted, so callers can distinguish a retired image from a successful edit.
 func (c *WriteBackCache) UpdateModeIfPending(remotePath string, mode uint32) (int64, bool, error) {
+	return c.UpdateModeIfImage(remotePath, 0, mode)
+}
+
+// UpdateModeIfImage checks the descriptor's image under the same lock as
+// Put and RenamePending. A zero imageGen selects the current pathname.
+func (c *WriteBackCache) UpdateModeIfImage(remotePath string, imageGen uint64, mode uint32) (int64, bool, error) {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
-	if !ok || meta.Kind == PendingConflict || meta.LayerClean {
+	if !ok || meta.Kind == PendingConflict || meta.LayerClean || imageGen != 0 && meta.ImageGen() != imageGen {
 		c.mu.Unlock()
 		return 0, false, nil
 	}
@@ -1273,10 +1293,7 @@ func (c *WriteBackCache) renamePendingLocked(oldPath, newPath string, mutate fun
 	}
 
 	// Write new .meta with updated path and fresh generation.
-	newGen := c.nextGen.Add(1)
-	updated.Path = newPath
-	updated.Generation = newGen
-	updated.PutGeneration = newGen
+	updated.rename(newPath, c.nextGen.Add(1))
 	if mutate != nil {
 		mutate(&updated)
 	}
