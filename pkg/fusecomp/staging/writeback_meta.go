@@ -152,6 +152,7 @@ type WriteBackMeta struct {
 	PutGeneration    uint64      `json:"put_generation,omitempty"`
 	Kind             PendingKind `json:"kind"`
 	BaseRev          int64       `json:"base_rev,omitempty"`
+	ResourceID       string      `json:"resource_id,omitempty"` // Upload completion identity for PendingChmod.
 	ShadowSpill      bool        `json:"shadow_spill,omitempty"`
 	Mode             uint32      `json:"mode,omitempty"`
 	HasMode          bool        `json:"has_mode,omitempty"`
@@ -986,7 +987,7 @@ func (c *WriteBackCache) RebasePendingNew(remotePath string, baseRev int64) erro
 // the chmod step remains. The generation guard prevents an old upload from
 // overwriting metadata for a newer local write.
 // Acquires per-path lock to serialize .meta writes with concurrent Put.
-func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64) (bool, error) {
+func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64, resourceID string) (bool, error) {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 
@@ -999,6 +1000,7 @@ func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64) 
 	updated := cloneWriteBackMeta(meta)
 	updated.Kind = PendingChmod
 	updated.BaseRev = 0
+	updated.ResourceID = resourceID
 	updated.Generation = c.nextGen.Add(1)
 	metaPath := c.MetaFile(remotePath)
 	c.mu.Unlock()

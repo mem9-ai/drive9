@@ -561,10 +561,11 @@ type BatchWriteItem struct {
 // The server contract was introduced in https://github.com/tidbcloud/fs/pull/189;
 // see docs/design/fuse-durability-policy.md for client fallback semantics.
 type BatchWriteResult struct {
-	Path     string `json:"path"`
-	Status   int    `json:"status"`
-	Error    string `json:"error,omitempty"`
-	Revision int64  `json:"revision,omitempty"`
+	Path       string `json:"path"`
+	Status     int    `json:"status"`
+	Error      string `json:"error,omitempty"`
+	Revision   int64  `json:"revision,omitempty"`
+	ResourceID string `json:"resource_id,omitempty"`
 }
 
 // OK reports whether the per-path batch write result is successful.

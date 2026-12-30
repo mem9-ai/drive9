@@ -293,7 +293,7 @@ func TestChmodOnlyConsumerAcknowledgesNewCreate(t *testing.T) {
 	var contentEvents atomic.Int32
 	bus.On(fs.EventLanded, func(fs.Event) { contentEvents.Add(1) })
 	chain, wb := newUploadStack(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Has("chmod") && rejectMode.Load() {
+		if r.URL.Path == "/v2/meta/setattr" && rejectMode.Load() {
 			http.Error(w, "chmod denied", http.StatusInternalServerError)
 			return
 		}
@@ -359,7 +359,7 @@ func TestFailedChmodAcknowledgesActualRevisionBeforeForeignWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			chain, wb := newUploadStack(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Has("chmod") && rejectMode.Load() {
+				if r.URL.Path == "/v2/meta/setattr" && rejectMode.Load() {
 					http.Error(w, "chmod denied", http.StatusInternalServerError)
 					return
 				}

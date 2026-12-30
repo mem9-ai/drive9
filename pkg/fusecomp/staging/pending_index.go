@@ -1354,7 +1354,7 @@ func (idx *PendingIndex) UpdateSize(remotePath string, size int64) {
 // MarkUploaded makes subsequent UpdateMode calls chmod-only, including those
 // racing the commit marker. If a chmod is outstanding, persist it before the
 // RPC. Otherwise the queue's normal commit marker is the only sync needed.
-func (idx *PendingIndex) MarkUploaded(remotePath string, putGen uint64, committedRev int64, appliedMode *uint32) error {
+func (idx *PendingIndex) MarkUploaded(remotePath string, putGen uint64, committedRev int64, resourceID string, appliedMode *uint32) error {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
@@ -1367,6 +1367,7 @@ func (idx *PendingIndex) MarkUploaded(remotePath string, putGen uint64, committe
 	updated := cloneWriteBackMeta(meta)
 	updated.Kind = PendingChmod
 	updated.BaseRev = committedRev
+	updated.ResourceID = resourceID
 	if !updated.HasMode || (appliedMode != nil && updated.Mode == *appliedMode) {
 		idx.items[remotePath] = &updated
 		idx.mu.Unlock()
@@ -1384,6 +1385,7 @@ func (idx *PendingIndex) MarkUploaded(remotePath string, putGen uint64, committe
 			fallback := cloneWriteBackMeta(cur)
 			fallback.Kind = PendingChmod
 			fallback.BaseRev = committedRev
+			fallback.ResourceID = resourceID
 			idx.items[remotePath] = &fallback
 		}
 		idx.mu.Unlock()

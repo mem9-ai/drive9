@@ -867,11 +867,15 @@ func TestCommitQueueRetriesPostUploadChmodNotFound(t *testing.T) {
 		case r.Method == http.MethodPut:
 			putCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok","revision":9}`))
+			_, _ = w.Write([]byte(`{"status":"ok","revision":9,"resource_id":"uploaded"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr":
+			// A legacy server has no setattr endpoint. Only this immediate
+			// attempt may fall back to the pathname.
+			chmodCalls.Add(1)
+			http.NotFound(w, r)
 		case r.Method == http.MethodPost && r.URL.RawQuery == "chmod":
-			if chmodCalls.Add(1) == 1 {
-				http.Error(w, "not found", http.StatusNotFound)
-				return
+			if chmodCalls.Add(1) != 2 {
+				t.Error("expected one pathname chmod after the missing setattr endpoint")
 			}
 			w.WriteHeader(http.StatusOK)
 		default:
@@ -928,8 +932,8 @@ func TestCommitQueueChmodFailureKeepsPendingState(t *testing.T) {
 		switch {
 		case r.Method == http.MethodPut:
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok","revision":9}`))
-		case r.Method == http.MethodPost && r.URL.RawQuery == "chmod":
+			_, _ = w.Write([]byte(`{"status":"ok","revision":9,"resource_id":"uploaded"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr":
 			http.Error(w, "chmod failed", http.StatusInternalServerError)
 		default:
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
@@ -965,7 +969,7 @@ func TestCommitQueueChmodFailureKeepsPendingState(t *testing.T) {
 	if err := staging.ReplayJournalIntoPending(ledger.Journal, restart.Pending, restart.Shadow); err != nil {
 		t.Fatal(err)
 	}
-	if meta, ok := restart.Pending.GetMeta(path); !ok || meta.Kind != staging.PendingChmod || meta.Mode != 0o755 || meta.BaseRev != 9 {
+	if meta, ok := restart.Pending.GetMeta(path); !ok || meta.Kind != staging.PendingChmod || meta.ResourceID != "uploaded" || meta.Mode != 0o755 || meta.BaseRev != 9 {
 		t.Fatalf("replayed chmod = %+v", meta)
 	}
 }

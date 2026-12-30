@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/fusecomp/staging"
 )
 
@@ -646,15 +647,16 @@ func TestWriteBackUploader_ChmodFailureRetryDoesNotReuploadData(t *testing.T) {
 				http.Error(w, "unexpected data reupload", http.StatusConflict)
 				return
 			}
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && r.URL.RawQuery == "chmod":
+			_, _ = w.Write([]byte(`{"revision":1,"resource_id":"uploaded"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr":
 			if chmodCalls.Add(1) == 1 {
 				http.Error(w, "chmod failed", http.StatusInternalServerError)
 				return
 			}
-			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"attr":{"node_id":"uploaded","mode":493}}`))
 		default:
-			w.WriteHeader(http.StatusOK)
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
 		}
 	}))
 	defer ts.Close()
@@ -672,8 +674,8 @@ func TestWriteBackUploader_ChmodFailureRetryDoesNotReuploadData(t *testing.T) {
 	if !ok {
 		t.Fatal("cache metadata should be retained after first chmod failure")
 	}
-	if meta.Kind != staging.PendingChmod {
-		t.Fatalf("meta kind after first attempt = %v, want staging.PendingChmod", meta.Kind)
+	if meta.Kind != staging.PendingChmod || meta.ResourceID != "uploaded" {
+		t.Fatalf("pending chmod after first attempt = %+v", meta)
 	}
 
 	uploader.Submit("/mode-retry.txt")
@@ -696,18 +698,9 @@ func TestWriteBackUploader_ChmodFailureRetryDoesNotReuploadData(t *testing.T) {
 // Regression test for: GetMetaAndView would prune the entry when .dat is missing,
 // silently dropping the pending chmod.
 func TestWriteBackUploader_PendingChmodWithMissingDat(t *testing.T) {
-	var chmodCalls atomic.Int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPut:
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && r.URL.RawQuery == "chmod":
-			chmodCalls.Add(1)
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusOK)
-		}
-	}))
+	b := testbackend.NewBackend()
+	b.Seed("/chmod-no-dat.txt", []byte("data"))
+	ts := httptest.NewServer(b)
 	defer ts.Close()
 
 	dir := t.TempDir()
@@ -719,7 +712,7 @@ func TestWriteBackUploader_PendingChmodWithMissingDat(t *testing.T) {
 	// data upload succeeded but chmod failed).
 	_ = cache.PutWithBaseRevAndMode("/chmod-no-dat.txt", []byte("data"), 4, staging.PendingNew, 0, 0o755, true)
 	gen := cache.MetaGeneration("/chmod-no-dat.txt")
-	updated, err := cache.MarkChmodPending("/chmod-no-dat.txt", gen)
+	updated, err := cache.MarkChmodPending("/chmod-no-dat.txt", gen, b.ObjectID("/chmod-no-dat.txt"))
 	if err != nil || !updated {
 		t.Fatalf("MarkChmodPending: updated=%v err=%v", updated, err)
 	}
@@ -738,8 +731,11 @@ func TestWriteBackUploader_PendingChmodWithMissingDat(t *testing.T) {
 	uploader.Submit("/chmod-no-dat.txt")
 	uploader.DrainAll()
 
-	if got := chmodCalls.Load(); got != 1 {
+	if got := b.Requests()["POST /v2/meta/setattr"]; got != 1 {
 		t.Fatalf("chmod calls = %d, want 1", got)
+	}
+	if n, ok := b.Node("/chmod-no-dat.txt"); !ok || n.Mode != 0o755 {
+		t.Fatalf("remote after chmod = %+v", n)
 	}
 	if _, ok := cache.GetMeta("/chmod-no-dat.txt"); ok {
 		t.Fatal("cache metadata should be removed after staging.PendingChmod succeeds")
@@ -749,18 +745,9 @@ func TestWriteBackUploader_PendingChmodWithMissingDat(t *testing.T) {
 // TestWriteBackUploader_UploadSyncPendingChmodWithMissingDat is the same
 // regression test but for the UploadSync (fsync/rename) path.
 func TestWriteBackUploader_UploadSyncPendingChmodWithMissingDat(t *testing.T) {
-	var chmodCalls atomic.Int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPut:
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && r.URL.RawQuery == "chmod":
-			chmodCalls.Add(1)
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusOK)
-		}
-	}))
+	b := testbackend.NewBackend()
+	b.Seed("/sync-chmod-no-dat.txt", []byte("data"))
+	ts := httptest.NewServer(b)
 	defer ts.Close()
 
 	dir := t.TempDir()
@@ -770,7 +757,7 @@ func TestWriteBackUploader_UploadSyncPendingChmodWithMissingDat(t *testing.T) {
 
 	_ = cache.PutWithBaseRevAndMode("/sync-chmod-no-dat.txt", []byte("data"), 4, staging.PendingNew, 0, 0o755, true)
 	gen := cache.MetaGeneration("/sync-chmod-no-dat.txt")
-	updated, err := cache.MarkChmodPending("/sync-chmod-no-dat.txt", gen)
+	updated, err := cache.MarkChmodPending("/sync-chmod-no-dat.txt", gen, b.ObjectID("/sync-chmod-no-dat.txt"))
 	if err != nil || !updated {
 		t.Fatalf("MarkChmodPending: updated=%v err=%v", updated, err)
 	}
@@ -785,8 +772,11 @@ func TestWriteBackUploader_UploadSyncPendingChmodWithMissingDat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UploadSync returned error: %v", err)
 	}
-	if got := chmodCalls.Load(); got != 1 {
+	if got := b.Requests()["POST /v2/meta/setattr"]; got != 1 {
 		t.Fatalf("chmod calls = %d, want 1", got)
+	}
+	if n, ok := b.Node("/sync-chmod-no-dat.txt"); !ok || n.Mode != 0o755 {
+		t.Fatalf("remote after chmod = %+v", n)
 	}
 	if _, ok := cache.GetMeta("/sync-chmod-no-dat.txt"); ok {
 		t.Fatal("cache metadata should be removed after staging.PendingChmod succeeds")

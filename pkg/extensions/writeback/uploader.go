@@ -860,6 +860,7 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	threshold := u.directPutThreshold()
 	useDirectPUT := meta.Size == 0 || (threshold > 0 && meta.Size < threshold)
 	put := func(ctx context.Context, rev int64) (int64, error) {
+		ctx = client.WithCompletedResourceSink(ctx, &meta.ResourceID)
 		if useDirectPUT {
 			return u.client.WriteCtxConditionalWithRevision(ctx, u.remotePath(localPath), data, rev)
 		}
@@ -896,14 +897,12 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 		meta.LiveChecksum = payloadChecksum(data)
 	}
 	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
-	chmodCtx, chmodCancel := context.WithTimeout(ctx, 30*time.Second)
-	err = u.applyMode(chmodCtx, meta)
-	chmodCancel()
+	err = u.applyMode(ctx, meta)
 	if err != nil {
 		if u.perf != nil {
 			u.perf.uploaderFailure.add(1)
 		}
-		updated, markErr := u.cache.MarkChmodPending(localPath, gen)
+		updated, markErr := u.cache.MarkChmodPending(localPath, gen, meta.ResourceID)
 		if retry != nil && retry.putGen == meta.PutGen() {
 			if markErr == nil && updated {
 				retry.chmodOnly = true
@@ -960,27 +959,7 @@ func (u *WriteBackUploader) applyMode(ctx context.Context, meta *staging.WriteBa
 	if meta == nil || !shouldApplyRemoteMode(meta.Kind, meta.HasMode, meta.Mode) {
 		return nil
 	}
-	mode := meta.Mode & posixPermissionModeMask
-	remoteMode := remoteChmodMode(mode)
-	err := retryPostUploadMode(ctx, func() error {
-		start := time.Now()
-		applyErr := u.client.ChmodCtx(ctx, u.remotePath(meta.Path), remoteMode)
-		if u.perf != nil {
-			u.perf.recordRemoteOp(perfRemoteMutation, applyErr, time.Since(start), 0)
-		}
-		return applyErr
-	})
-	if err != nil {
-		// The same rule as the commit queue: the content is already uploaded, and a token
-		// that may not chmod (an fs_scoped mount) can never succeed here, so retrying
-		// would keep the mode pending for ever. Drop it with a warning instead.
-		if client.IsForbidden(err) {
-			safeLogPrintf("writeback upload: chmod denied for %s (token may not chmod); proceeding without mode update", meta.Path)
-			return nil
-		}
-		return fmt.Errorf("writeback upload chmod %s to %o: %w", meta.Path, mode, err)
-	}
-	return nil
+	return applyPostUploadMode(ctx, u.client, u.perf, u.remotePath(meta.Path), meta.ResourceID, meta.Mode, meta.Kind != staging.PendingChmod)
 }
 
 func (u *WriteBackUploader) directPutThreshold() int64 {
@@ -1303,20 +1282,19 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 			continue
 		}
 		committedRev := res.Revision
+		c.meta.ResourceID = res.ResourceID
 		u.recordLanding(c.path, c.data, committedRev, c.meta)
 		if u.OnSuccess != nil && c.meta.LineageTrusted() && c.meta.SnapshotID != "" && c.meta.Size == int64(len(c.data)) && len(c.data) <= 1<<20 {
 			c.meta.LiveChecksum = payloadChecksum(c.data)
 		}
 		committedRev = committedRevisionForExpectedRevision(c.expectedRev, committedRev)
 		if !remoteItems[i].HasMode {
-			chmodCtx, chmodCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			modeErr := u.applyMode(chmodCtx, c.meta)
-			chmodCancel()
+			modeErr := u.applyMode(context.Background(), c.meta)
 			if modeErr != nil {
 				if u.perf != nil {
 					u.perf.uploaderFailure.add(1)
 				}
-				if updated, merr := u.cache.MarkChmodPending(c.path, c.gen); merr != nil {
+				if updated, merr := u.cache.MarkChmodPending(c.path, c.gen, c.meta.ResourceID); merr != nil {
 					safeLogPrintf("writeback upload chmod-pending meta update failed for %s: %v", c.path, merr)
 					c.release()
 					continue
@@ -1413,7 +1391,11 @@ func (u *WriteBackUploader) uploadAttempt(localPath string, retry *uploadRetry) 
 		return // Already uploaded or removed.
 	case staging.StagedViewPendingChmod:
 		err := u.applyPendingChmod(context.Background(), localPath, meta, meta.Generation)
-		u.scheduleRetry(localPath, meta.PutGen(), true, writebackRetryDelay(err, previous))
+		if delay := writebackRetryDelay(err, previous); delay > 0 {
+			u.scheduleRetry(localPath, meta.PutGen(), true, delay)
+		} else if err != nil {
+			safeLogPrintf("writeback: keeping pending chmod for %s: %v", localPath, err)
+		}
 		return
 	case staging.StagedViewNoData:
 		_ = u.stagedViewLost(localPath, viewErr)
@@ -1440,6 +1422,7 @@ func (u *WriteBackUploader) uploadAttempt(localPath string, retry *uploadRetry) 
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout(meta.Size))
 		defer cancel()
+		ctx = client.WithCompletedResourceSink(ctx, &meta.ResourceID)
 		start := time.Now()
 		committed, err := uploadBufferedRemoteFileWithRevision(ctx, u.client, u.remotePath(localPath), data, rev)
 		if u.perf != nil {
@@ -1472,14 +1455,12 @@ func (u *WriteBackUploader) uploadAttempt(localPath string, retry *uploadRetry) 
 		meta.LiveChecksum = payloadChecksum(data)
 	}
 	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
-	chmodCtx, chmodCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	modeErr := u.applyMode(chmodCtx, meta)
-	chmodCancel()
+	modeErr := u.applyMode(context.Background(), meta)
 	if modeErr != nil {
 		if u.perf != nil {
 			u.perf.uploaderFailure.add(1)
 		}
-		if updated, err := u.cache.MarkChmodPending(localPath, gen); err != nil {
+		if updated, err := u.cache.MarkChmodPending(localPath, gen, meta.ResourceID); err != nil {
 			safeLogPrintf("writeback upload chmod-pending meta update failed for %s: %v", localPath, err)
 			return
 		} else if updated {
@@ -1505,10 +1486,7 @@ func (u *WriteBackUploader) uploadAttempt(localPath string, retry *uploadRetry) 
 }
 
 func (u *WriteBackUploader) applyPendingChmod(ctx context.Context, localPath string, meta *staging.WriteBackMeta, gen uint64) error {
-	chmodCtx, chmodCancel := context.WithTimeout(ctx, 30*time.Second)
-	err := u.applyMode(chmodCtx, meta)
-	chmodCancel()
-	if err != nil {
+	if err := u.applyMode(ctx, meta); err != nil {
 		if u.perf != nil {
 			u.perf.uploaderFailure.add(1)
 		}

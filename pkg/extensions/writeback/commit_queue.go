@@ -1738,6 +1738,7 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 	if meta.Kind == staging.PendingChmod {
 		// The shadow is only needed for generation-scoped cleanup. Never
 		// publish its contents again, even if the remote file disappeared.
+		entry.LandedResourceID = meta.ResourceID
 		if cq.shadows != nil {
 			entry.ShadowGen = cq.shadows.EnsureActiveGeneration(path)
 		}
@@ -2488,7 +2489,7 @@ func (cq *CommitQueue) canAddToBatch(entry *CommitEntry, seenPaths map[string]st
 }
 
 func (cq *CommitQueue) batchWriteEligible(entry *CommitEntry) bool {
-	if cq == nil || entry == nil || cq.isEntryCanceled(entry) || entry.retryDelay != 0 || entry.ShadowSpill || cq.shadows == nil || cq.client == nil {
+	if cq == nil || entry == nil || cq.isEntryCanceled(entry) || entry.retryDelay != 0 || entry.modeRetryRev != nil || entry.ShadowSpill || cq.shadows == nil || cq.client == nil {
 		return false
 	}
 	if entry.Kind == staging.PendingOverwrite && entry.BaseRev <= 0 {
@@ -2650,6 +2651,7 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 			continue
 		}
 		if result.OK() {
+			entry.LandedResourceID = result.ResourceID
 			if err := cq.onCommitSuccessWithOptions(entry, entry.BaseRev, result.Revision, remoteItems[i].HasMode); err != nil {
 				safeLogPrintf("commit queue: batch post-upload failed for %s: %v", entry.Path, err)
 				cq.onCommitPostUploadFailure(entry, err)
@@ -3033,10 +3035,12 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 	// large files are taken over by extent sessions here; existing extent
 	// files commit incrementally through PATCH dirty blocks.
 	entry.ClassicObsEpoch = 0
+	entry.LandedResourceID = ""
 	if committedRev, handled, err := cq.uploadExtentEntry(ctx, entry, apiPath, expectedRevision); handled {
 		return committedRev, err
 	}
 	entry.ClassicObsEpoch = cq.currentClassicEpoch()
+	ctx = client.WithCompletedResourceSink(ctx, &entry.LandedResourceID)
 
 	// ShadowSpill entries: stream directly from shadow file to avoid loading
 	// multi-GiB files into memory. Uses io.SectionReader over the shadow fd.
@@ -3168,7 +3172,7 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 		appliedMode = new(defaultRegularFileMode)
 	}
 	if cq.index != nil && entry.PendingIndexGen != 0 {
-		if err := cq.index.MarkUploaded(entry.Path, entry.PendingIndexGen, committedRev, appliedMode); err != nil {
+		if err := cq.index.MarkUploaded(entry.Path, entry.PendingIndexGen, committedRev, entry.LandedResourceID, appliedMode); err != nil {
 			safeLogPrintf("commit queue: cannot persist pending chmod for %s: %v (continuing cleanup)", entry.Path, err)
 		}
 	}
@@ -3185,39 +3189,12 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 	return cq.finishCommit(entry, committedRev, appliedMode)
 }
 
-func (cq *CommitQueue) applyCommitMode(path string, mode uint32) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	mode &= posixPermissionModeMask
-	remoteMode := remoteChmodMode(mode)
-	err := retryPostUploadMode(ctx, func() error {
-		start := time.Now()
-		applyErr := cq.client.ChmodCtx(ctx, cq.remotePath(path), remoteMode)
-		if cq.perf != nil {
-			cq.perf.recordRemoteOp(perfRemoteMutation, applyErr, time.Since(start), 0)
-		}
-		return applyErr
-	})
-	switch {
-	case err == nil:
-		return nil
-	case client.IsNotFound(err):
-		// A concurrent write may have replaced the file.
-		safeLogPrintf("commit queue: post-upload chmod not found for %s (concurrent write likely replaced it); proceeding without mode update", path)
-	case client.IsForbidden(err):
-		// A scoped key may have permission to write data but not to chmod.
-		safeLogPrintf("commit queue: post-upload chmod denied for %s (token may not chmod); proceeding without mode update", path)
-	default:
-		return fmt.Errorf("%w: chmod %s to %o: %w", errCommitPostUpload, path, mode, err)
-	}
-	return nil
-}
-
 // finishCommit resumes post-upload work without repeating publication callbacks.
 func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, appliedMode *uint32) error {
 	// Handle chmods take the index path lock independently of cq.PathLock.
 	// PutGen identifies the payload. Generation identifies the mode we applied.
 	var markerErr error
+	allowPath := entry.modeRetryRev == nil && entry.Kind != staging.PendingChmod
 	for {
 		mode, hasMode := entry.Mode, entry.HasMode
 		var appliedMetaGen uint64
@@ -3237,12 +3214,13 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, appl
 		}
 
 		if hasMode && (appliedMode == nil || mode != *appliedMode) {
-			if err := cq.applyCommitMode(entry.Path, mode); err != nil {
+			if err := applyPostUploadMode(context.Background(), cq.client, cq.perf, cq.remotePath(entry.Path), entry.LandedResourceID, mode, allowPath); err != nil {
 				entry.modeRetryRev = &committedRev
-				return err
+				return fmt.Errorf("%w: %w", errCommitPostUpload, err)
 			}
 			appliedMode = &mode
 		}
+		allowPath = false
 
 		// A path-wide marker must never mask a newer pending WAL frame.
 		if cq.journal != nil {
@@ -3351,6 +3329,8 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 		return
 	}
 
+	// Both the create retry and LWW overwrite bypass uploadEntry.
+	entryCtx = client.WithCompletedResourceSink(entryCtx, &entry.LandedResourceID)
 	// ShadowSpill large files: full-memory ReadAll + bytes.Equal would OOM
 	// for multi-GiB files, so no LWW. But the idempotent case (crash after
 	// upload completed, before the local cleanup — the common large-file
@@ -3721,6 +3701,8 @@ func (cq *CommitQueue) finishIdempotentCommit(ctx context.Context, entry *Commit
 	// Idempotent conflict resolution verified content bytes without proving the
 	// server object is still in classic layout; do not seed classic cache here.
 	entry.ClassicObsEpoch = 0
+	// An equality read is not a fresh PUT that permits a pathname chmod.
+	entry.modeRetryRev = &rev
 	if err := cq.onCommitSuccess(entry, rev, rev); err != nil {
 		cq.onCommitPostUploadFailure(entry, err)
 	}

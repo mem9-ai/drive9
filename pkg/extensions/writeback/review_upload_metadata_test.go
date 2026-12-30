@@ -124,7 +124,7 @@ func TestSyncWithoutDataUploadDoesNotInventLanding(t *testing.T) {
 					t.Fatal(err)
 				}
 				gen := wb.wbCache.MetaGeneration("/f")
-				if updated, err := wb.wbCache.MarkChmodPending("/f", gen); err != nil || !updated {
+				if updated, err := wb.wbCache.MarkChmodPending("/f", gen, b.ObjectID("/f")); err != nil || !updated {
 					t.Fatalf("mark chmod pending: updated=%v err=%v", updated, err)
 				}
 			}
@@ -165,8 +165,8 @@ func TestSyncWithoutDataUploadDoesNotInventLanding(t *testing.T) {
 func TestUploadSyncChmodForbiddenDropsMode(t *testing.T) {
 	b := testbackend.NewBackend()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Has("chmod") {
-			http.Error(w, `{"error":"chmod is owner-only"}`, http.StatusForbidden)
+		if r.URL.Path == "/v2/meta/setattr" {
+			http.Error(w, `{"code":"ACCESS_DENIED","message":"chmod is owner-only"}`, http.StatusForbidden)
 			return
 		}
 		b.ServeHTTP(w, r)
@@ -205,7 +205,7 @@ func TestUploadSyncNoDataOutcomeMetadata(t *testing.T) {
 			var rejectMode atomic.Bool
 			rejectMode.Store(true)
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Has("chmod") && rejectMode.Load() {
+				if r.URL.Path == "/v2/meta/setattr" && rejectMode.Load() {
 					http.Error(w, "chmod denied", http.StatusInternalServerError)
 					return
 				}
@@ -269,7 +269,7 @@ func TestCreateChmodRetrySyncDoesNotRepublishContent(t *testing.T) {
 			var rejectMode atomic.Bool
 			rejectMode.Store(true)
 			handler := recorder.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Has("chmod") && rejectMode.Load() {
+				if r.URL.Path == "/v2/meta/setattr" && rejectMode.Load() {
 					http.Error(w, "chmod denied", http.StatusInternalServerError)
 					return
 				}

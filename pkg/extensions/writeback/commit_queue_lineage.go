@@ -513,6 +513,8 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 		return false, nil
 	}
 	safeLogPrintf("commit queue: stale payload for %s is byte-identical to durable rev %d; resolving the rejected entry as an already-landed duplicate", entry.Path, stat.Revision)
+	// A concurrent UpdateMode still needs an upload identity on this duplicate.
+	entry.modeRetryRev = &stat.Revision
 	if err := cq.onCommitSuccessWithOptions(entry, stat.Revision, stat.Revision, remoteModeApplied); err != nil {
 		cq.onCommitPostUploadFailure(entry, err)
 		return true, err

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -126,6 +127,64 @@ func releaseTimeout(size int64) time.Duration {
 
 func remoteChmodMode(mode uint32) uint32 {
 	return mode & remotePermissionModeMask
+}
+
+var errPendingChmodUnavailable = errors.New("cannot address uploaded inode for pending chmod")
+
+// applyPostUploadMode permits a legacy pathname chmod only immediately after
+// publication. A retry must target the original inode even if the name and
+// revision have both been reused.
+func applyPostUploadMode(ctx context.Context, cl *client.Client, perf *fusePerfCounters, path, resourceID string, mode uint32, allowPath bool) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	remoteMode := remoteChmodMode(mode)
+	var err error
+	var me *client.V2MetaError
+	usePath := resourceID == "" || cl.ViewBinding().LayerID != ""
+	if !usePath {
+		start := time.Now()
+		_, err = cl.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{NodeID: resourceID, Mode: &remoteMode})
+		perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
+		if errors.As(err, &me) {
+			// A bare 404 names the endpoint. Only NOT_FOUND names the inode.
+			if me.Code == client.V2MetaErrCodeNotFound {
+				safeLogPrintf("writeback: uploaded inode %s for %s is gone, skipping chmod", resourceID, path)
+				return nil
+			}
+			usePath = setAttrUnsupported(me)
+		}
+	}
+	if usePath {
+		if !allowPath {
+			if err != nil {
+				return fmt.Errorf("%w on %s: %v", errPendingChmodUnavailable, path, err)
+			}
+			return fmt.Errorf("%w on %s", errPendingChmodUnavailable, path)
+		}
+		start := time.Now()
+		err = cl.ChmodCtx(ctx, path, remoteMode)
+		perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
+		if client.IsNotFound(err) {
+			safeLogPrintf("writeback: post-upload chmod not found for %s, skipping mode update", path)
+			return nil
+		}
+	}
+	if client.IsForbidden(err) || (me != nil && me.StatusCode == http.StatusForbidden &&
+		(me.Code == "" || me.Code == client.V2MetaErrCodeAccessDenied)) {
+		safeLogPrintf("writeback: chmod denied for %s, skipping mode update", path)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("chmod %s to %o: %w", path, mode, err)
+	}
+	return nil
+}
+
+func setAttrUnsupported(me *client.V2MetaError) bool {
+	if me.Code != "" {
+		return me.Code == client.V2MetaErrCodeViewNotImplemented
+	}
+	return me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusMethodNotAllowed || me.StatusCode == http.StatusNotImplemented
 }
 
 func shouldApplyRemoteMode(kind staging.PendingKind, hasMode bool, mode uint32) bool {

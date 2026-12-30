@@ -1183,7 +1183,7 @@ func TestCommitQueueUpdateModeDuringChmod(t *testing.T) {
 			backend := testbackend.NewBackend()
 			var chmods atomic.Int32
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Has("chmod") {
+				if r.URL.Path == "/v2/meta/setattr" {
 					if !ledger.Pending.HasPending(path) || !ledger.Shadow.Has(path) {
 						t.Error("staging retired before chmod completed")
 					}
@@ -1273,12 +1273,8 @@ func TestCommitQueueRestartAfterModeUpdate(t *testing.T) {
 				}
 			})
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if _, exists := backend.Node(path); !exists && r.URL.Query().Has("chmod") {
-					http.NotFound(w, r)
-					return
-				}
 				backend.ServeHTTP(w, r)
-				if tc.duringChmod && r.URL.Query().Has("chmod") {
+				if tc.duringChmod && r.URL.Path == "/v2/meta/setattr" {
 					snapshot()
 				}
 			}))
@@ -1310,7 +1306,7 @@ func TestCommitQueueRestartAfterModeUpdate(t *testing.T) {
 			if err := restart.Recover(); err != nil {
 				t.Fatal(err)
 			}
-			if meta, ok := restart.Pending.GetMeta(path); !ok || meta.Kind != staging.PendingChmod || !meta.HasMode || meta.Mode != 0o644 {
+			if meta, ok := restart.Pending.GetMeta(path); !ok || meta.Kind != staging.PendingChmod || meta.ResourceID == "" || !meta.HasMode || meta.Mode != 0o644 {
 				t.Fatalf("replayed pending chmod = %+v", meta)
 			}
 			recovered := NewCommitQueue(cl, restart.Shadow, restart.Pending, restart.Journal, 1, 8)
@@ -1639,21 +1635,35 @@ func TestInteractiveClosedFileRetriesWithoutDrain(t *testing.T) {
 }
 
 func TestBackgroundChmodRetryPreservesDataLanding(t *testing.T) {
-	for _, track := range []string{"ledger", "cache"} {
-		t.Run(track, func(t *testing.T) {
+	const path = "/script"
+	for _, tc := range []struct {
+		track   string
+		replace bool
+	}{
+		{"ledger", false}, {"cache", false},
+		{"ledger", true}, {"cache", true},
+	} {
+		t.Run(fmt.Sprintf("%s/replace=%t", tc.track, tc.replace), func(t *testing.T) {
+			backend := testbackend.NewBackend()
 			var puts, chmods atomic.Int32
 			done := make(chan struct{})
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.Method == http.MethodPut:
 					puts.Add(1)
-					_, _ = w.Write([]byte(`{"revision":8}`))
-				case r.URL.Query().Has("chmod"):
+					// Both the uploaded file and its replacement start at rev 1.
+					data, _ := io.ReadAll(r.Body)
+					backend.Seed(path, data)
+					_, _ = fmt.Fprintf(w, `{"revision":1,"resource_id":%q}`, backend.ObjectID(path))
+				case r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr":
 					if chmods.Add(1) == 1 {
 						http.Error(w, "unavailable", http.StatusServiceUnavailable)
+						if tc.replace {
+							backend.Seed(path, []byte("replacement"))
+						}
 						return
 					}
-					w.WriteHeader(http.StatusOK)
+					backend.ServeHTTP(w, r)
 				default:
 					t.Errorf("unexpected %s %s", r.Method, r.URL)
 					w.WriteHeader(http.StatusBadRequest)
@@ -1661,8 +1671,7 @@ func TestBackgroundChmodRetryPreservesDataLanding(t *testing.T) {
 			}))
 			defer ts.Close()
 			cl := newTestClient(ts.URL)
-			const path = "/script"
-			if track == "ledger" {
+			if tc.track == "ledger" {
 				ledger, err := staging.NewStaging(t.TempDir())
 				if err != nil {
 					t.Fatal(err)
@@ -1683,7 +1692,7 @@ func TestBackgroundChmodRetryPreservesDataLanding(t *testing.T) {
 				}
 				waitSignal(t, done, "commit after chmod retry")
 				q.DrainAll()
-				if q.CommitClock() != 1 || ledger.Pending.HasPending(path) || q.PathTerminalFailure(path) != nil {
+				if q.CommitClock() != 1 || ledger.Pending.HasPending(path) || ledger.Shadow.Has(path) || q.PathTerminalFailure(path) != nil {
 					t.Fatal("chmod repeated data publication or left pending state")
 				}
 			} else {
@@ -1710,6 +1719,170 @@ func TestBackgroundChmodRetryPreservesDataLanding(t *testing.T) {
 			if puts.Load() != 1 || chmods.Load() != 2 {
 				t.Fatalf("PUTs=%d chmods=%d, want 1 and 2", puts.Load(), chmods.Load())
 			}
+			wantData, wantMode := "data", uint32(0o755)
+			if tc.replace {
+				wantData, wantMode = "replacement", 0o644
+			}
+			if n, ok := backend.Node(path); !ok || n.Rev != 1 || string(n.Data) != wantData || n.Mode != wantMode {
+				t.Fatalf("remote after retry = %+v, want %q mode %o at rev 1", n, wantData, wantMode)
+			}
 		})
+	}
+}
+
+func TestPendingChmodTargetsUploadedInode(t *testing.T) {
+	for _, track := range []string{"ledger", "cache"} {
+		for _, scenario := range []string{"replaced", "surviving-link", "missing-id", "no-setattr", "layer"} {
+			for _, remount := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/remount=%t", track, scenario, remount), func(t *testing.T) {
+					testPendingChmodRetry(t, track, scenario, remount)
+				})
+			}
+		}
+	}
+}
+
+func testPendingChmodRetry(t *testing.T, track, scenario string, remount bool) {
+	t.Helper()
+	const path = "/script"
+	b := testbackend.NewBackend()
+	legacy := scenario == "missing-id" || scenario == "layer"
+	var puts, byID, byPath atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut:
+			puts.Add(1)
+			data, _ := io.ReadAll(r.Body)
+			b.Seed(path, data)
+			if scenario == "missing-id" {
+				_, _ = w.Write([]byte(`{"revision":1}`))
+			} else {
+				_, _ = fmt.Fprintf(w, `{"revision":1,"resource_id":%q}`, b.ObjectID(path))
+			}
+			return
+		case r.URL.Path == "/v2/meta/setattr":
+			if byID.Add(1) == 1 {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if scenario == "no-setattr" {
+				http.NotFound(w, r)
+				return
+			}
+		case r.URL.Query().Has("chmod"):
+			if byPath.Add(1) == 1 && legacy {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			t.Error("unexpected pathname chmod")
+		}
+		b.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	cl := newTestClient(ts.URL)
+	if scenario == "layer" {
+		var err error
+		cl, err = cl.WithView(client.ViewBinding{LayerID: "layer_01arz3ndektsv4rrffq69g5fav"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var getMeta func(string) (*staging.WriteBackMeta, bool)
+	var retry func() error
+	if track == "ledger" {
+		ledger := mustStaging(t)
+		if err := ledger.Shadow.WriteFull(path, []byte("data"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ledger.Pending.PutWithBaseRevAndMode(path, 4, staging.PendingNew, 0, 0o700, true); err != nil {
+			t.Fatal(err)
+		}
+		q := NewCommitQueue(cl, ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+		defer q.DrainAll()
+		entry := q.recoveredEntry(path)
+		if err := q.CommitNow(t.Context(), entry); !client.IsTransientWriteError(err) {
+			t.Fatalf("first commit = %v, want transient chmod failure", err)
+		}
+		if err := ledger.Pending.UpdateMode(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if remount {
+			q.DrainAll()
+			restart := mustStaging(t)
+			if err := staging.ReplayJournalIntoPending(ledger.Journal, restart.Pending, restart.Shadow); err != nil {
+				t.Fatal(err)
+			}
+			ledger = restart
+			q = NewCommitQueue(cl, ledger.Shadow, ledger.Pending, ledger.Journal, 1, 8)
+			defer q.DrainAll()
+			entry = q.recoveredEntry(path)
+		}
+		getMeta = ledger.Pending.GetMeta
+		retry = func() error { return q.CommitNow(t.Context(), entry) }
+	} else {
+		dir := t.TempDir()
+		cache, err := staging.NewWriteBackCache(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.PutWithBaseRevAndMode(path, []byte("data"), 4, staging.PendingNew, 0, 0o700, true); err != nil {
+			t.Fatal(err)
+		}
+		u := NewWriteBackUploader(cl, cache, 1)
+		defer u.DrainAll()
+		if err := u.UploadSync(t.Context(), path); !client.IsTransientWriteError(err) {
+			t.Fatalf("first upload = %v, want transient chmod failure", err)
+		}
+		if err := cache.UpdateMode(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if remount {
+			u.DrainAll()
+			cache, err = staging.NewWriteBackCache(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u = NewWriteBackUploader(cl, cache, 1)
+			defer u.DrainAll()
+		}
+		getMeta = cache.GetMeta
+		retry = func() error { return u.UploadSync(t.Context(), path) }
+	}
+
+	uploaded, ok := b.Node(path)
+	if !ok || string(uploaded.Data) != "data" || (uploaded.ResourceID == "") != (scenario == "missing-id") {
+		t.Fatalf("original upload = %+v", uploaded)
+	}
+	if meta, ok := getMeta(path); !ok || meta.Kind != staging.PendingChmod || meta.ResourceID != uploaded.ResourceID || meta.Mode != 0o755 {
+		t.Fatalf("recovered chmod = %+v, uploaded object = %+v", meta, uploaded)
+	}
+	if scenario == "surviving-link" {
+		b.SeedHardlink(path, "/original")
+	}
+	b.Seed(path, []byte("replacement"))
+	err := retry()
+	meta, pending := getMeta(path)
+	if scenario == "replaced" || scenario == "surviving-link" {
+		if err != nil || pending {
+			t.Fatalf("retry left pending metadata %+v, error %v", meta, err)
+		}
+		if scenario == "surviving-link" {
+			if n, ok := b.Node("/original"); !ok || n.ResourceID != uploaded.ResourceID || n.Mode != 0o755 {
+				t.Errorf("original inode after retry = %+v, want updated mode 0755", n)
+			}
+		}
+	} else if !errors.Is(err, errPendingChmodUnavailable) || writebackRetryDelay(err, 0) != 0 ||
+		!pending || meta.Kind != staging.PendingChmod || meta.ResourceID != uploaded.ResourceID {
+		t.Fatalf("expected terminal error and preserved chmod, got %v, %+v", err, meta)
+	}
+	wantID, wantPath := int32(2), int32(0)
+	if legacy {
+		wantID, wantPath = 0, 1
+	}
+	if puts.Load() != 1 || byID.Load() != wantID || byPath.Load() != wantPath {
+		t.Errorf("PUTs=%d setattr=%d pathname chmod=%d", puts.Load(), byID.Load(), byPath.Load())
+	}
+	if n, ok := b.Node(path); !ok || n.Rev != 1 || string(n.Data) != "replacement" || n.Mode != 0o644 {
+		t.Fatalf("replacement changed after recovery: %+v", n)
 	}
 }
