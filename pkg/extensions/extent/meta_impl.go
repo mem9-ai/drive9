@@ -1960,11 +1960,18 @@ func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path strin
 	created := retry.target
 	var requested *uint32
 	if !pending {
+		c := b.client()
 		if mode, ok := b.ModeOf(ino); ok && mode != 0o644 {
 			requested = &mode
+			if err := c.CheckCreateModeSupport(ctx); err != nil {
+				if errors.Is(err, syscall.EOPNOTSUPP) {
+					return created, fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
+				}
+				return created, err
+			}
 		}
 		var err error
-		created, err = b.client().CreateFileWithModeCtx(client.WithCreateID(ctx, id), path, client.ContentLayoutExtent, requested)
+		created, err = c.CreateFileWithModeCtx(client.WithCreateID(ctx, id), path, client.ContentLayoutExtent, requested)
 		if err != nil {
 			return created, err
 		}

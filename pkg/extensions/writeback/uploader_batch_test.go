@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/extent"
 	"github.com/mem9-ai/drive9/pkg/fs"
@@ -38,7 +39,7 @@ func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+			_, _ = w.Write([]byte(`{"inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true,"create_mode_v1":true}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/fs:batch-write":
 			batchCalls.Add(1)
 			var req struct {
@@ -280,34 +281,22 @@ func TestLargeSequentialWriteEvictsLivePartsBeforeFlush(t *testing.T) {
 // foreign payload bytes as proof that this mount's create-only 0600 item or CAS
 // overwrite succeeded.
 func TestAmbiguousBatchDoesNotAcknowledgeForeignIdenticalBytes(t *testing.T) {
-	var foreignMode atomic.Uint32
-	foreignMode.Store(0o644)
+	b := testbackend.NewBackend()
+	b.Seed("/foreign.txt", []byte("same"))
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+			_, _ = w.Write([]byte(`{"inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true,"create_mode_v1":true}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/fs:batch-write":
 			// Simulate truncated/malformed reply before batch executed.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"results":[`))
-		case r.Method == http.MethodPut && r.URL.Path == "/v1/fs/foreign.txt":
-			// Create-only PUT against existing foreign 0644 file must conflict!
-			if r.Header.Get("X-Dat9-Expected-Revision") == "0" {
-				http.Error(w, `{"error":"already exists"}`, http.StatusConflict)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPut && r.URL.Path == "/v1/fs/fresh.txt":
-			w.Header().Set("X-Dat9-Revision", "1")
-			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodPost && r.URL.RawQuery != "":
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		default:
-			w.WriteHeader(http.StatusOK)
+			// Individual creates must conflict on the foreign file only.
+			b.ServeHTTP(w, r)
 		}
 	}))
 	defer ts.Close()
@@ -350,7 +339,10 @@ func TestAmbiguousBatchDoesNotAcknowledgeForeignIdenticalBytes(t *testing.T) {
 	if recordedForeign.Load() {
 		t.Fatal("foreign file revision was falsely recorded via RecordLanding")
 	}
-	if foreignMode.Load() != 0o644 {
-		t.Fatalf("foreignMode mutated to %o", foreignMode.Load())
+	if n, ok := b.Node("/foreign.txt"); !ok || n.Mode != 0o644 || string(n.Data) != "same" {
+		t.Fatalf("foreign file changed: %+v", n)
+	}
+	if n, ok := b.Node("/fresh.txt"); !ok || n.Mode != 0o600 || string(n.Data) != "ok" {
+		t.Fatalf("individual create failed: %+v", n)
 	}
 }

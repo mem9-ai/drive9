@@ -106,12 +106,21 @@ func verifyEmptyReservation(ctx context.Context, c *client.Client, path string, 
 	return nil
 }
 
+// createForUpload requires storage_capabilities.create_mode_v1 or, on main,
+// storage_capabilities.completion_identity_v1 plus /v2/meta/setattr. Refuse
+// older servers with EOPNOTSUPP before creating an empty placeholder.
 // Checkpoint the request before POST and its reply before chmod or PUT.
 // Either response may be lost after the server has committed the operation.
 func createForUpload(ctx context.Context, c *client.Client, path string, layout client.ContentLayout, mode uint32, empty bool, createID *string, created *client.CreateFileResult, save func() error) error {
 	perm := remoteChmodMode(mode)
 	resumed := created.Revision > 0
 	if !resumed {
+		if err := c.CheckCreateModeSupport(ctx); err != nil {
+			if errors.Is(err, syscall.EOPNOTSUPP) {
+				return fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
+			}
+			return err
+		}
 		if *createID == "" {
 			var id [16]byte
 			_, _ = rand.Read(id[:])
@@ -187,9 +196,9 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 	return save()
 }
 
-// Non-default creation modes require a mode echo from POST ?create=1&mode=
-// on main or a layer, or inode-bound POST /v2/meta/setattr using the returned
-// resource_id on main. An unguarded pathname chmod could change a replacement.
+// chmodRemote handles a missing or mismatched create_mode_v1 mode echo.
+// Only main can use the completion_identity_v1 resource_id with /v2/meta/setattr.
+// An unguarded pathname chmod could change a replacement.
 func chmodRemote(ctx context.Context, c *client.Client, path string, target client.CreateFileResult, perm uint32) error {
 	if target.ResourceID == "" || c.ViewBinding().LayerID != "" {
 		return fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)

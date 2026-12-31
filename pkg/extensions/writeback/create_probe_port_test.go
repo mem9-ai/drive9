@@ -3784,7 +3784,15 @@ func newCreateRetryClient(t *testing.T, b *testbackend.Backend, fallback bool, f
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/v1/status":
-			_, _ = w.Write([]byte(`{"inline_threshold":50000,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"inline_threshold": 50000,
+				"storage_capabilities": client.StorageCapabilities{
+					BatchWriteModeV1: true, CompletionIdentityV1: true, CreateModeV1: !fallback,
+				},
+			})
+			return
+		case fallback && r.Method == http.MethodGet && r.URL.Path == "/v2/meta/capabilities":
+			_, _ = io.WriteString(w, `{}`)
 			return
 		case r.Method == http.MethodHead:
 			if !created.Load() {
@@ -3922,6 +3930,178 @@ func TestCommitQueueResumeEmptyReservation(t *testing.T) {
 	}
 }
 
+// Keep the same pending image across synchronous attempts, even when a
+// successful legacy status response requires a fresh client after upgrade.
+func stagePreflightCreate(t *testing.T, track string, c *client.Client, data []byte) (commit func() error, useClient func(*client.Client)) {
+	t.Helper()
+	ctx := t.Context()
+	checkPending := func(m *staging.WriteBackMeta, ok bool) {
+		t.Helper()
+		if !ok || m.Kind != staging.PendingNew || m.CreateID != "" || m.CreatedRev != 0 ||
+			m.CreatedResourceID != "" || m.CreatedMode != nil || m.CreatedLayout != "" {
+			t.Fatalf("expected pending data without a reservation, got %+v", m)
+		}
+	}
+	switch track {
+	case "queue":
+		_, q := openCreateQueue(t, t.TempDir(), c)
+		q.closeSync = true
+		entry := stageQueuedCreate(t, q, data, false)
+		commit = func() error {
+			err := q.CommitNow(ctx, entry)
+			if err != nil {
+				checkPending(q.index.GetMeta("/file"))
+				if entry.createID != "" || entry.created != (client.CreateFileResult{}) {
+					t.Fatalf("queue reserved create %q: %+v", entry.createID, entry.created)
+				}
+			}
+			return err
+		}
+		useClient = func(next *client.Client) { q.client = next }
+	case "cache":
+		u := openCreateUploader(t, t.TempDir(), c)
+		u.closeSync = true
+		if err := u.cache.PutWithBaseRevAndMode("/file", data, int64(len(data)), staging.PendingNew, 0, 0o600, true); err != nil {
+			t.Fatal(err)
+		}
+		commit = func() error {
+			err := u.UploadSync(ctx, "/file")
+			if err != nil {
+				checkPending(u.cache.GetMeta("/file"))
+			}
+			return err
+		}
+		useClient = func(next *client.Client) { u.client = next }
+	case "inline":
+		h := openCloseSyncCreate(t, c, 0o600, Options{})
+		t.Cleanup(func() { _ = h.Release(context.Background()) })
+		if err := h.Write(ctx, 0, data); err != nil {
+			t.Fatal(err)
+		}
+		bh := writebackHandleOf(h)
+		commit = func() error {
+			err := h.Flush(ctx)
+			if err != nil {
+				bh.mu.Lock()
+				defer bh.mu.Unlock()
+				if !bh.dirty || bh.create != nil {
+					t.Fatalf("inline dirty=%t create=%+v", bh.dirty, bh.create)
+				}
+			}
+			return err
+		}
+		useClient = func(next *client.Client) { bh.w.opts.Client = next }
+	}
+	return commit, useClient
+}
+
+func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
+	const layerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+	const data = "private"
+	for _, track := range []string{"queue", "cache", "inline"} {
+		for _, scenario := range []string{"legacy-owner", "legacy-scoped", "layer-without-create-mode", "no-v2-meta", "status-503"} {
+			t.Run(track+"/"+scenario, func(t *testing.T) {
+				b := testbackend.NewBackend()
+				rec := &methodRecorder{}
+				var upgraded atomic.Bool
+				fallback := scenario == "no-v2-meta"
+				ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1/views/"+layerID)
+					ready := upgraded.Load()
+					switch {
+					case r.URL.Path == "/v1/status" && (!ready || fallback):
+						switch scenario {
+						case "legacy-owner":
+							_, _ = io.WriteString(w, `{"status":"ok"}`)
+						case "legacy-scoped":
+							http.Error(w, "status is owner-only", http.StatusForbidden)
+						case "status-503":
+							w.WriteHeader(http.StatusServiceUnavailable)
+						default:
+							_, _ = io.WriteString(w, `{"storage_capabilities":{"completion_identity_v1":true}}`)
+						}
+						return
+					case r.URL.Path == "/v2/meta/capabilities":
+						if !fallback || !ready {
+							http.NotFound(w, r)
+							return
+						}
+						_, _ = io.WriteString(w, `{}`)
+						return
+					case r.URL.Path == "/v2/meta/setattr" && !ready:
+						http.NotFound(w, r)
+						return
+					case r.URL.Query().Has("create") && (!ready || fallback):
+						// Like pkg/server.handleCreate, ignore mode and the create
+						// key. A second POST would conflict with the empty 0644 file.
+						if _, exists := b.Node("/file"); exists {
+							w.WriteHeader(http.StatusConflict)
+							return
+						}
+						b.Seed("/file", nil)
+						if fallback || scenario == "layer-without-create-mode" {
+							_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: b.ObjectID("/file")})
+						} else {
+							_, _ = io.WriteString(w, `{"status":"ok","revision":1}`)
+						}
+						return
+					case r.Method == http.MethodPut:
+						n, ok := b.Node("/file")
+						if !ok || n.Mode != 0o600 || n.ResourceID == "" || r.Header.Get("X-Dat9-Expected-Resource") != n.ResourceID {
+							t.Errorf("PUT before private reservation: %+v", n)
+						}
+					}
+					b.ServeHTTP(w, r)
+				})))
+				t.Cleanup(ts.Close)
+				newClient := func() *client.Client {
+					t.Helper()
+					c := newTestClient(ts.URL)
+					if scenario == "layer-without-create-mode" {
+						var err error
+						c, err = c.WithView(client.ViewBinding{LayerID: layerID, Fence: 1})
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					return c
+				}
+				commit, useClient := stagePreflightCreate(t, track, newClient(), []byte(data))
+				for attempt := 1; attempt <= 2; attempt++ {
+					err := commit()
+					if scenario == "status-503" {
+						var se *client.StatusError
+						if !errors.As(err, &se) || se.StatusCode != http.StatusServiceUnavailable || errors.Is(err, syscall.EOPNOTSUPP) {
+							t.Fatalf("attempt %d = %v, want status 503", attempt, err)
+						}
+					} else if !errors.Is(err, syscall.EOPNOTSUPP) {
+						t.Fatalf("attempt %d = %v, want EOPNOTSUPP", attempt, err)
+					}
+					if files := b.Snapshot(); len(files) != 1 || !files["/"].IsDir || rec.count("CREATE") != 0 ||
+						rec.count("PUT") != 0 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != 0 {
+						t.Fatalf("attempt %d: files=%v requests=%v", attempt, files, rec.snapshot())
+					}
+				}
+				upgraded.Store(true)
+				if scenario == "legacy-owner" || scenario == "layer-without-create-mode" {
+					useClient(newClient()) // The legacy 200 status is cached.
+				}
+				if err := commit(); err != nil {
+					t.Fatalf("retry after upgrade: %v, requests=%v", err, rec.snapshot())
+				}
+				wantSetattrs := 0
+				if fallback {
+					wantSetattrs = 1
+				}
+				if n, ok := b.Node("/file"); !ok || n.Mode != 0o600 || string(n.Data) != data ||
+					rec.count("CREATE") != 1 || rec.count("PUT") != 1 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != wantSetattrs {
+					t.Fatalf("after upgrade: file=%+v requests=%v", n, rec.snapshot())
+				}
+			})
+		}
+	}
+}
+
 func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 	const layerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
 	for _, tc := range []struct {
@@ -3948,8 +4128,8 @@ func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 				r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1/views/"+layerID)
 				switch {
 				case r.URL.Query().Has("create") && rec.count("CREATE") == 1:
-					// Hide the first mode echo, but let the backend enforce the
-					// original create key and inode on replay.
+					// Despite advertising create_mode_v1, omit the mode or ID
+					// on the first reply. Keep enforcing the key on replay.
 					reply := httptest.NewRecorder()
 					b.ServeHTTP(reply, r)
 					if reply.Code != http.StatusOK {
@@ -4740,7 +4920,7 @@ func TestLostCreateReplyWithInterveningEdit(t *testing.T) {
 					w.Header().Set("X-Dat9-Revision", fmt.Sprint(n.Rev))
 					w.Header().Set("Content-Length", fmt.Sprint(len(n.Data)))
 				case "GET":
-					_, _ = w.Write([]byte(`{"inline_threshold":50000}`))
+					_, _ = w.Write([]byte(`{"inline_threshold":50000,"storage_capabilities":{"create_mode_v1":true,"completion_identity_v1":true}}`))
 				default:
 					t.Errorf("unexpected request %s %s", r.Method, r.URL)
 					w.WriteHeader(http.StatusForbidden)
@@ -5072,7 +5252,7 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 				defer mu.Unlock()
 				switch {
 				case r.URL.Path == "/v1/status":
-					_, _ = w.Write([]byte(`{"inline_threshold":50000}`))
+					_, _ = w.Write([]byte(`{"inline_threshold":50000,"storage_capabilities":{"create_mode_v1":true,"completion_identity_v1":true}}`))
 				case r.URL.Query().Has("create"):
 					n = testbackend.Node{Rev: 1, ResourceID: reservedID, Mode: 0o600}
 					_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: n.Rev, ResourceID: n.ResourceID, Mode: &n.Mode})
@@ -5233,7 +5413,7 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.URL.Path == "/v1/status":
-					_, _ = w.Write([]byte(`{"inline_threshold":50000,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+					_, _ = w.Write([]byte(`{"inline_threshold":50000,"storage_capabilities":{"batch_write_mode_v1":true,"create_mode_v1":true,"completion_identity_v1":true}}`))
 					return
 				case r.URL.Path == "/v1/fs:batch-write":
 					var req struct {

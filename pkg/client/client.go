@@ -54,6 +54,9 @@ type Client struct {
 	statusMax    atomic.Int64 // tenant max_upload_bytes from /v1/status; 0 if unavailable
 	statusInline atomic.Int64 // server inline_threshold from /v1/status; 0 if unavailable
 
+	v2MetaCheckMu       sync.Mutex
+	v2MetaMainSupported atomic.Bool
+
 	// pacingRetryAttempts is how many extra attempts an idempotent request may
 	// make after the server answered with a pacing refusal. Zero (the default)
 	// returns the typed error to the caller; EnablePacingRetry sets it.
@@ -78,6 +81,10 @@ type StorageCapabilities struct {
 	// BatchWriteModeV1 promises atomic content+mode create, owner-only mode
 	// authorization, and the definite-rejection contract on BatchWriteResult.
 	BatchWriteModeV1 bool `json:"batch_write_mode_v1"`
+	// CreateModeV1 means POST ?create=1&mode= applies the requested mode
+	// on main and layer views, echoes mode and resource_id, and replays
+	// idempotently by X-Dat9-Create-Id.
+	CreateModeV1 bool `json:"create_mode_v1"`
 	// CompletionIdentityV1 promises that create and V2 upload-complete
 	// responses echo `resource_id` — the identity of the object the operation
 	// actually published. A caller that must bind later writes to that object
@@ -783,6 +790,57 @@ func (c *Client) CachedCompletionIdentitySupported() bool {
 	}
 	body := c.statusBody.Load()
 	return body != nil && body.StorageCapabilities != nil && body.StorageCapabilities.CompletionIdentityV1
+}
+
+// CheckCreateModeSupport checks for native mode creation or, on main,
+// a returned resource ID and v2 metadata support for inode-bound setattr.
+func (c *Client) CheckCreateModeSupport(ctx context.Context) error {
+	if c == nil {
+		return syscall.EOPNOTSUPP
+	}
+	body, err := c.tenantStatus(ctx)
+	if err != nil {
+		var se *StatusError
+		if errors.As(err, &se) {
+			switch se.StatusCode {
+			case http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed:
+				// Older servers may restrict status to owners or lack it entirely.
+				return syscall.EOPNOTSUPP
+			}
+		}
+		return err
+	}
+	caps := body.StorageCapabilities
+	if caps == nil {
+		return syscall.EOPNOTSUPP
+	}
+	if caps.CreateModeV1 {
+		return nil
+	}
+	if c.ViewBinding().LayerID != "" || !caps.CompletionIdentityV1 {
+		return syscall.EOPNOTSUPP
+	}
+
+	// Only cache success so a retry can discover a newly available endpoint.
+	if c.v2MetaMainSupported.Load() {
+		return nil
+	}
+	c.v2MetaCheckMu.Lock()
+	defer c.v2MetaCheckMu.Unlock()
+	if c.v2MetaMainSupported.Load() {
+		return nil
+	}
+	_, err = c.V2MetaCapabilities(ctx, V2MetaView{Kind: V2MetaViewMain})
+	if err == nil {
+		c.v2MetaMainSupported.Store(true)
+		return nil
+	}
+	var me *V2MetaError
+	if errors.As(err, &me) && (me.Code == V2MetaErrCodeViewNotImplemented ||
+		me.Code == "" && (IsV2MetaUnsupported(err) || me.StatusCode == http.StatusMethodNotAllowed)) {
+		return syscall.EOPNOTSUPP
+	}
+	return err
 }
 
 // ensureTenantStatus is the compatibility warm path. Legacy getters

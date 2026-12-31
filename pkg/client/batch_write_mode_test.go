@@ -2,10 +2,13 @@ package client
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 )
 
@@ -44,6 +47,164 @@ func TestCachedBatchWriteModeSupported(t *testing.T) {
 			}
 			if calls.Load() != 1 {
 				t.Fatal("cached capability lookup triggered another status request")
+			}
+		})
+	}
+}
+
+const createModeTestLayer = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+
+func TestCheckCreateModeSupport(t *testing.T) {
+	const native = `{"storage_capabilities":{"create_mode_v1":true}}`
+	const identity = `{"storage_capabilities":{"completion_identity_v1":true}}`
+	layer := ViewBinding{LayerID: createModeTestLayer, Fence: 1}
+	if err := (*Client)(nil).CheckCreateModeSupport(t.Context()); !errors.Is(err, syscall.EOPNOTSUPP) {
+		t.Errorf("nil client: %v", err)
+	}
+	for _, tc := range []struct {
+		name, body string
+		view       ViewBinding
+		want       error
+	}{
+		{"main", native, ViewBinding{}, nil},
+		{"layer", native, layer, nil},
+		{"legacy", `{"status":"ok"}`, ViewBinding{}, syscall.EOPNOTSUPP},
+		{"batch-only", `{"storage_capabilities":{"batch_write_mode_v1":true}}`, ViewBinding{}, syscall.EOPNOTSUPP},
+		{"identity-only-layer", identity, layer, syscall.EOPNOTSUPP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/status" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(ts.Close)
+			c, err := New(ts.URL, "").WithView(tc.view)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Warm(t.Context())
+			if err := c.CheckCreateModeSupport(t.Context()); !errors.Is(err, tc.want) || calls.Load() != 1 {
+				t.Errorf("check = %v, requests = %d, want %v and only the warmup", err, calls.Load(), tc.want)
+			}
+		})
+	}
+
+	for _, status := range []int{403, 404, 405, 401, 429, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/status" {
+					t.Errorf("unexpected request: %s", r.URL)
+				}
+				if calls.Add(1) == 1 {
+					w.WriteHeader(status)
+					return
+				}
+				_, _ = io.WriteString(w, native)
+			}))
+			t.Cleanup(ts.Close)
+			c := New(ts.URL, "")
+			err := c.CheckCreateModeSupport(t.Context())
+			switch status {
+			case 403, 404, 405:
+				if !errors.Is(err, syscall.EOPNOTSUPP) {
+					t.Errorf("check = %v, want EOPNOTSUPP", err)
+				}
+			default:
+				var se *StatusError
+				if !errors.As(err, &se) || se.StatusCode != status || errors.Is(err, syscall.EOPNOTSUPP) {
+					t.Errorf("check = %v, want status %d", err, status)
+				}
+			}
+			if err := c.CheckCreateModeSupport(t.Context()); err != nil || calls.Load() != 2 {
+				t.Errorf("retry = %v, status calls = %d", err, calls.Load())
+			}
+		})
+	}
+}
+
+func TestCheckCreateModeSupportMainFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body        string
+		unsupported bool
+	}{
+		{"supported", 200, `{}`, false},
+		{"missing", 404, "404 page not found", true},
+		{"method", 405, "", true},
+		{"unimplemented", 501, "", true},
+		{"view", 501, `{"code":"VIEW_NOT_IMPLEMENTED"}`, true},
+		{"named-error", 404, `{"code":"NOT_FOUND"}`, false},
+		{"unauthorized", 401, "", false},
+		{"forbidden", 403, "", false},
+		{"server-error", 500, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var statuses, probes atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.RequestURI() {
+				case "/v1/status":
+					statuses.Add(1)
+					_, _ = io.WriteString(w, `{"storage_capabilities":{"completion_identity_v1":true}}`)
+				case "/v2/meta/capabilities?view=main":
+					if r.Method != http.MethodGet {
+						t.Errorf("probe method = %s", r.Method)
+					}
+					if probes.Add(1) == 1 {
+						w.WriteHeader(tc.status)
+						_, _ = io.WriteString(w, tc.body)
+						return
+					}
+					_, _ = io.WriteString(w, `{}`)
+				default:
+					t.Errorf("unexpected request: %s", r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(ts.Close)
+			c := New(ts.URL, "")
+			wantProbes := int32(1)
+			if tc.status != http.StatusOK {
+				wantProbes++
+				err := c.CheckCreateModeSupport(t.Context())
+				var me *V2MetaError
+				if tc.unsupported {
+					if !errors.Is(err, syscall.EOPNOTSUPP) {
+						t.Errorf("probe = %v, want EOPNOTSUPP", err)
+					}
+				} else if !errors.As(err, &me) || me.StatusCode != tc.status {
+					t.Errorf("probe = %v, want v2 status %d", err, tc.status)
+				}
+			}
+			// Concurrent callers share the first successful probe, including
+			// after the endpoint comes online. A main-view clone inherits it.
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					if err := c.CheckCreateModeSupport(t.Context()); err != nil {
+						t.Errorf("check = %v", err)
+					}
+				})
+			}
+			wg.Wait()
+			clone, err := c.WithView(ViewBinding{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := clone.CheckCreateModeSupport(t.Context()); err != nil || statuses.Load() != 1 || probes.Load() != wantProbes {
+				t.Errorf("clone = %v, status calls = %d, probes = %d, want 1/%d", err, statuses.Load(), probes.Load(), wantProbes)
+			}
+			layer, err := c.WithView(ViewBinding{LayerID: createModeTestLayer, Fence: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := layer.CheckCreateModeSupport(t.Context()); !errors.Is(err, syscall.EOPNOTSUPP) {
+				t.Errorf("layer inherited main fallback: %v", err)
 			}
 		})
 	}

@@ -27,6 +27,8 @@ import (
 	"github.com/mem9-ai/drive9/pkg/fs"
 )
 
+const testExtentLayerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+
 // fakeV2 models the extent v2 surface the engine plane touches: stat,
 // read plans, PATCH, sequential sessions, and the block objects.
 type fakeV2 struct {
@@ -204,14 +206,27 @@ func newFakeV2(t *testing.T) *fakeV2 {
 	// is what the bridge requires before publishing a fresh create, so the
 	// fake must advertise it exactly like a current server does.
 	mux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"tenant_id": "t",
 			"status":    "active",
 			"storage_capabilities": map[string]any{
 				"completion_identity_v1": !f.noIdentityCapability,
+				"create_mode_v1":         f.createModes != nil && !f.noIdentityCapability,
 			},
 		})
+	})
+	mux.HandleFunc("GET /v2/meta/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.noSetAttr {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
 	})
 	mux.HandleFunc("/v2/meta/setattr", func(w http.ResponseWriter, r *http.Request) {
 		var req client.V2MetaSetAttrRequest
@@ -757,6 +772,8 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			http.Error(w, "injected failure", int(code))
 			return
 		}
+		// Count layer creates in the same handler as main creates.
+		r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1/views/"+testExtentLayerID)
 		mux.ServeHTTP(w, r)
 	}))
 	t.Cleanup(f.Close)
@@ -5104,6 +5121,36 @@ func TestEmptyExtentReleaseRejectsForeignOccupant(t *testing.T) {
 			defer f.mu.Unlock()
 			if f.ids["/tmp"] != occupant.ResourceID || f.createModes["/tmp"] != mode || len(f.chmods) != 0 || len(f.setattrs) != 0 {
 				t.Errorf("ids=%v modes=%v chmods=%v setattrs=%v", f.ids, f.createModes, f.chmods, f.setattrs)
+			}
+		})
+	}
+}
+
+func TestEmptyExtentCreateModePreflight(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		view client.ViewBinding
+	}{
+		{"layer-without-create-mode", client.ViewBinding{LayerID: testExtentLayerID, Fence: 1}},
+		{"main-without-v2-meta", client.ViewBinding{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeV2(t)
+			f.nativeCreate = true
+			f.noSetAttr = tc.view.LayerID == ""
+			c, err := client.New(f.URL, "").WithView(tc.view)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := NewBridge(Config{Client: c})
+			t.Cleanup(func() { _ = b.Shutdown() })
+			ino := inoFor("/tmp")
+			b.SetModeLocal(ino, 0o600)
+			_, err = b.createEmptyExtent(t.Context(), ino, "/tmp")
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if !errors.Is(err, syscall.EOPNOTSUPP) || len(f.createKeys) != 0 || len(f.setattrs) != 0 || len(f.ids) != 0 {
+				t.Fatalf("create = %v, keys=%v setattrs=%v ids=%v", err, f.createKeys, f.setattrs, f.ids)
 			}
 		})
 	}

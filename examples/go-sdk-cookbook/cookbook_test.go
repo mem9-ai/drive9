@@ -120,9 +120,25 @@ func ExampleClient_filesystemCRUDAndMetadata() {
 
 	_, _ = c.CreateFile("/workspace/empty.txt")
 	_, _ = c.CreateFileCtx(ctx, "/workspace/empty-ctx.txt")
+	if err := c.CheckCreateModeSupport(ctx); err != nil {
+		return
+	}
 	mode := uint32(0o600)
-	created, _ := c.CreateFileWithModeCtx(ctx, "/workspace/private.txt", drive9.ContentLayoutSingle, &mode)
-	_ = created.ModeApplied(mode)
+	created, err := c.CreateFileWithModeCtx(ctx, "/workspace/private.txt", drive9.ContentLayoutSingle, &mode)
+	if err != nil {
+		return
+	}
+	if !created.ModeApplied(mode) {
+		// This main-view server needs inode-bound setattr before any data write.
+		if created.ResourceID == "" || created.Revision <= 0 {
+			return
+		}
+		if _, err := c.V2MetaSetAttr(ctx, drive9.V2MetaSetAttrRequest{
+			NodeID: created.ResourceID, ExpectedRevision: created.Revision, Mode: &mode,
+		}); err != nil {
+			return
+		}
+	}
 	// The identity echo is optional: a server that reports it lets a caller
 	// bind later writes to the object THIS create produced.
 	_, _, _ = c.CreateFileCreatedCtx(ctx, "/workspace/empty-created.txt")
@@ -1164,6 +1180,7 @@ var coveredClientMethods = map[string]bool{
 	"CachedBatchWriteModeSupported":          true,
 	"CachedSmallFileThreshold":               true,
 	"CancelRuntimeExecution":                 true,
+	"CheckCreateModeSupport":                 true,
 	"Chmod":                                  true,
 	"ChmodCtx":                               true,
 	"Copy":                                   true,

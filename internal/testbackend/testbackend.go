@@ -806,6 +806,10 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"status":           "ok",
 			"max_upload_bytes": 1 << 30,
 			"inline_threshold": 1 << 20,
+			"storage_capabilities": map[string]any{
+				"completion_identity_v1": true,
+				"create_mode_v1":         true,
+			},
 		})
 		return
 	}

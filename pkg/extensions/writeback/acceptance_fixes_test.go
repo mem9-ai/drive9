@@ -40,10 +40,6 @@ func TestReopenActiveUnflushedCreateAllModesAndPolicies(t *testing.T) {
 			b := testbackend.NewBackend()
 			var heads, puts atomic.Int32
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v1/status" {
-					w.WriteHeader(http.StatusOK)
-					return
-				}
 				switch r.Method {
 				case http.MethodHead:
 					heads.Add(1)
