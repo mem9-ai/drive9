@@ -17,6 +17,7 @@ import (
 	inofspublished "github.com/mem9-ai/drive9/pkg/inofs/extensions/published"
 	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
+	"github.com/mem9-ai/drive9/pkg/pathutil"
 )
 
 type fsBindingControlError struct {
@@ -224,6 +225,87 @@ func (s *mountViewSwitch) probePublishedBinding(ctx context.Context, router *ino
 		return classifyBindingProbeError(err)
 	}
 	return nil
+}
+
+func (s *mountViewSwitch) queryPaths(ctx context.Context, paths []string) (*mountcontrol.FSBinding, []mountcontrol.PathStatus, error) {
+	s.mu.Lock()
+	v2, rt, gen, path, id, bound, err := s.captureMainBindingLocked()
+	if err != nil {
+		s.mu.Unlock()
+		return nil, nil, err
+	}
+	if s.adapter == nil || s.toolScopeKey == "" {
+		s.mu.Unlock()
+		return nil, nil, newFSBindingControlError("unsupported", "mount admission or scope unavailable")
+	}
+	target := v2.publishedFS.ActiveTarget()
+	leave, err := s.adapter.admission.enter()
+	s.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	results := make([]mountcontrol.PathStatus, 0, len(paths))
+	for _, p := range paths {
+		if err = ctx.Err(); err != nil {
+			break
+		}
+		var storage string
+		storage, err = v2.symlinkStorage(ctx, p, path)
+		if err != nil {
+			err = fmt.Errorf("query path %q: %w", p, err)
+			break
+		}
+		results = append(results, mountcontrol.PathStatus{Path: p, Storage: storage})
+	}
+	// Bind and switch wait for admission to drain while holding s.mu.
+	leave()
+	if err != nil {
+		return nil, nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err = s.recheckMainBindingLocked(rt, v2, gen, path, id, target, bound); err != nil {
+		return nil, nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	return bindingFromState(path, id, bound), results, nil
+}
+
+func (v *v2RuntimeFS) symlinkStorage(ctx context.Context, p, binding string) (string, error) {
+	ctx, cancel := inofs.WithRouteQuery(ctx)
+	defer cancel(nil)
+	dir, _ := pathutil.SplitParent(p)
+	parent := inofs.RootIno
+	if dir != "/" {
+		pins := inofs.NewLookupPinReceipt()
+		defer pins.ReleaseAll(v.publishedFS)
+		lookupCtx := inofs.WithLookupPin(ctx, pins)
+		for part := range strings.SplitSeq(dir[1:], "/") {
+			a, err := v.publishedFS.Lookup(lookupCtx, parent, part)
+			if cause := context.Cause(ctx); cause != nil {
+				return "", cause
+			}
+			if err != nil {
+				return "", err
+			}
+			if a.Kind != inofs.KindDir {
+				return "", inofs.ErrNotDir
+			}
+			parent = a.Ino
+		}
+	}
+	if binding != "" && bindingContains(binding, p) {
+		return "published", nil
+	}
+	if inofs.IsPublishedIno(parent) {
+		return "", inofs.ErrStale
+	}
+	if v.localize == nil {
+		return "remote-persistent", nil
+	}
+	return v.localize.SymlinkStorage(ctx, parent, p)
 }
 
 func (s *mountViewSwitch) fsBindings(ctx context.Context, update *mountcontrol.FSBindingUpdate) (*mountcontrol.FSBinding, error) {

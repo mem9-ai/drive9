@@ -196,6 +196,24 @@ func (r *LookupPinReceipt) ReleaseAll(p InodePinner) {
 	}
 }
 
+type routeQueryKey struct{}
+
+// WithRouteQuery marks a read-only route probe. Boolean policy callbacks
+// can reject an indeterminate route via the cancellation cause.
+func WithRouteQuery(ctx context.Context) (context.Context, context.CancelCauseFunc) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	return context.WithValue(ctx, routeQueryKey{}, cancel), cancel
+}
+
+// RouteQueryFrom returns nil for ordinary filesystem operations.
+func RouteQueryFrom(ctx context.Context) context.CancelCauseFunc {
+	if ctx == nil {
+		return nil
+	}
+	cancel, _ := ctx.Value(routeQueryKey{}).(context.CancelCauseFunc)
+	return cancel
+}
+
 type lookupPinCtxKey struct{}
 
 // WithLookupPin derives a context carrying receipt for atomic lookup-to-pin handoff.

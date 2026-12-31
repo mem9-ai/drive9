@@ -445,6 +445,9 @@ func TestTransientSQLiteShmSidecarRouting(t *testing.T) {
 	}
 
 	// 2. While app.db is open, app.db-shm routes to the transient plane!
+	if storage, err := l.SymlinkStorage(ctx, dataDir.Ino, "/data/app.db-shm"); err != nil || storage != "local-conditional" {
+		t.Fatalf("transient route: %s %v", storage, err)
+	}
 	shmAttr, shmFile, err := l.Create(ctx, dataDir.Ino, "app.db-shm", 0o644, uint32(os.O_RDWR|os.O_CREATE))
 	if err != nil {
 		t.Fatalf("Create app.db-shm: %v", err)
@@ -1804,5 +1807,106 @@ func TestLocalizeForwardMknodDoesNotBypassIntermediateLayer(t *testing.T) {
 	}
 	if specialInner.mknodCalls != 0 {
 		t.Fatalf("forwardMknod bypassed intermediate layer: specialInner.mknodCalls = %d", specialInner.mknodCalls)
+	}
+}
+
+func TestSymlinkRouteReplacedParent(t *testing.T) {
+	ctx := t.Context()
+	inner := inofs.NewMemFS()
+	l := mustNewLocalize(t, inner, Config{LocalRoot: t.TempDir(), Profile: "coding-agent", ApplyBuiltinDefaults: true})
+	old, err := l.Mkdir(ctx, inofs.RootIno, "project", 0755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := l.SymlinkStorage(ctx, old.Ino, "/project/node_modules"); err != nil || got != "local-only" {
+		t.Fatalf("before replacement: %s %v", got, err)
+	}
+	if err = inner.Rename(ctx, inofs.RootIno, "project", inofs.RootIno, "moved", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = inner.Mkdir(ctx, inofs.RootIno, "project", 0755); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := l.Lookup(ctx, inofs.RootIno, "project")
+	if err != nil || fresh.Ino == old.Ino {
+		t.Fatalf("replacement %v: %v", fresh, err)
+	}
+	if _, err := l.SymlinkStorage(ctx, old.Ino, "/project/node_modules"); !errors.Is(err, inofs.ErrStale) {
+		t.Fatalf("lost mapping: %v", err)
+	}
+	// Observe the ordinary write separately. A stale query cannot authorize it.
+	a, err := l.Symlink(ctx, old.Ino, "node_modules", "/.deps")
+	got, lookupErr := inner.Lookup(ctx, old.Ino, "node_modules")
+	t.Logf("old=%d new=%d link=%d err=%v inner=%d err=%v", old.Ino, fresh.Ino, a.Ino, err, got.Ino, lookupErr)
+}
+
+func TestSymlinkStorageInherited(t *testing.T) {
+	ctx := t.Context()
+	inner := inofs.NewMemFS()
+	l := mustNewLocalize(t, inner, Config{LocalRoot: t.TempDir(), DeclarativeLocal: func(_ context.Context, p string) bool { return p == "/parent" }})
+	parent, err := l.Mkdir(ctx, inofs.RootIno, "parent", 0755)
+	if err != nil || !IsLocalIno(parent.Ino) {
+		t.Fatalf("parent: %+v %v", parent, err)
+	}
+	if got, err := l.SymlinkStorage(ctx, parent.Ino, "/parent/link"); err != nil || got != "local-conditional" {
+		t.Fatalf("inherited storage: %s %v", got, err)
+	}
+	a, err := l.Symlink(ctx, parent.Ino, "link", "/target")
+	if err != nil || !IsLocalIno(a.Ino) {
+		t.Fatalf("inherited link: %+v %v", a, err)
+	}
+}
+
+func TestSymlinkStorage(t *testing.T) {
+	for _, tc := range []struct{ name, leaf, ignore, want string }{
+		{"default", "node_modules", "", "local-only"},
+		{"venv", ".venv", "", "local-only"},
+		{"override", "node_modules", "", "remote-persistent"},
+		{"no overlay", "node_modules", "", "remote-persistent"},
+		{"verified", "target", "target\n", "local-conditional"},
+		{"directory only", "target", "target/\n", "remote-persistent"},
+		{"unverified", "target", "", "local-conditional"},
+		{"ordinary", "src", "", "remote-persistent"},
+		{"declarative", ".git", "", "local-conditional"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			inner := inofs.NewMemFS()
+			cfg := Config{LocalRoot: t.TempDir(), Profile: "coding-agent", ApplyBuiltinDefaults: true}
+			switch tc.name {
+			case "override":
+				cfg.RemoteOnlyPatterns = []string{"**/node_modules/**"}
+			case "no overlay":
+				cfg.LocalRoot = ""
+			case "declarative":
+				cfg.DeclarativeLocal = func(_ context.Context, p string) bool { return p == "/repo/.git" }
+			}
+			l := mustNewLocalize(t, inner, cfg)
+			parent, err := l.Mkdir(ctx, inofs.RootIno, "repo", 0755)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.ignore != "" {
+				if _, err = l.Mkdir(ctx, parent.Ino, ".git", 0755); err != nil {
+					t.Fatal(err)
+				}
+				mustWriteFile(t, l, parent.Ino, ".gitignore", []byte(tc.ignore))
+			}
+			p := "/repo/" + tc.leaf
+			for i := 0; i < 2; i++ {
+				if got, err := l.SymlinkStorage(ctx, parent.Ino, p); got != tc.want || err != nil {
+					t.Fatalf("storage %s, %v want %s", got, err, tc.want)
+				}
+				if i == 0 {
+					a, err := l.Symlink(ctx, parent.Ino, tc.leaf, "/dangling")
+					if err != nil || IsLocalIno(a.Ino) != (tc.want != "remote-persistent") {
+						t.Fatalf("actual link: %+v %v", a, err)
+					}
+					if _, err = inner.Lookup(ctx, parent.Ino, tc.leaf); (tc.want == "remote-persistent" && err != nil) || (tc.want != "remote-persistent" && !errors.Is(err, inofs.ErrNotFound)) {
+						t.Fatalf("inner lookup: %v", err)
+					}
+				}
+			}
+		})
 	}
 }

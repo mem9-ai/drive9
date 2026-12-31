@@ -181,7 +181,11 @@ func (l *FS) repoRoot(ctx context.Context, dir string) (string, bool) {
 	}
 	cur := dir
 	for {
-		if l.hasGitMarker(ctx, cur) {
+		marker := l.hasGitMarker(ctx, cur)
+		if ctx.Err() != nil && inofs.RouteQueryFrom(ctx) != nil {
+			return "", false
+		}
+		if marker {
 			l.ignoreMu.Lock()
 			if len(l.repoRoots) >= maxRepoRootCache {
 				clear(l.repoRoots)
@@ -267,6 +271,9 @@ func (l *FS) readIgnoreFile(ctx context.Context, viewPath string, allowOverlayFa
 	}
 
 	body, exists := l.fetchInnerIgnoreFile(ctx, viewPath)
+	if ctx.Err() != nil && inofs.RouteQueryFrom(ctx) != nil {
+		return "", false
+	}
 	if !exists && allowOverlayFallback && l.overlay != nil {
 		if abs, err := l.overlay.abs(viewPath); err == nil {
 			if data, rerr := os.ReadFile(abs); rerr == nil {

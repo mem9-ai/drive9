@@ -53,7 +53,7 @@ type workspace struct {
 
 	mu                  sync.RWMutex
 	uploadMu            sync.Mutex
-	metadataMu          *semaphore.Weighted // serializes overlay and tree loads for this workspace
+	metadataMu          *semaphore.Weighted     // serializes overlay and tree loads for this workspace
 	overlay             map[string]overlayEntry // rel path (no leading slash) -> entry
 	remoteOverlay       map[string]overlayEntry // server-confirmed remote overlay entries only
 	remoteOverlayLoaded bool
@@ -602,14 +602,14 @@ type FS struct {
 }
 
 var (
-	_ inofs.Filesystem  = (*FS)(nil)
-	_ inofs.EventSource = (*FS)(nil)
-	_ inofs.XattrFS     = (*FS)(nil)
-	_ inofs.SpecialFS   = (*FS)(nil)
-	_ inofs.LockFS      = (*FS)(nil)
-	_ inofs.FallocateFS = (*FS)(nil)
-	_ inofs.AccessFS    = (*FS)(nil)
-	_ inofs.LseekFS     = (*FS)(nil)
+	_ inofs.Filesystem       = (*FS)(nil)
+	_ inofs.EventSource      = (*FS)(nil)
+	_ inofs.XattrFS          = (*FS)(nil)
+	_ inofs.SpecialFS        = (*FS)(nil)
+	_ inofs.LockFS           = (*FS)(nil)
+	_ inofs.FallocateFS      = (*FS)(nil)
+	_ inofs.AccessFS         = (*FS)(nil)
+	_ inofs.LseekFS          = (*FS)(nil)
 	_ inofs.CopyRangeFS      = (*FS)(nil)
 	_ inofs.DirStreamFS      = (*FS)(nil)
 	_ inofs.DirHandleTracker = (*FS)(nil)
@@ -746,6 +746,40 @@ func (g *FS) RoutesLocal(viewPath string) bool {
 	return g.RoutesLocalCtx(context.Background(), viewPath)
 }
 
+func (g *FS) hasRelevantWorkspace(idx *client.GitWorkspaceIndex) bool {
+	if idx == nil {
+		return false
+	}
+	for _, e := range idx.Workspaces {
+		if strings.TrimSpace(e.RootPath) == "" {
+			continue
+		}
+		if _, ok := g.localPathOf(e.RootPath); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// A deferred mount needs fresh evidence of dormancy. Leave bootstrap
+// untouched: loading the registry would launch background restores.
+func (g *FS) routeSnapshotReady(ctx context.Context) bool {
+	signal, gen := gitcache.LocalArmSignal(ctx, g.localRoot)
+	if !signal && g.bootstrapState.Load() == bootstrapDiscover {
+		idx, _, err := g.cl.ReadGitWorkspaceIndex(ctx)
+		if err != nil || g.hasRelevantWorkspace(idx) {
+			return false
+		}
+		g.mu.RLock()
+		defer g.mu.RUnlock()
+		return !g.armed && g.bootstrapState.Load() == bootstrapDiscover
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.bootstrapState.Load() == bootstrapReady && (g.loaded || g.dormantConfirmed) &&
+		(!signal || g.armed && gen == g.localArmGen)
+}
+
 // RoutesLocalCtx reports view paths the git workspace plane declares local
 // (<wsRoot>/.git and <wsRoot>/.git/...), keeping dormant mounts at zero
 // ListGitWorkspaces refreshes while discovering newly registered local
@@ -753,6 +787,24 @@ func (g *FS) RoutesLocal(viewPath string) bool {
 func (g *FS) RoutesLocalCtx(ctx context.Context, viewPath string) bool {
 	if g == nil || !pathHasGitDirSegment(viewPath) {
 		return false
+	}
+	if reject := inofs.RouteQueryFrom(ctx); reject != nil {
+		root, ok := mountRootForGitDirPath(viewPath)
+		if !ok {
+			return false
+		}
+		if !g.routeSnapshotReady(ctx) {
+			reject(inofs.ErrAgain)
+			return false
+		}
+		if gitcache.WorkspacePending(ctx, g.localRoot, root) {
+			return true
+		}
+		_, rel, found := g.workspaceFor(canonicalViewPath(viewPath))
+		if !found && g.needsWorkspaceRefresh() {
+			reject(inofs.ErrAgain)
+		}
+		return found && (rel == ".git" || strings.HasPrefix(rel, ".git/"))
 	}
 	if err := g.resolveBootstrapIndex(ctx); err != nil {
 		return false
@@ -990,12 +1042,14 @@ func (g *FS) ensureLoaded(ctx context.Context) {
 	g.refreshWorkspacesLocked(ctx, false)
 }
 
-func (g *FS) reloadIfStale(ctx context.Context) {
+func (g *FS) needsWorkspaceRefresh() bool {
 	g.mu.RLock()
-	armed := g.armed
-	stale := !g.loaded || time.Since(g.lastListAt) >= g.cfg.DiscoveryWindow
-	g.mu.RUnlock()
-	if !armed || !stale {
+	defer g.mu.RUnlock()
+	return g.armed && (!g.loaded || time.Since(g.lastListAt) >= g.cfg.DiscoveryWindow)
+}
+
+func (g *FS) reloadIfStale(ctx context.Context) {
+	if !g.needsWorkspaceRefresh() {
 		return
 	}
 	g.refreshWorkspaces(ctx, false)
@@ -1187,18 +1241,7 @@ func (g *FS) maybeArmFromIndex(ctx context.Context) bool {
 		g.mu.Unlock()
 		return true
 	}
-	relevant := false
-	if idx != nil {
-		for _, e := range idx.Workspaces {
-			if strings.TrimSpace(e.RootPath) == "" {
-				continue
-			}
-			if _, ok := g.localPathOf(e.RootPath); ok {
-				relevant = true
-				break
-			}
-		}
-	}
+	relevant := g.hasRelevantWorkspace(idx)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if rev > 0 {
@@ -1325,7 +1368,7 @@ func (g *FS) hasActivePendingRoot(ctx context.Context) bool {
 // falls outside all known workspaces (or while hasWorkspaces is false).
 // Returns true if workspaces may have been updated.
 func (g *FS) maybeDiscoverForMiss(ctx context.Context, parentPath, childPath string, checkPendingOnDisk bool) bool {
-	if g.localRoot == "" {
+	if g.localRoot == "" || inofs.RouteQueryFrom(ctx) != nil {
 		return false
 	}
 	if ctx == nil {

@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -210,4 +211,91 @@ func TestRequestFSBindingsPreservesServerErrorKind(t *testing.T) {
 			t.Fatalf("legacy error = %v (%T), want unsupported FSBindingError", err, err)
 		}
 	})
+}
+
+func TestRequestFSBindingsPathFrame(t *testing.T) {
+	mp := t.TempDir()
+	paths := []string{"/<&"}
+	size := func() int {
+		b, err := json.Marshal(DrainRequest{Op: "fs-bindings", TimeoutMS: DefaultDrainTimeout.Milliseconds(), Paths: paths})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(b) + 1
+	}
+	remaining := 65536 - size()
+	for range remaining / 5 {
+		paths = append(paths, "/x")
+	}
+	paths[0] += strings.Repeat("a", remaining%5)
+	if size() != 65536 {
+		t.Fatal(size())
+	}
+	want := paths
+	sock := serveFSBindingControl(t, mp, func(req DrainRequest) string {
+		if !slices.Equal(req.Paths, want) || req.FSBinding != nil {
+			t.Error("wrong batch")
+		}
+		resp := StatusResponse{OK: true, Op: "fs-bindings", MountPoint: mp}
+		for _, p := range req.Paths {
+			resp.Paths = append(resp.Paths, PathStatus{Path: p, Storage: "remote-persistent"})
+		}
+		return encodeStatus(t, resp)
+	})
+	resp, err := RequestFSBindings(t.Context(), sock, mp, nil, paths...)
+	if err != nil || len(resp.Paths) != len(paths) {
+		t.Fatalf("65536 bytes: %v", err)
+	}
+	t.Logf("accepted %d bytes, %d paths", size(), len(paths))
+	paths = append([]string(nil), paths...)
+	paths[0] += "x"
+	if _, err = RequestFSBindings(t.Context(), sock, mp, nil, paths...); size() != 65537 || err == nil || !strings.Contains(err.Error(), "64 KiB") {
+		t.Fatalf("%d bytes: %v", size(), err)
+	}
+}
+
+func TestRequestFSBindingsPathErrors(t *testing.T) {
+	mp := t.TempDir()
+	for _, p := range []string{"", "/", "src", "/a/", "/a//b", "/a/../b", "/.drive9", "/.drive9/x", "/e\u0301", "/a\\b", "/" + strings.Repeat("x", 256)} {
+		if err := (DrainRequest{Paths: []string{p}}).ValidatePaths(); err == nil {
+			t.Errorf("accepted %q", p)
+		}
+	}
+	if err := (DrainRequest{Paths: []string{"/x"}, FSBinding: &FSBindingUpdate{Path: "/tools", FSID: "A"}}).ValidatePaths(); err == nil {
+		t.Fatal("query with update")
+	}
+	a := PathStatus{Path: "/a", Storage: "local-only"}
+	b := PathStatus{Path: "/b", Storage: "published"}
+	for _, tc := range []struct {
+		name string
+		rows []PathStatus
+	}{
+		{"legacy", nil}, {"partial", []PathStatus{a}}, {"extra", []PathStatus{a, b, a}}, {"order", []PathStatus{b, a}}, {"unknown", []PathStatus{a, {Path: "/b", Storage: "future"}}}, {"identity", []PathStatus{a, b}}, {"truncated", nil}, {"invalid", nil}, {"oversize", nil}, {"timeout", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			point := mp
+			if tc.name == "identity" {
+				point += "/wrong"
+			}
+			sock := serveFSBindingControl(t, mp, func(req DrainRequest) string {
+				switch tc.name {
+				case "invalid":
+					return "bad"
+				case "truncated":
+					return `{"ok":true`
+				case "oversize":
+					return strings.Repeat(" ", 1<<20) + encodeStatus(t, StatusResponse{OK: true, Op: req.Op, MountPoint: mp, Paths: []PathStatus{a, b}})
+				case "timeout":
+					<-ctx.Done()
+					return ""
+				}
+				return encodeStatus(t, StatusResponse{OK: true, Op: req.Op, MountPoint: point, Paths: tc.rows})
+			})
+			if _, err := RequestFSBindings(ctx, sock, mp, nil, "/a", "/b"); err == nil {
+				t.Fatal("accepted invalid response")
+			}
+		})
+	}
 }

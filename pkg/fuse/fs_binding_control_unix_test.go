@@ -21,6 +21,7 @@ import (
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/mem9-ai/drive9/pkg/client"
+	"github.com/mem9-ai/drive9/pkg/inofs"
 	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 )
@@ -723,5 +724,57 @@ func TestPublishedCompletedLayerReplay(t *testing.T) {
 	resp := f.switcher.apply(t.Context(), mountcontrol.SwitchRequest{MountID: snap.MountID, OperationID: "to-layer", ExpectedGeneration: snap.Generation, Layer: layer})
 	if resp.Receipt == nil || resp.Receipt.State != mountstate.SwitchDone || resp.Receipt.Target.LayerID != layer {
 		t.Fatalf("replay: %+v", resp)
+	}
+}
+
+func TestInodePublishedFSControlPaths(t *testing.T) {
+	for _, mode := range []string{"plain", "overlay", "readonly"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newV2FSBindingFixture(t, func(cfg *MountConfig) {
+				if mode != "plain" {
+					cfg.Profile = "coding-agent"
+					cfg.LocalRoot = t.TempDir()
+				}
+				if mode == "readonly" {
+					cfg.ReadOnly = true
+					cfg.startup = newMountStartupState(true)
+				}
+			})
+			query := func(paths ...string) (*mountcontrol.StatusResponse, error) {
+				return mountcontrol.RequestFSBindings(t.Context(), f.ctrl.SocketPath(), f.mountPt, nil, paths...)
+			}
+			want := "local-only"
+			if mode == "plain" {
+				want = "remote-persistent"
+			}
+			resp, err := query("/node_modules")
+			if err != nil || resp.FSBinding != nil || resp.Paths[0].Storage != want {
+				t.Fatalf("unbound %v %v", resp, err)
+			}
+			if mode == "readonly" {
+				if _, err = f.v2.publishedFS.Symlink(t.Context(), inofs.RootIno, "node_modules", "/target"); !errors.Is(err, inofs.ErrReadOnly) {
+					t.Fatalf("readonly link: %v", err)
+				}
+			}
+			if _, err = f.requestBind("/.deps", "A"); err != nil {
+				t.Fatal(err)
+			}
+			target := f.v2.publishedFS.ActiveTarget()
+			resp, err = query("/node_modules", "/.deps", "/.deps/node_modules", "/.deps2", "/node_modules")
+			if err != nil || resp.FSBinding == nil || resp.FSBinding.FSID != "A" {
+				t.Fatalf("bound %v %v", resp, err)
+			}
+			for i, storage := range []string{want, "published", "published", "remote-persistent", want} {
+				if resp.Paths[i].Storage != storage {
+					t.Errorf("row %d: %+v", i, resp.Paths[i])
+				}
+			}
+			if resp, err = query("/node_modules", "/missing/node_modules", "/src"); err == nil || resp != nil && len(resp.Paths) > 0 {
+				t.Fatalf("partial %v %v", resp, err)
+			}
+			if f.v2.publishedFS.ActiveTarget() != target || f.mock.base.remoteMutations.Load() != 0 {
+				t.Fatal("status changed mount")
+			}
+		})
 	}
 }

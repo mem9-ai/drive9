@@ -141,7 +141,7 @@ func (s *mountControlServer) serve() {
 func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(mountcontrol.DefaultDrainTimeout + 5*time.Second))
-	reader := bufio.NewReaderSize(conn, 64<<10)
+	reader := bufio.NewReaderSize(conn, mountcontrol.MaxRequestFrame)
 	req, err := readMountControlFrame(reader)
 	if err != nil {
 		s.writeControlError(conn, "bad_request", err)
@@ -165,7 +165,7 @@ func (s *mountControlServer) handleConn(parent context.Context, conn net.Conn) {
 			_ = conn.SetDeadline(time.Now().Add(timeout + 5*time.Second))
 			ctx, cancel := context.WithTimeout(parent, timeout)
 			defer cancel()
-			s.handleFSBindings(ctx, conn, req.FSBinding)
+			s.handleFSBindings(ctx, conn, req.DrainRequest)
 			return
 		}
 		if s.view == nil {
@@ -225,21 +225,27 @@ func (s *mountControlServer) handleToolMounts(parent context.Context, conn net.C
 	_ = json.NewEncoder(conn).Encode(resp)
 }
 
-func (s *mountControlServer) handleFSBindings(ctx context.Context, conn net.Conn, update *mountcontrol.FSBindingUpdate) {
+func (s *mountControlServer) handleFSBindings(ctx context.Context, conn net.Conn, req mountcontrol.DrainRequest) {
 	var (
 		binding *mountcontrol.FSBinding
+		paths   []mountcontrol.PathStatus
 		err     error
 	)
 	if s.view == nil {
 		err = &fsBindingControlError{kind: "unsupported", err: errors.New("fs binding requires a FUSE mount control view")}
+	} else if err = req.ValidatePaths(); err != nil {
+		err = newFSBindingControlError("conflict", "%v", err)
+	} else if len(req.Paths) > 0 {
+		binding, paths, err = s.view.queryPaths(ctx, req.Paths)
 	} else {
-		binding, err = s.view.fsBindings(ctx, update)
+		binding, err = s.view.fsBindings(ctx, req.FSBinding)
 	}
 	resp := mountcontrol.StatusResponse{
 		OK:         err == nil,
 		Op:         "fs-bindings",
 		MountPoint: s.mountPoint(),
 		FSBinding:  binding,
+		Paths:      paths,
 	}
 	if err != nil {
 		resp.Error = err.Error()

@@ -25,6 +25,7 @@ import (
 	"github.com/mem9-ai/drive9/pkg/fusecomp/membudget"
 	"github.com/mem9-ai/drive9/pkg/gitcache"
 	"github.com/mem9-ai/drive9/pkg/inofs"
+	"github.com/mem9-ai/drive9/pkg/inofs/extensions/localize"
 )
 
 /* Mock Git Workspace HTTP Server */
@@ -1758,6 +1759,161 @@ func runGitTestCmd(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func TestRouteQueryBeforeGitDiscovery(t *testing.T) {
+	ctx := t.Context()
+	mock, _ := newMockGitServer(t)
+	var unavailable atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if unavailable.Load() && r.URL.Path == "/v1/fs"+client.GitWorkspaceIndexPath {
+			http.Error(w, "unavailable", http.StatusForbidden)
+			return
+		}
+		mock.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	mem := inofs.NewMemFS()
+	if _, err := mem.Mkdir(ctx, inofs.RootIno, "project", 0755); err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(mem, Config{Client: client.New(srv.URL, ""), LocalRoot: root, IndexAbsentAtMount: true, RescanInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, err := localize.New(g, localize.Config{Profile: "coding-agent", ApplyBuiltinDefaults: true, LocalRoot: root, DeclarativeLocal: g.RoutesLocalCtx})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = loc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loc.Stop(context.Background()) }()
+	query := func() (string, error) {
+		probe, cancel := inofs.WithRouteQuery(ctx)
+		defer cancel(nil)
+		parent, err := loc.Lookup(probe, inofs.RootIno, "project")
+		if err != nil {
+			return "", err
+		}
+		return loc.SymlinkStorage(probe, parent.Ino, "/project/node_modules")
+	}
+	if got, err := query(); err != nil || got != "local-only" {
+		t.Fatalf("cold Main: %q %v", got, err)
+	}
+	unavailable.Store(true)
+	if got, err := query(); !errors.Is(err, inofs.ErrAgain) {
+		t.Fatalf("unreadable index: %q %v", got, err)
+	}
+	unavailable.Store(false)
+	mock.addWorkspace(client.GitWorkspace{WorkspaceID: "new", RootPath: "/project"})
+	if got, err := query(); !errors.Is(err, inofs.ErrAgain) {
+		t.Fatalf("new workspace: %q %v", got, err)
+	}
+	if got, err := loc.SymlinkStorage(ctx, inofs.RootIno, "/.git"); !errors.Is(err, inofs.ErrAgain) {
+		t.Fatalf("unresolved route: %q %v", got, err)
+	}
+	if g.bootstrapState.Load() != bootstrapDiscover || mock.listCalls.Load() != 0 {
+		t.Fatal("query started discovery")
+	}
+	if _, err := loc.Lookup(ctx, inofs.RootIno, "project"); err != nil || mock.listCalls.Load() != 1 {
+		t.Fatalf("normal discovery: %v lists=%d", err, mock.listCalls.Load())
+	}
+}
+
+func checkGitRouteBeforeRestore(t *testing.T, mock *mockGitServer, localHead string) {
+	t.Helper()
+	ctx := t.Context()
+	// The first background restore misses. A normal access can retry it later.
+	missed := make(chan struct{})
+	var reads atomic.Int32
+	retry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/git-state") && reads.Add(1) == 1 {
+			http.NotFound(w, r)
+			close(missed)
+			return
+		}
+		mock.ServeHTTP(w, r)
+	}))
+	defer retry.Close()
+	freshLocalRoot := t.TempDir()
+	g2, err := New(inofs.NewMemFS(), Config{
+		Client:         client.New(retry.URL, ""),
+		LocalRoot:      freshLocalRoot,
+		RescanInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("New g2: %v", err)
+	}
+	if err := g2.Start(ctx); err != nil {
+		t.Fatalf("Start g2: %v", err)
+	}
+	defer func() { _ = g2.Stop(ctx) }()
+
+	select {
+	case <-missed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no initial restore attempt")
+	}
+	ws, _, ok := g2.workspaceFor("/repo/.git")
+	if !ok || !ws.acquireRestore(ctx) {
+		t.Fatal("workspace unavailable")
+	}
+	ws.releaseRestore()
+	loc, err := localize.New(g2, localize.Config{Profile: "coding-agent", ApplyBuiltinDefaults: true, LocalRoot: freshLocalRoot, DeclarativeLocal: g2.RoutesLocalCtx})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, cancel := inofs.WithRouteQuery(ctx)
+	defer cancel(nil)
+	parent, err := loc.Lookup(probe, inofs.RootIno, "repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = loc.Lookup(probe, parent.Ino, ".git"); !errors.Is(err, inofs.ErrNotFound) {
+		t.Fatalf("missing .git parent: %v", err)
+	}
+	dot := filepath.Join(freshLocalRoot, "overlay", "repo", ".git")
+	if err = os.MkdirAll(dot, 0755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dot, "review-marker")
+	if err = os.WriteFile(marker, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	route, err := loc.SymlinkStorage(ctx, parent.Ino, "/repo/.git")
+	if err != nil || route != "local-conditional" {
+		t.Fatalf("route %q: %v", route, err)
+	}
+	gitParent, err := loc.Lookup(probe, parent.Ino, ".git")
+	if err != nil {
+		t.Fatalf("query parent: %v", err)
+	}
+	if got, err := loc.SymlinkStorage(probe, gitParent.Ino, "/repo/.git/config"); err != nil || got != "local-conditional" {
+		t.Fatalf("nested route: %q %v", got, err)
+	}
+	for i := range 2 {
+		if got, err := loc.SymlinkStorage(ctx, parent.Ino, "/repo/target"); !errors.Is(err, inofs.ErrAgain) {
+			t.Fatalf("gitignore probe %d requiring recovery: %q %v", i, got, err)
+		}
+	}
+	if _, err = os.Stat(marker); err != nil {
+		t.Fatalf("query removed marker: %v", err)
+	}
+	if _, err = os.Stat(filepath.Join(dot, "HEAD")); !os.IsNotExist(err) || reads.Load() != 1 {
+		t.Fatalf("query restored HEAD: %v, checkpoint reads=%d", err, reads.Load())
+	}
+
+	// An ordinary parent lookup must still retry the checkpoint.
+	if _, err = loc.Lookup(ctx, parent.Ino, ".git"); err != nil || reads.Load() != 2 {
+		t.Fatalf("normal lookup: %v, checkpoint reads=%d", err, reads.Load())
+	}
+	restoredRepo := filepath.Join(freshLocalRoot, "overlay", "repo")
+	restoredHead := runGitTestCmd(t, restoredRepo, "rev-parse", "HEAD")
+	if restoredHead != localHead {
+		t.Fatalf("restored HEAD = %s, want %s", restoredHead, localHead)
+	}
+}
+
 func TestWorkspaceGitStateCheckpointAndRestore(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary not available")
@@ -1829,6 +1985,7 @@ func TestWorkspaceGitStateCheckpointAndRestore(t *testing.T) {
 		t.Fatal("checkpoint did not upload object pack for local-only commit")
 	}
 
+	t.Run("route before restore", func(t *testing.T) { checkGitRouteBeforeRestore(t, mock, localHead) })
 	// Simulate fresh mount with empty LocalRoot and verify atomic .git restore.
 	freshLocalRoot := t.TempDir()
 	g2, err := New(inofs.NewMemFS(), Config{
@@ -3256,9 +3413,9 @@ func TestWorkspaceParentDirMtimeAdvancesOnMutations(t *testing.T) {
 	}
 
 	const (
-		wsID      = "ws-dir-mtime"
-		headSHA   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		fileSHA   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		wsID    = "ws-dir-mtime"
+		headSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		fileSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	)
 	mock.addWorkspace(client.GitWorkspace{
 		WorkspaceID: wsID,

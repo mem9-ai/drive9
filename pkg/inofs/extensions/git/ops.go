@@ -22,7 +22,12 @@ import (
 /* Core inofs.Filesystem Operations */
 
 func (g *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
-	if err := g.resolveBootstrapPath(ctx, parent, name); err != nil {
+	if reject := inofs.RouteQueryFrom(ctx); reject != nil {
+		if !g.routeSnapshotReady(ctx) {
+			reject(inofs.ErrAgain)
+			return inofs.Attr{}, inofs.ErrAgain
+		}
+	} else if err := g.resolveBootstrapPath(ctx, parent, name); err != nil {
 		return inofs.Attr{}, err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {

@@ -69,7 +69,15 @@ func (e *FSBindingError) ErrorKind() string {
 	return e.Kind
 }
 
+const MaxRequestFrame = 64 << 10
+
+type PathStatus struct {
+	Path    string `json:"path"`
+	Storage string `json:"storage"`
+}
+
 type DrainRequest struct {
+	Paths []string `json:"paths,omitempty"`
 	// Op selects drain (default), status, ping, a switch operation, or a tool mapping operation.
 	Op        string           `json:"op,omitempty"`
 	TimeoutMS int64            `json:"timeout_ms,omitempty"`
@@ -78,6 +86,7 @@ type DrainRequest struct {
 }
 
 type StatusResponse struct {
+	Paths      []PathStatus              `json:"paths,omitempty"`
 	OK         bool                      `json:"ok"`
 	MountPoint string                    `json:"mount_point,omitempty"`
 	RemoteRoot string                    `json:"remote_root,omitempty"`
@@ -204,6 +213,17 @@ func exchangeStatus(ctx context.Context, socketPath string, timeout time.Duratio
 }
 
 func exchangeStatusWithFraming(ctx context.Context, socketPath string, timeout time.Duration, point string, req DrainRequest, framed, requireMountID bool) (*StatusResponse, error) {
+	var frame []byte
+	var err error
+	if len(req.Paths) > 0 {
+		frame, err = json.Marshal(req)
+		if err != nil {
+			return nil, err
+		}
+		if len(frame)+1 > MaxRequestFrame {
+			return nil, fmt.Errorf("mount status request exceeds 64 KiB")
+		}
+	}
 	if socketPath == "" {
 		return nil, fmt.Errorf("missing mount control socket")
 	}
@@ -224,7 +244,10 @@ func exchangeStatusWithFraming(ctx context.Context, socketPath string, timeout t
 	enc := json.NewEncoder(conn)
 	var dec *json.Decoder
 	var reader *bufio.Reader
-	if framed {
+	if len(req.Paths) > 0 {
+		// At most 65536/5 "/x" items, each adding <48 bytes, plus binding and mount metadata.
+		reader = bufio.NewReader(io.LimitReader(conn, 1<<20))
+	} else if framed {
 		reader = bufio.NewReader(conn)
 	} else {
 		dec = json.NewDecoder(conn)
@@ -235,7 +258,7 @@ func exchangeStatusWithFraming(ctx context.Context, socketPath string, timeout t
 		}
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
-			if !errors.Is(err, io.EOF) || len(line) == 0 {
+			if len(req.Paths) > 0 || !errors.Is(err, io.EOF) || len(line) == 0 {
 				return err
 			}
 		}
@@ -254,7 +277,11 @@ func exchangeStatusWithFraming(ctx context.Context, socketPath string, timeout t
 			return nil, fmt.Errorf("cannot confirm mount %q on the control socket", point)
 		}
 	}
-	if err := enc.Encode(req); err != nil {
+	if len(frame) > 0 {
+		if _, err = conn.Write(append(frame, '\n')); err != nil {
+			return nil, fmt.Errorf("write status request: %w", err)
+		}
+	} else if err := enc.Encode(req); err != nil {
 		return nil, fmt.Errorf("write status request: %w", err)
 	}
 	var resp StatusResponse
@@ -270,9 +297,22 @@ func exchangeStatusWithFraming(ctx context.Context, socketPath string, timeout t
 	return &resp, nil
 }
 
+// ValidatePaths applies the same canonical view path rules on both ends.
+func (r DrainRequest) ValidatePaths() error {
+	if r.FSBinding != nil && len(r.Paths) > 0 {
+		return fmt.Errorf("cannot combine path queries and binding changes")
+	}
+	for _, p := range r.Paths {
+		if _, err := mountstate.ValidateFSBindingPath(p); err != nil || p == "/.drive9" || strings.HasPrefix(p, "/.drive9/") {
+			return fmt.Errorf("invalid mount status path %q", p)
+		}
+	}
+	return nil
+}
+
 // RequestFSBindings queries or updates the single Published FS binding on a
 // live Main v2 FUSE mount.
-func RequestFSBindings(ctx context.Context, socketPath, mountPoint string, update *FSBindingUpdate) (*StatusResponse, error) {
+func RequestFSBindings(ctx context.Context, socketPath, mountPoint string, update *FSBindingUpdate, paths ...string) (*StatusResponse, error) {
 	if !filepath.IsAbs(mountPoint) {
 		return nil, fmt.Errorf("absolute mountpoint required")
 	}
@@ -283,6 +323,10 @@ func RequestFSBindings(ctx context.Context, socketPath, mountPoint string, updat
 		Op:        "fs-bindings",
 		TimeoutMS: DefaultDrainTimeout.Milliseconds(),
 		FSBinding: update,
+		Paths:     paths,
+	}
+	if err := req.ValidatePaths(); err != nil {
+		return nil, err
 	}
 	resp, err := exchangeStatusWithFraming(ctx, socketPath, DefaultDrainTimeout, mountPoint, req, true, false)
 	if err != nil {
@@ -325,6 +369,21 @@ func RequestFSBindings(ctx context.Context, socketPath, mountPoint string, updat
 			return resp, fmt.Errorf("invalid fs_binding in control response: %w", verr)
 		}
 		resp.FSBinding.Path = canon
+	}
+	if len(paths) > 0 {
+		if resp.Error != "" || resp.Recovering || len(resp.Paths) != len(paths) {
+			return nil, fmt.Errorf("mount did not confirm all requested paths")
+		}
+		for i, item := range resp.Paths {
+			if item.Path != paths[i] {
+				return nil, fmt.Errorf("unexpected mount status path at index %d", i)
+			}
+			switch item.Storage {
+			case "local-only", "local-conditional", "remote-persistent", "published":
+			default:
+				return nil, fmt.Errorf("unknown storage for path %q", item.Path)
+			}
+		}
 	}
 	if update == nil {
 		return resp, nil
