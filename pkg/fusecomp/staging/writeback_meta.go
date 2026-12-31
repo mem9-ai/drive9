@@ -226,6 +226,19 @@ type WriteBackMeta struct {
 	baseResourceID string
 }
 
+// BaseResourceID identifies the inode an overwrite was staged against.
+// It is never proof of the landed ResourceID for a chmod retry.
+func (m *WriteBackMeta) BaseResourceID() string {
+	if m == nil {
+		return ""
+	}
+	return m.baseResourceID
+}
+
+func (m *WriteBackMeta) overwriteTargetChanged(resourceID string) bool {
+	return m.Kind == PendingOverwrite && m.baseResourceID != "" && m.baseResourceID != resourceID
+}
+
 // InodeID returns the best known remote resource identity for this staged
 // entry without conflating pre-upload identity with post-upload ResourceID.
 func (m *WriteBackMeta) InodeID() string {
@@ -1133,6 +1146,10 @@ func (c *WriteBackCache) MarkChmodPending(remotePath string, generation uint64, 
 	if !ok || meta.Generation != generation {
 		c.mu.Unlock()
 		return false, nil
+	}
+	if meta.overwriteTargetChanged(resourceID) {
+		c.mu.Unlock()
+		return false, client.ErrResourceMismatch
 	}
 	updated := meta.withUploadedFile(0, resourceID)
 	updated.Generation = c.nextGen.Add(1)

@@ -38,7 +38,8 @@ type CommitEntry struct {
 	Path                 string
 	Inode                uint64
 	MutationSeq          uint64
-	BaseRev              int64 // revision when we started editing
+	BaseRev              int64  // revision when we started editing
+	BaseResourceID       string // inode when we started editing, independent of the upload reply
 	Size                 int64
 	Kind                 staging.PendingKind
 	ShadowSpill          bool // true when data is only in shadow file (auto-resolve would OOM)
@@ -1742,6 +1743,7 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 	entry := &CommitEntry{
 		Path:              path,
 		BaseRev:           meta.BaseRev,
+		BaseResourceID:    meta.BaseResourceID(),
 		Size:              meta.Size,
 		Kind:              meta.Kind,
 		ShadowSpill:       meta.ShadowSpill,
@@ -2541,12 +2543,28 @@ func (cq *CommitQueue) canAddToBatch(entry *CommitEntry, seenPaths map[string]st
 	return totalBytes+entry.Size <= cfg.maxBytes
 }
 
+// UpdateMode may attach a chmod after enqueue without changing the payload.
+func (cq *CommitQueue) overwriteModeResource(entry *CommitEntry) string {
+	if entry == nil || entry.Kind != staging.PendingOverwrite {
+		return ""
+	}
+	if entry.HasMode && entry.BaseResourceID != "" {
+		return entry.BaseResourceID
+	}
+	if cq.index != nil && entry.putGen() != 0 {
+		if m, ok := cq.index.GetMeta(entry.Path); ok && m.PutGen() == entry.putGen() && (entry.HasMode || m.HasMode) {
+			return cmp.Or(entry.BaseResourceID, m.BaseResourceID())
+		}
+	}
+	return ""
+}
+
 func (cq *CommitQueue) batchWriteEligible(entry *CommitEntry) bool {
 	if cq == nil || entry == nil || cq.isEntryCanceled(entry) || entry.retryDelay != 0 || entry.modeRetryRev != nil || entry.ShadowSpill || cq.shadows == nil || cq.client == nil {
 		return false
 	}
-	// Batch items cannot bind the upload to a reserved resource ID.
-	if entry.createID != "" || entry.created.Revision > 0 {
+	// Batch items cannot bind the upload to an inode.
+	if entry.createID != "" || entry.created.Revision > 0 || cq.overwriteModeResource(entry) != "" {
 		return false
 	}
 	if cq.closeSync && !cq.client.CachedBatchWriteModeSupported() && needsModeCreate(entry.Kind, entry.BaseRev, entry.HasMode, entry.Mode) {
@@ -2664,8 +2682,15 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 	if err == nil {
 		obsEpoch := cq.currentClassicEpoch()
 		for _, entry := range entries {
+			// UpdateMode can run while the batch waits for its path locks.
+			if cq.overwriteModeResource(entry) != "" {
+				err = fmt.Errorf("batch write cannot bind %s to its inode", entry.Path)
+				break
+			}
 			entry.ClassicObsEpoch = obsEpoch
 		}
+	}
+	if err == nil {
 		results, err = cq.client.BatchWriteCtx(ctx, remoteItems)
 	}
 	if cq.perf != nil {
@@ -3112,14 +3137,18 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 			return entry.created.Revision, nil
 		}
 		expectedRevision = entry.created.Revision
-		ctx = client.WithExpectedResource(ctx, entry.created.ResourceID)
 	}
 
+	expectedRes := cmp.Or(entry.created.ResourceID, cq.overwriteModeResource(entry))
+	ctx = client.WithExpectedResource(ctx, expectedRes)
 	// Seed the sink from the reservation. Older completion replies may
 	// omit the ID, including when an extent session falls back to classic.
 	entry.LandedResourceID = entry.created.ResourceID
 	rev, err := cq.uploadContent(ctx, entry, apiPath, expectedRevision)
-	if err == nil && entry.created.ResourceID != "" && entry.LandedResourceID != entry.created.ResourceID {
+	if entry.Kind == staging.PendingOverwrite && expectedRes != "" && client.IsNotFound(err) {
+		return 0, client.ErrResourceMismatch
+	}
+	if err == nil && expectedRes != "" && entry.LandedResourceID != expectedRes {
 		return 0, client.ErrResourceMismatch
 	}
 	if entry.created.Revision > 0 && errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) {
@@ -3278,6 +3307,9 @@ func (cq *CommitQueue) onCommitSuccessWithOptions(entry *CommitEntry, expectedRe
 	appliedMode := uploadedMode(entry.Kind, entry.Mode, entry.created, remoteModeAlreadyApplied)
 	if cq.index != nil && entry.putGen() != 0 {
 		if err := cq.index.MarkUploaded(entry.Path, entry.putGen(), committedRev, entry.LandedResourceID, appliedMode); err != nil {
+			if errors.Is(err, client.ErrResourceMismatch) {
+				return err
+			}
 			safeLogPrintf("commit queue: cannot persist pending chmod for %s: %v (continuing cleanup)", entry.Path, err)
 		}
 	}
@@ -3305,6 +3337,7 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, appl
 	}
 	for {
 		mode, hasMode := entry.Mode, entry.HasMode
+		baseID := entry.BaseResourceID
 		var appliedMetaGen uint64
 		if cq.index != nil {
 			meta, ok := cq.index.GetMeta(entry.Path)
@@ -3318,9 +3351,13 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, appl
 			}
 			if ok && meta.HasMode {
 				mode, hasMode = meta.Mode, true
+				baseID = cmp.Or(baseID, meta.BaseResourceID())
 			}
 		}
 
+		if hasMode && entry.Kind == staging.PendingOverwrite && baseID != "" && entry.LandedResourceID != baseID {
+			return client.ErrResourceMismatch
+		}
 		if hasMode && (appliedMode == nil || mode != *appliedMode) {
 			if err := applyPostUploadMode(context.Background(), cq.client, cq.perf, cq.remotePath(entry.Path), entry.LandedResourceID, mode, policy); err != nil {
 				entry.modeRetryRev = &committedRev
@@ -3418,6 +3455,24 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, appl
 	return nil
 }
 
+func overwriteTargetChanged(expectedRes string, st *client.StatResult, err error) bool {
+	return expectedRes != "" && (client.IsNotFound(err) || err == nil && st.ResourceID != expectedRes)
+}
+
+// A resource precondition can fail with the same 409 as a revision conflict.
+// Only the original inode can justify adopting or retrying a chmod overwrite.
+func (cq *CommitQueue) statForConflict(ctx context.Context, entry *CommitEntry, apiPath string) (*client.StatResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	st, err := cq.client.StatCtx(ctx, apiPath)
+	cq.perf.recordRemoteOp(perfRemoteStat, err, time.Since(start), 0)
+	if overwriteTargetChanged(cq.overwriteModeResource(entry), st, err) {
+		return nil, client.ErrResourceMismatch
+	}
+	return st, err
+}
+
 // tryAutoResolveConflict attempts to resolve a 409 conflict automatically.
 // It fetches the server's current revision and content, then:
 // - If local shadow matches server content → idempotent (mark success)
@@ -3476,13 +3531,7 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 
 	// Fetch server's current state: revision + content.
 	// Use per-RPC timeouts so that a slow Read doesn't starve the Upload budget.
-	statCtx, statCancel := context.WithTimeout(entryCtx, 10*time.Second)
-	statStart := time.Now()
-	stat, err := cq.client.StatCtx(statCtx, apiPath)
-	statCancel()
-	if cq.perf != nil {
-		cq.perf.recordRemoteOp(perfRemoteStat, err, time.Since(statStart), 0)
-	}
+	stat, err := cq.statForConflict(entryCtx, entry, apiPath)
 	if err != nil {
 		if client.IsNotFound(err) {
 			// 409 but no committed remote file: the conflict came from
@@ -3589,6 +3638,11 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 		safeLogPrintf("commit queue: auto-resolve aborted for %s before LWW upload (canceled)", entry.Path)
 		return
 	}
+	expectedRes := cq.overwriteModeResource(entry)
+	if expectedRes != "" && stat.ResourceID != expectedRes {
+		cq.finishResolveFailure(entryCtx, entry, client.ErrResourceMismatch)
+		return
+	}
 	safeLogPrintf("commit queue: auto-resolving conflict for %s via LWW (base rev %d → server rev %d)", entry.Path, entry.BaseRev, serverRev)
 	uploadCtx, uploadCancel, ok := cq.entryUploadContext(entryCtx, entry, releaseTimeout(int64(len(localData))))
 	if !ok {
@@ -3598,8 +3652,13 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 	}
 	uploadStart := time.Now()
 	entry.ClassicObsEpoch = cq.currentClassicEpoch()
+	entry.LandedResourceID = ""
+	uploadCtx = client.WithExpectedResource(uploadCtx, expectedRes)
 	committedRev, err := uploadBufferedRemoteFileWithRevision(uploadCtx, cq.client, apiPath, localData, serverRev)
 	uploadCancel()
+	if err == nil && expectedRes != "" && entry.LandedResourceID != expectedRes {
+		err = client.ErrResourceMismatch
+	}
 	if cq.perf != nil {
 		cq.perf.recordRemoteOp(perfRemoteWrite, err, time.Since(uploadStart), uint64(len(localData)))
 	}
@@ -3641,13 +3700,7 @@ func (cq *CommitQueue) tryResolveShadowSpillIdempotent(entryCtx context.Context,
 	}
 	apiPath := cq.remotePath(entry.Path)
 
-	statCtx, statCancel := context.WithTimeout(entryCtx, 10*time.Second)
-	statStart := time.Now()
-	stat, err := cq.client.StatCtx(statCtx, apiPath)
-	statCancel()
-	if cq.perf != nil {
-		cq.perf.recordRemoteOp(perfRemoteStat, err, time.Since(statStart), 0)
-	}
+	stat, err := cq.statForConflict(entryCtx, entry, apiPath)
 	if err != nil {
 		if client.IsNotFound(err) {
 			// 409 but no committed remote file: the conflict came from
@@ -3833,6 +3886,10 @@ func (cq *CommitQueue) currentClassicEpoch() uint64 {
 }
 
 func (cq *CommitQueue) onCommitPostUploadFailure(entry *CommitEntry, err error) {
+	if errors.Is(err, client.ErrResourceMismatch) {
+		cq.onCommitTerminalFailure(entry, err)
+		return
+	}
 	if entry.modeRetryRev != nil && cq.retryCommit(entry, err) {
 		return
 	}
@@ -4602,6 +4659,10 @@ func (cq *CommitQueue) reclaimEmptyOccupant(ctx context.Context, entry *CommitEn
 		return 0, false, nil
 	}
 	st, err := cq.client.StatCtx(ctx, apiPath)
+	expectedRes := cq.overwriteModeResource(entry)
+	if overwriteTargetChanged(expectedRes, st, err) {
+		return 0, false, client.ErrResourceMismatch
+	}
 	if err != nil {
 		if client.IsNotFound(err) {
 			// The path is already gone: the create can proceed on its own.
@@ -4614,6 +4675,10 @@ func (cq *CommitQueue) reclaimEmptyOccupant(ctx context.Context, entry *CommitEn
 	}
 	if st.IsDir || st.Size != 0 {
 		return 0, false, nil
+	}
+	if expectedRes != "" {
+		// Even a matching empty inode must survive the overwrite.
+		return st.Revision, st.Revision > 0, nil
 	}
 	promoteExtent := cq.extentTakeoverEnabled() && entry != nil && entry.Size > 0 &&
 		cq.extentRouteFor(entry.Path, entry.Size) && st.ContentLayout != client.ContentLayoutExtent

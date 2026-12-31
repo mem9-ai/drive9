@@ -2,6 +2,7 @@ package writeback
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -435,7 +436,7 @@ func TestFchmodDuringStaging(t *testing.T) {
 	}
 }
 
-func newChmodStageStack(t *testing.T, b *testbackend.Backend, track pendingGenSource) (*fs.Chain, *Writeback, func()) {
+func newChmodStageStack(t *testing.T, b http.Handler, track pendingGenSource) (*fs.Chain, *Writeback, func()) {
 	t.Helper()
 	opts := Options{Policy: PolicyWriteBack, SyncMode: "interactive"}
 	if track == pendingGenCache {
@@ -456,6 +457,27 @@ func newChmodStageStack(t *testing.T, b *testbackend.Backend, track pendingGenSo
 	return ch, wb, resume
 }
 
+func TestCloseSyncChmodOverwriteReplacement(t *testing.T) {
+	const path = "/chmod-inline"
+	ch, b := newModeStack(t, &methodRecorder{})
+	b.Seed(path, []byte("old"))
+	a := openExisting(t, ch, path)
+	if err := a.Write(t.Context(), 0, []byte("mine")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ch.Dispatch(t.Context(), &fs.Op{Kind: fs.OpSetAttr, Path: path, Handle: a, Size: -1, Mode: 0o600, HasMode: true}); err != nil {
+		t.Fatal(err)
+	}
+	b.Remove(path)
+	b.Seed(path, []byte("peer"))
+	if err := a.Release(t.Context()); !errors.Is(err, client.ErrResourceMismatch) {
+		t.Fatalf("close = %v, want resource mismatch", err)
+	}
+	if n, ok := b.Node(path); !ok || string(n.Data) != "peer" || n.Mode != 0o644 {
+		t.Fatalf("replacement changed on close: %+v", n)
+	}
+}
+
 func TestExistingFileSiblingChmod(t *testing.T) {
 	type ordering int
 	const (
@@ -467,6 +489,12 @@ func TestExistingFileSiblingChmod(t *testing.T) {
 		reopenAfterClose
 		reopenReplaced
 		reopenUnknown
+		replaceStaged
+		ignoreResource
+		higherRevision
+		removeStaged
+		chmodAfterEnqueue
+		chmodDuringPUT
 	)
 	for _, tc := range []struct {
 		name  string
@@ -484,6 +512,15 @@ func TestExistingFileSiblingChmod(t *testing.T) {
 		{"queue/reopen-replaced-inode", pendingGenQueue, reopenReplaced},
 		{"queue/reopen-unknown-inode-fail-closed", pendingGenQueue, reopenUnknown},
 		{"cache/reopen-replaced-inode-same-rev", pendingGenCache, reopenReplaced},
+		{"queue/staged-same-rev", pendingGenQueue, replaceStaged},
+		{"cache/staged-same-rev", pendingGenCache, replaceStaged},
+		{"queue/ignored-header", pendingGenQueue, ignoreResource},
+		{"cache/ignored-header", pendingGenCache, ignoreResource},
+		{"queue/staged-higher-rev", pendingGenQueue, higherRevision},
+		{"queue/removed", pendingGenQueue, removeStaged},
+		{"queue/chmod-after-enqueue", pendingGenQueue, chmodAfterEnqueue},
+		{"queue/chmod-during-put", pendingGenQueue, chmodDuringPUT},
+		{"cache/chmod-during-put", pendingGenCache, chmodDuringPUT},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -491,7 +528,39 @@ func TestExistingFileSiblingChmod(t *testing.T) {
 			const path = "/chmod-existing"
 			backend := testbackend.NewBackend()
 			backend.Seed(path, []byte("v0"))
-			ch, wb, resume := newChmodStageStack(t, backend, tc.track)
+			var handler http.Handler = backend
+			var updateMode func(string, uint32) error
+			ready := make(chan struct{})
+			if tc.order == ignoreResource || tc.order == higherRevision || tc.order == chmodDuringPUT {
+				oldID := backend.ObjectID(path)
+				handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPut && r.Header.Get("X-Dat9-Expected-Revision") != "" {
+						<-ready
+						if tc.order == chmodDuringPUT {
+							// Attach the mode only after a data-only PUT is on the wire.
+							if id := r.Header.Get("X-Dat9-Expected-Resource"); id != "" {
+								t.Errorf("data-only PUT unexpectedly bound to %q", id)
+							}
+							if err := updateMode(path, 0o600); err != nil {
+								t.Error(err)
+							}
+						} else {
+							if id := r.Header.Get("X-Dat9-Expected-Resource"); id != oldID {
+								t.Errorf("PUT resource = %q, want %q", id, oldID)
+							}
+							// Enforce only the revision, including on any LWW retry.
+							r.Header.Del("X-Dat9-Expected-Resource")
+						}
+					}
+					backend.ServeHTTP(w, r)
+				})
+			}
+			ch, wb, resume := newChmodStageStack(t, handler, tc.track)
+			updateMode = wb.opts.Staging.Pending.UpdateMode
+			if tc.track == pendingGenCache {
+				updateMode = wb.wbCache.UpdateMode
+			}
+			close(ready)
 			write := func(h *bufferingHandle, data string) {
 				t.Helper()
 				if err := h.Write(ctx, 0, []byte(data)); err != nil {
@@ -533,6 +602,83 @@ func TestExistingFileSiblingChmod(t *testing.T) {
 				if n, ok := backend.Node(path); !ok || string(n.Data) != data || n.Mode&0o777 != mode {
 					t.Fatalf("remote file = %+v, want data %q and mode %04o", n, data, mode)
 				}
+			}
+
+			switch tc.order {
+			case replaceStaged, ignoreResource, higherRevision, removeStaged, chmodAfterEnqueue, chmodDuringPUT:
+				wb.opts.Client.SetSmallFileThresholdForTests(client.DefaultSmallFileThreshold)
+				oldID := backend.ObjectID(path)
+				a := openExisting(t, ch, path)
+				write(a, "mine")
+				if tc.order == chmodAfterEnqueue || tc.order == chmodDuringPUT {
+					flush(a, 0)
+					if tc.order == chmodAfterEnqueue {
+						chmod(a, 0o600)
+					}
+				} else {
+					chmod(a, 0o600)
+					flush(a, 0o600)
+				}
+				m, ok := wb.pendingMeta(path)
+				if !ok || m.BaseRev != 1 || m.BaseResourceID() != oldID || m.ResourceID != "" {
+					t.Fatalf("staged overwrite = %+v, want base inode %q at revision 1", m, oldID)
+				}
+				if tc.track == pendingGenQueue {
+					// A mode-less enqueue snapshot must also consult the live generation.
+					entry := &CommitEntry{
+						Path: path, Kind: m.Kind, Size: m.Size, BaseRev: m.BaseRev,
+						BaseResourceID: oldID, PendingIndexGen: m.PutGen(),
+					}
+					if wb.queue.batchWriteEligible(entry) != (tc.order == chmodDuringPUT) {
+						t.Fatalf("unexpected batch eligibility with staged mode = %t", m.HasMode)
+					}
+				}
+				backend.Remove(path)
+				if tc.order == higherRevision {
+					if err := wb.opts.Client.WriteCtx(ctx, path, []byte("peer")); err != nil {
+						t.Fatal(err)
+					}
+				} else if tc.order != removeStaged {
+					backend.Seed(path, []byte("peer"))
+				}
+				if tc.order != removeStaged {
+					peerID := backend.ObjectID(path)
+					if peer, ok := backend.Node(path); !ok || peerID == oldID || (peer.Rev > 1) != (tc.order == higherRevision) {
+						t.Fatalf("unexpected replacement for %q: %+v", oldID, peer)
+					}
+				}
+				wantPuts := backend.Requests()["PUT /v1/fs"+path] + 1
+				if err := a.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+				resume()
+				if err := wb.Drain(ctx); err != nil {
+					t.Fatal(err)
+				}
+				switch tc.order {
+				case removeStaged:
+					if _, ok := backend.Node(path); ok {
+						t.Error("recreated a missing inode")
+					}
+				case ignoreResource, chmodDuringPUT:
+					checkRemote("mine", 0o644)
+				default:
+					checkRemote("peer", 0o644)
+				}
+				if reqs := backend.Requests(); reqs["PUT /v1/fs"+path] != wantPuts || reqs["POST /v2/meta/setattr"] != 0 {
+					t.Errorf("unexpected retry or chmod: %v", reqs)
+				}
+				wantKind := staging.PendingOverwrite
+				if tc.track == pendingGenQueue {
+					wantKind = staging.PendingConflict
+					if err := wb.queue.PathTerminalFailure(path); !errors.Is(err, client.ErrResourceMismatch) {
+						t.Errorf("terminal failure = %v, want resource mismatch", err)
+					}
+				}
+				if m, ok := wb.pendingMeta(path); !ok || m.Kind != wantKind || !m.HasMode || m.ResourceID != "" {
+					t.Errorf("lost or retargeted staged chmod: %+v", m)
+				}
+				return
 			}
 
 			if tc.order == reopenReplaced || tc.order == reopenUnknown {

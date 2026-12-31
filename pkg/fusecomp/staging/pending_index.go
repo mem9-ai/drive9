@@ -1387,6 +1387,15 @@ func (idx *PendingIndex) MarkUploaded(remotePath string, putGen uint64, committe
 		idx.mu.Unlock()
 		return nil
 	}
+	if meta.overwriteTargetChanged(resourceID) {
+		// A data-only PUT may have been unbound. Leave the original identity
+		// intact so a racing UpdateMode cannot checkpoint the replacement.
+		defer idx.mu.Unlock()
+		if meta.HasMode {
+			return client.ErrResourceMismatch
+		}
+		return nil
+	}
 	updated := meta.withUploadedFile(committedRev, resourceID)
 	if !updated.HasMode || (appliedMode != nil && updated.Mode == *appliedMode) {
 		idx.items[remotePath] = &updated

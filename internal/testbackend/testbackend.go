@@ -81,7 +81,8 @@ type uploadState struct {
 	// (0) is enforced, by complete, facing an existing row with a 409; a
 	// positive revision is recorded and ignored — see the comment at the
 	// enforcement site for why this fake cannot verify one.
-	expected *int64
+	expected         *int64
+	expectedResource string
 }
 
 // partSizeFor returns the byte size of a 1-based part number.
@@ -402,6 +403,12 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			b.mu.Lock()
+			expectedResource := r.Header.Get("X-Dat9-Expected-Resource")
+			if expectedResource != "" && expectedResource != b.objectIDLocked(b.files[req.Path]) {
+				b.mu.Unlock()
+				b.writeErr(w, http.StatusConflict, "resource mismatch")
+				return
+			}
 			b.uploadSeq++
 			id := fmt.Sprintf("up-%d", b.uploadSeq)
 			partSize := int64(16 << 20)
@@ -411,7 +418,10 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if nParts < 1 {
 				nParts = 1
 			}
-			b.uploads[id] = &uploadState{path: req.Path, parts: map[int][]byte{}, partSize: partSize, totalSize: total, expected: req.ExpectedRevision}
+			b.uploads[id] = &uploadState{
+				path: req.Path, parts: map[int][]byte{}, partSize: partSize, totalSize: total,
+				expected: req.ExpectedRevision, expectedResource: expectedResource,
+			}
 			b.mu.Unlock()
 			w.WriteHeader(http.StatusAccepted)
 			b.writeJSON(w, map[string]any{"upload_id": id, "key": req.Path, "part_size": partSize, "total_parts": nParts, "resumable": false})
@@ -512,6 +522,11 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				// not the server's per-file numbering, so a positive expected
 				// revision is not something it could verify without also
 				// changing the revision space every other suite builds on.
+				if us.expectedResource != "" && us.expectedResource != b.objectIDLocked(b.files[us.path]) {
+					b.mu.Unlock()
+					b.writeErr(w, http.StatusConflict, "resource mismatch")
+					return
+				}
 				if us.expected != nil && *us.expected == 0 && b.files[us.path] != nil {
 					b.mu.Unlock()
 					b.writeErr(w, http.StatusConflict, "already exists")
@@ -1041,6 +1056,11 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		expected := r.Header.Get("X-Dat9-Expected-Revision")
 		b.mu.Lock()
 		n := b.files[p]
+		if id := r.Header.Get("X-Dat9-Expected-Resource"); id != "" && id != b.objectIDLocked(n) {
+			b.mu.Unlock()
+			b.writeErr(w, http.StatusConflict, "resource mismatch")
+			return
+		}
 		if expected == "0" && n != nil {
 			b.mu.Unlock()
 			b.writeErr(w, http.StatusConflict, "already exists")

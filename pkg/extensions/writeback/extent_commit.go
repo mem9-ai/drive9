@@ -81,6 +81,9 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	// already uses extent layout — classic 0-byte PUT is rejected on extent files.
 	if entry.Kind == staging.PendingOverwrite && entry.Size <= 0 && expectedRevision > 0 && cq.client != nil {
 		st, statErr := cq.client.StatCtx(ctx, apiPath)
+		if overwriteTargetChanged(cq.overwriteModeResource(entry), st, statErr) {
+			return 0, true, client.ErrResourceMismatch
+		}
 		if statErr == nil && st != nil && st.ContentLayout == client.ContentLayoutExtent {
 			var landedRev int64
 			landedID := ""
@@ -120,6 +123,10 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	} else {
 		st, statErr = cq.client.StatCtx(ctx, apiPath)
 	}
+	expectedRes := cq.overwriteModeResource(entry)
+	if overwriteTargetChanged(expectedRes, st, statErr) {
+		return 0, true, client.ErrResourceMismatch
+	}
 	replacedEmpty := false
 	if statErr == nil && st.ContentLayout != client.ContentLayoutExtent {
 		// A 0-byte classic occupant has no content any writer could be
@@ -127,10 +134,9 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 		// as the fresh extent create it semantically is. Two descriptors
 		// may hold that attribution: this queue's own O_CREAT
 		// materialization (PendingNew), and a descriptor that OPENED the
-		// empty occupant (its BaseRev is exactly the occupant's revision —
-		// the tie proves nothing replaced it since). Anything else is an
-		// existing classic target: never converted.
-		openedThisEmpty := entry.Kind == staging.PendingOverwrite &&
+		// empty occupant. Promotion replaces the inode, so an inode-bound
+		// chmod must keep even a matching empty target in classic layout.
+		openedThisEmpty := expectedRes == "" && entry.Kind == staging.PendingOverwrite &&
 			entry.BaseRev > 0 && entry.BaseRev == st.Revision
 		if !st.IsDir && st.Size == 0 && openedThisEmpty {
 			if err := cq.client.DeleteFileConditionalCtx(ctx, apiPath, st.Revision, st.ResourceID); err != nil {

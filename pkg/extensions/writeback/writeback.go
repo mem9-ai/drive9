@@ -9,6 +9,7 @@ package writeback
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -11682,6 +11683,27 @@ func (h *bufferingHandle) inlineCreateLocked() *inlineCreate {
 	return &inlineCreate{mode: h.pendingMode, seq: h.modeSeq}
 }
 
+func (h *bufferingHandle) overwriteModeResourceLocked() string {
+	if !h.isNew && h.hasPendingMode {
+		return h.resourceID
+	}
+	return ""
+}
+
+// Check a chmod that joined the upload before adopting its completion ID.
+func (h *bufferingHandle) acceptUploadResource(expected, landed string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	expected = cmp.Or(expected, h.overwriteModeResourceLocked())
+	if expected != "" && landed != expected {
+		return client.ErrResourceMismatch
+	}
+	if landed != "" {
+		h.resourceID = landed
+	}
+	return nil
+}
+
 // commitInline publishes the buffer without the staging ledger, streaming
 // images at or above commitInlineStreamThreshold instead of materializing
 // them. Used by the sync policies' close path and by the async policy when
@@ -11696,6 +11718,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 	}
 	isNew := h.isNew
 	baseRev := h.baseRev
+	expectedRes := h.overwriteModeResourceLocked()
 	create := h.inlineCreateLocked()
 	commitGen := h.wgen
 	commitMutSeq := h.mutSeq
@@ -11783,7 +11806,7 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 
 	var landedResourceID string
 	commitCtx := client.WithCompletedResourceSink(ctx, &landedResourceID)
-	committedRev, err := h.commitReaderOptHook(commitCtx, commitPath, newReader, size, streamSum, isNew && size == 0, create, baseRev, onSelfConflict)
+	committedRev, err := h.commitReaderOptHook(commitCtx, commitPath, newReader, size, streamSum, isNew && size == 0, create, baseRev, expectedRes, onSelfConflict)
 	if create == nil && isStatusEAGAIN(err) {
 		// The conflict path could not attribute the row. If this handle
 		// streamed a previous image the server still holds byte-exactly,
@@ -11793,29 +11816,31 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 			selfSize, selfSum := h.selfLandSize, h.selfLandSum
 			h.mu.Unlock()
 			if selfSize > 0 {
-				if rev, aerr := verifySelfLanding(ctx, h.w.opts.Client, h.w.remotePath(commitPath), selfSize, selfSum, baseRev, "", nil); aerr == nil && rev > 0 {
+				if rev, aerr := verifySelfLanding(ctx, h.w.opts.Client, h.w.remotePath(commitPath), selfSize, selfSum, baseRev, expectedRes, nil); aerr == nil && rev > 0 {
 					h.w.landedAt(commitPath, rev, selfSize, 0, nil)
 					h.mu.Lock()
 					h.baseRev = rev
 					h.selfLandSize, h.selfLandSum = 0, [sha256.Size]byte{}
 					h.mu.Unlock()
 					landedResourceID = ""
-					committedRev, err = h.commitReaderOptHook(commitCtx, commitPath, newReader, size, streamSum, false, nil, rev, onSelfConflict)
+					committedRev, err = h.commitReaderOptHook(commitCtx, commitPath, newReader, size, streamSum, false, nil, rev, expectedRes, onSelfConflict)
 				}
 			}
 		}
 	}
 	if err == nil {
-		if create != nil {
-			// A retried PUT may omit the ID. The reservation already proved it.
-			if create.created.ResourceID != "" {
-				landedResourceID = create.created.ResourceID
+		if !supersededBySibling {
+			if create != nil {
+				// Only a reservation can supply an omitted completion ID.
+				expectedRes = create.created.ResourceID
+				landedResourceID = cmp.Or(landedResourceID, expectedRes)
 			}
-			if create.created.ModeApplied(remoteChmodMode(create.mode)) {
+			if err := h.acceptUploadResource(expectedRes, landedResourceID); err != nil {
+				return err
+			}
+			if create != nil && create.created.ModeApplied(remoteChmodMode(create.mode)) {
 				h.clearPendingMode(create.seq)
 			}
-		}
-		if !supersededBySibling {
 			if cachePutGen != 0 {
 				h.w.wbCache.RemoveIfPutGeneration(commitPath, cachePutGen)
 			}
@@ -11840,9 +11865,6 @@ func (h *bufferingHandle) commitInline(ctx context.Context) error {
 		h.retireDirtyLocked(commitGen)
 		if !supersededBySibling {
 			h.trunc = false
-			if landedResourceID != "" {
-				h.resourceID = landedResourceID
-			}
 		}
 		h.landed = true
 		h.isNew = false
@@ -11964,7 +11986,7 @@ func (w *Writeback) detachCommitContext(parent context.Context, size int64) (con
 // Only a default-mode empty create can fall back to ordinary revision discovery.
 func (h *bufferingHandle) commitReaderOptHook(
 	ctx context.Context, path string, newReader func() io.Reader, size int64, streamSum [sha256.Size]byte,
-	emptyCreate bool, create *inlineCreate, expectedRev int64, onSelfConflict func() (func() io.Reader, int64, bool),
+	emptyCreate bool, create *inlineCreate, expectedRev int64, expectedRes string, onSelfConflict func() (func() io.Reader, int64, bool),
 ) (int64, error) {
 	w := h.w
 	rp := w.remotePath(path)
@@ -11978,6 +12000,7 @@ func (h *bufferingHandle) commitReaderOptHook(
 	}
 	unlockCommit := w.commitLocks.lock(path)
 	defer unlockCommit()
+	ctx = client.WithExpectedResource(ctx, expectedRes)
 	verifyCreate := func() (int64, error) {
 		return verifySelfLanding(ctx, w.opts.Client, rp, size, streamSum, create.created.Revision, create.created.ResourceID, &create.mode)
 	}
@@ -12059,7 +12082,11 @@ func (h *bufferingHandle) commitReaderOptHook(
 		// meant to be).
 		expected := expectedRev
 		if expected <= 0 {
-			if st, err := w.opts.Client.StatCtx(ctx, rp); err == nil {
+			st, err := w.opts.Client.StatCtx(ctx, rp)
+			if overwriteTargetChanged(expectedRes, st, err) {
+				return 0, client.ErrResourceMismatch
+			}
+			if err == nil {
 				expected = st.Revision
 			} else if !client.IsNotFound(err) {
 				return 0, mapErr(err)
@@ -12107,7 +12134,11 @@ func (h *bufferingHandle) commitReaderOptHook(
 					}
 					return 0, mapErr(werr)
 				}
-				if st, serr := w.opts.Client.StatCtx(ctx, rp); serr == nil && st != nil {
+				st, serr := w.opts.Client.StatCtx(ctx, rp)
+				if overwriteTargetChanged(expectedRes, st, serr) {
+					return 0, client.ErrResourceMismatch
+				}
+				if serr == nil && st != nil {
 					if st.Revision == expected || w.landedCoversInode(path, st.Revision) {
 						if st.Revision != expected && onSelfConflict != nil {
 							refreshedReader, refreshedSize, superseded := onSelfConflict()
@@ -12792,6 +12823,7 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 			Size:             size,
 			Kind:             kind,
 			BaseRev:          baseRev,
+			BaseResourceID:   resourceID,
 			Mode:             snap.mode,
 			HasMode:          snap.hasMode,
 			ShadowGen:        shadowGen,
@@ -13211,7 +13243,9 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (rev int64, attempt
 	h.mu.Lock()
 	size := h.buf.Size()
 	directPUT := size == 0 || (threshold > 0 && size < threshold)
-	applicable := !directPUT && threshold > 0 && !h.isNew &&
+	// Classic PATCH has no inode precondition. Publish a pending chmod's
+	// image through the identity-bound whole-file path instead.
+	applicable := !directPUT && threshold > 0 && !h.isNew && h.overwriteModeResourceLocked() == "" &&
 		h.baseSize >= threshold && size <= h.baseSize &&
 		h.storageClass != client.StorageTypeDB9 &&
 		(h.stream == nil || !h.stream.Started())
@@ -13274,6 +13308,8 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (rev int64, attempt
 	} else {
 		return 0, false, mapErr(serr)
 	}
+	var landedResourceID string
+	ctx = client.WithCompletedResourceSink(ctx, &landedResourceID)
 	perr := h.w.opts.Client.PatchFile(ctx, rp, size, dirty,
 		func(partNumber int, partSize int64, origData []byte) ([]byte, error) {
 			if d, ok := snapshots[partNumber]; ok {
@@ -13296,8 +13332,12 @@ func (h *bufferingHandle) commitPatched(ctx context.Context) (rev int64, attempt
 		}
 		return 0, true, mapErr(perr)
 	}
-	// A patch keeps the object on part storage.
+	// A chmod may have joined the unbound patch during upload.
 	h.mu.Lock()
+	if id := h.overwriteModeResourceLocked(); id != "" && id != landedResourceID {
+		h.mu.Unlock()
+		return 0, true, client.ErrResourceMismatch
+	}
 	h.storageClass = client.StorageTypeS3
 	h.mu.Unlock()
 	// The patched image is published: a loss record for the name is superseded
@@ -13423,19 +13463,18 @@ func (h *bufferingHandle) finishStreaming(ctx context.Context) error {
 	h.mu.Lock()
 	size := int64(0)
 	var dirtyParts map[int][]byte
+	expectedRes := h.overwriteModeResourceLocked()
 	if h.buf != nil {
 		size = h.buf.Size()
 		dirtyParts = h.buf.DirtyStreamedParts()
 	}
 	h.mu.Unlock()
 	var landedResourceID string
-	err := stream.FinishStreaming(client.WithCompletedResourceSink(ctx, &landedResourceID), size, 0, nil, dirtyParts)
-	if err == nil && landedResourceID != "" {
-		h.mu.Lock()
-		h.resourceID = landedResourceID
-		h.mu.Unlock()
+	ctx = client.WithExpectedResource(ctx, expectedRes)
+	if err := stream.FinishStreaming(client.WithCompletedResourceSink(ctx, &landedResourceID), size, 0, nil, dirtyParts); err != nil {
+		return err
 	}
-	return err
+	return h.acceptUploadResource(expectedRes, landedResourceID)
 }
 
 type writeCacheSnapshot struct {
@@ -13648,6 +13687,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	snapshot := &writeCacheSnapshot{wgen: h.wgen}
 	baseRev := h.baseRev
 	snap := h.stageModeLocked()
+	baseID := h.resourceID
 	// Read the supersession fence in the SAME lock window that captured the
 	// image: it describes this handle's content, not whatever staging happens
 	// to be registered at the path when the meta is written.
@@ -13688,9 +13728,12 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 			// One remote HEAD, only on this rare lineage-less path — and a
 			// failed or unusable discovery must not stage: persisting an
 			// unguarded PendingOverwrite would route close-sync through
-			// that same unconditional fallback. A 404 means the row is
-			// gone; the image stages as an expect-absent create instead.
+			// that same unconditional fallback. Only an unbound image
+			// can stage as a fresh create on a 404.
 			st, serr := h.w.opts.Client.StatCtx(ctx, h.w.remotePath(path))
+			if snap.hasMode && overwriteTargetChanged(baseID, st, serr) {
+				return nil, client.ErrResourceMismatch
+			}
 			switch {
 			case serr == nil && st != nil && st.Revision > 0:
 				h.mu.Lock()

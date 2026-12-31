@@ -1,6 +1,7 @@
 package writeback
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -858,7 +859,7 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	created := meta.CreatedFile()
 	uploadStart := time.Now()
 	committedRev, err := u.uploadData(ctx, meta, data, expectedRevision, &created)
-	if errors.Is(err, client.ErrConflict) && !meta.HasCreate() {
+	if errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) && !meta.HasCreate() {
 		// Same-origin repair (see uploadOne): this mount's own landing may
 		// have won a duplicate-commit race under this staging — rebase and
 		// retry once so the flush that routed here (close-sync's boundary,
@@ -888,6 +889,19 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	return committedRev, meta, nil
 }
 
+func (u *WriteBackUploader) overwriteModeResource(meta *staging.WriteBackMeta) string {
+	if meta.Kind != staging.PendingOverwrite {
+		return ""
+	}
+	if meta.HasMode && meta.BaseResourceID() != "" {
+		return meta.BaseResourceID()
+	}
+	if cur, ok := u.cache.GetMeta(meta.Path); ok && cur.PutGen() == meta.PutGen() && (meta.HasMode || cur.HasMode) {
+		return cmp.Or(meta.BaseResourceID(), cur.BaseResourceID())
+	}
+	return ""
+}
+
 func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision int64, created *client.CreateFileResult) (int64, error) {
 	path := u.remotePath(meta.Path)
 	createMode := needsModeCreate(meta.Kind, expectedRevision, meta.HasMode, meta.Mode)
@@ -898,16 +912,18 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 		if err != nil {
 			return 0, err
 		}
-		meta.ResourceID = created.ResourceID
 		if len(data) == 0 {
+			meta.ResourceID = created.ResourceID
 			return created.Revision, nil
 		}
 		expectedRevision = created.Revision
-		ctx = client.WithExpectedResource(ctx, created.ResourceID)
 	}
+	expectedRes := cmp.Or(created.ResourceID, u.overwriteModeResource(meta))
+	ctx = client.WithExpectedResource(ctx, expectedRes)
+	meta.ResourceID = created.ResourceID
 	ctx = client.WithCompletedResourceSink(ctx, &meta.ResourceID)
 	committedRev, err := uploadBufferedRemoteFileWithRevision(ctx, u.client, path, data, expectedRevision)
-	if err == nil && created.ResourceID != "" && meta.ResourceID != created.ResourceID {
+	if err == nil && expectedRes != "" && meta.ResourceID != expectedRes {
 		return 0, client.ErrResourceMismatch
 	}
 	if created.Revision > 0 && errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) {
@@ -927,15 +943,12 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 // finishUpload publishes the data landing exactly once, even if a chmod
 // must be retried. The callback keeps the original staging generations.
 func (u *WriteBackUploader) finishUpload(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision, committedRev int64, created client.CreateFileResult, batchMode bool, gens StagingGens) (int64, error) {
-	// Only a server-reported revision may be recorded as proof of landing.
-	u.recordLanding(meta.Path, data, committedRev, meta)
 	if u.OnSuccess != nil && meta.LineageTrusted() && meta.SnapshotID != "" && meta.Size == int64(len(data)) && len(data) <= 1<<20 {
 		meta.LiveChecksum = payloadChecksum(data)
 	}
 	if created.Revision > 0 && len(data) > 0 {
 		expectedRevision = created.Revision
 	}
-	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
 	appliedMode := uploadedMode(meta.Kind, meta.Mode, created, batchMode)
 	err := u.applyMode(ctx, meta, appliedMode, initialChmodPolicy(created))
 	if u.perf != nil {
@@ -945,6 +958,12 @@ func (u *WriteBackUploader) finishUpload(ctx context.Context, meta *staging.Writ
 			u.perf.uploaderSuccess.add(1)
 		}
 	}
+	if errors.Is(err, client.ErrResourceMismatch) {
+		return 0, err
+	}
+	// Only a server-reported revision may be recorded as proof of landing.
+	u.recordLanding(meta.Path, data, committedRev, meta)
+	committedRev = committedRevisionForExpectedRevision(expectedRevision, committedRev)
 	if u.OnSuccess != nil {
 		gens.ResourceID = meta.ResourceID
 		u.OnSuccess(*meta, committedRev, gens)
@@ -1228,7 +1247,8 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 		expectedRev, err := expectedRevisionForWriteBack(meta)
 		size := int64(len(data))
 		inlineOK := size == 0 || (threshold > 0 && size < threshold) || (threshold == 0 && size <= 48<<10)
-		needsSingle := u.closeSync && !modeSupported && needsModeCreate(meta.Kind, expectedRev, meta.HasMode, meta.Mode)
+		needsSingle := u.overwriteModeResource(meta) != "" ||
+			u.closeSync && !modeSupported && needsModeCreate(meta.Kind, expectedRev, meta.HasMode, meta.Mode)
 		if err != nil || meta.HasCreate() || needsSingle || !inlineOK || (meta.Kind != staging.PendingNew && meta.Kind != staging.PendingOverwrite) || totalBytes+size > maxBytes {
 			rel()
 			fallback = append(fallback, localPath)
@@ -1443,7 +1463,7 @@ func (u *WriteBackUploader) uploadAttempt(localPath string, retry *uploadRetry) 
 		return committed, err
 	}
 	committedRev, err := put(expectedRevision)
-	if errors.Is(err, client.ErrConflict) && !meta.HasCreate() && !u.isSelfFenced() {
+	if errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) && !meta.HasCreate() && !u.isSelfFenced() {
 		// As in UploadSync, allow exactly one proven same-origin repair.
 		if rev, ok := u.resolveConflict(localPath, meta, data, expectedRevision); ok {
 			expectedRevision = rev
