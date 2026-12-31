@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -140,7 +141,7 @@ func checkBindingStatus(t *testing.T, point string, want *fsBindingOutput) {
 		Binding *fsBindingOutput `json:"fs_binding"`
 		Error   string           `json:"fs_binding_error"`
 	}
-	if err != nil || json.Unmarshal([]byte(out), &status) != nil {
+	if err != nil || json.Unmarshal([]byte(out), &status) != nil || strings.Contains(out, `"paths":`) {
 		t.Fatalf("status: %q, %v", out, err)
 	}
 	if want == nil {
@@ -173,7 +174,7 @@ func TestMountStatusBindingText(t *testing.T) {
 			out, err := captureStdoutE(t, func() error { return runMountStatus([]string{f.mountPt}) })
 			// The fixture serves the control socket without a kernel mount.
 			requireExitCode(t, err, 1)
-			if !strings.Contains(out, tc.want) || !strings.Contains(out, "healthy: false") {
+			if strings.Contains(out, "path: ") || !strings.Contains(out, tc.want) || !strings.Contains(out, "healthy: false") {
 				t.Fatalf("status = %q, want %q and mount health", out, tc.want)
 			}
 		})
@@ -351,4 +352,87 @@ func TestFSBindingCLIErrorKindsAndLegacyControl(t *testing.T) {
 		requireNoExitCode(t, err)
 		checkBindingStatus(t, f.mountPt, nil)
 	})
+}
+
+func TestMountStatusPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, results string
+		bound, fail   bool
+	}{
+		{"mixed", `[{"path":"/node_modules","storage":"local-only"},{"path":"/src","storage":"remote-persistent"},{"path":"/node_modules","storage":"local-only"}]`, true, false},
+		{"single", `[{"path":"/node_modules","storage":"local-only"}]`, false, false},
+		{"legacy", "", true, true},
+		{"missing parent", "", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var f *fsBindingControlFixture
+			f = newFSBindingControlFixture(t, func(req mountcontrol.DrainRequest) string {
+				if tc.name == "missing parent" {
+					return fsBindingStatusJSON(t, f.mountPt, nil, "conflict", "missing parent")
+				}
+				var b *mountcontrol.FSBinding
+				if tc.bound {
+					b = &mountcontrol.FSBinding{Path: "/.deps", FSID: "A"}
+				}
+				body := fsBindingStatusJSON(t, f.mountPt, b, "", "")
+				if tc.results != "" {
+					body = strings.TrimSuffix(body, "}") + `,"paths":` + tc.results + "}"
+				}
+				return body
+			})
+			paths := []string{"/node_modules", "/src", "/node_modules"}
+			if tc.name == "single" {
+				paths = paths[:1]
+			}
+			if tc.name == "missing parent" {
+				paths[1] = "/missing/node_modules"
+			}
+			args := []string{"--json"}
+			for _, p := range paths {
+				args = append(args, "--path", p)
+			}
+			args = append(args, f.mountPt)
+			out, err := captureStdoutE(t, func() error { return MountCmd(append([]string{"status"}, args...)) })
+			t.Logf("%s err=%v", out, err)
+			var got struct {
+				Mount   string           `json:"mount_point"`
+				Binding *fsBindingOutput `json:"fs_binding"`
+				Error   string           `json:"fs_binding_error"`
+				Paths   json.RawMessage  `json:"paths"`
+			}
+			if json.Unmarshal([]byte(out), &got) != nil || got.Mount != f.mountPt || (err != nil) != tc.fail {
+				t.Fatalf("status = %s, %v", out, err)
+			}
+			if tc.fail {
+				if got.Binding != nil || got.Error == "" || got.Paths != nil {
+					t.Fatalf("partial status: %s", out)
+				}
+				return
+			}
+			want := fsBindingOutput{}
+			if tc.bound {
+				want = fsBindingOutput{Bound: true, Path: "/.deps", FSID: "A", ReadOnly: true}
+			}
+			var rows []struct{ Path, Storage string }
+			if got.Binding == nil || *got.Binding != want || got.Error != "" || json.Unmarshal(got.Paths, &rows) != nil || len(rows) != len(paths) {
+				t.Fatalf("status = %s", out)
+			}
+			for i, p := range paths {
+				storage := "local-only"
+				if p == "/src" {
+					storage = "remote-persistent"
+				}
+				if rows[i].Path != p || rows[i].Storage != storage {
+					t.Fatalf("row %d: %+v", i, rows[i])
+				}
+			}
+			if requests := f.snapshotRequests(); len(requests) != 1 || requests[0].Op != "fs-bindings" || requests[0].FSBinding != nil || !slices.Equal(requests[0].Paths, paths) {
+				t.Fatalf("requests: %+v", requests)
+			}
+			out, _ = captureStdoutE(t, func() error { return runMountStatus(args[1:]) })
+			if strings.Count(out, "/node_modules") != strings.Count(tc.results, "/node_modules") || !strings.Contains(out, "local-only") {
+				t.Fatalf("text = %s", out)
+			}
+		})
+	}
 }

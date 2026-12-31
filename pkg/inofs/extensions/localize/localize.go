@@ -66,13 +66,13 @@ type FS struct {
 }
 
 var (
-	_ inofs.Filesystem  = (*FS)(nil)
-	_ inofs.XattrFS     = (*FS)(nil)
-	_ inofs.SpecialFS   = (*FS)(nil)
-	_ inofs.LockFS      = (*FS)(nil)
-	_ inofs.FallocateFS = (*FS)(nil)
-	_ inofs.AccessFS    = (*FS)(nil)
-	_ inofs.LseekFS     = (*FS)(nil)
+	_ inofs.Filesystem       = (*FS)(nil)
+	_ inofs.XattrFS          = (*FS)(nil)
+	_ inofs.SpecialFS        = (*FS)(nil)
+	_ inofs.LockFS           = (*FS)(nil)
+	_ inofs.FallocateFS      = (*FS)(nil)
+	_ inofs.AccessFS         = (*FS)(nil)
+	_ inofs.LseekFS          = (*FS)(nil)
 	_ inofs.CopyRangeFS      = (*FS)(nil)
 	_ inofs.DirStreamFS      = (*FS)(nil)
 	_ inofs.DirHandleTracker = (*FS)(nil)
@@ -1080,6 +1080,45 @@ func (l *FS) Mkdir(ctx context.Context, parent uint64, name string, mode uint32)
 		}
 	}
 	return attr, err
+}
+
+// SymlinkStorage classifies a non-directory leaf without following or creating it.
+func (l *FS) SymlinkStorage(ctx context.Context, parent uint64, viewPath string) (string, error) {
+	if inofs.RouteQueryFrom(ctx) == nil {
+		var cancel context.CancelCauseFunc
+		ctx, cancel = inofs.WithRouteQuery(ctx)
+		defer cancel(nil)
+	}
+	dir, _ := pathutil.SplitParent(viewPath)
+	local, _, actual, ok, err := l.resolveParentDir(parent)
+	if err != nil {
+		return "", err
+	}
+	if !ok || actual != dir {
+		return "", inofs.ErrStale
+	}
+	ov, plane := l.targetOverlayFor(ctx, parent, viewPath, false)
+	if err := context.Cause(ctx); err != nil {
+		return "", err
+	}
+	if ov == nil {
+		if local {
+			_, lookupErr := l.lookupRemoteDir(ctx, dir)
+			if err := context.Cause(ctx); err != nil {
+				return "", err
+			}
+			if lookupErr != nil {
+				return "", lookupErr
+			}
+		}
+		return "remote-persistent", nil
+	}
+	// A verified miss disables only the gitignore-gated rules.
+	miss := func(string, bool) (bool, bool) { return false, true }
+	if plane == planeOverlay && l.overlay != nil && !reservedViewPath(viewPath) && l.policy.Classify(viewPath, miss, false) == LayerLocalOnly {
+		return "local-only", nil
+	}
+	return "local-conditional", nil
 }
 
 func (l *FS) Symlink(ctx context.Context, parent uint64, name, target string) (inofs.Attr, error) {

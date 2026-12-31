@@ -22,7 +22,12 @@ import (
 /* Core inofs.Filesystem Operations */
 
 func (g *FS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
-	if err := g.resolveBootstrapPath(ctx, parent, name); err != nil {
+	if reject := inofs.RouteQueryFrom(ctx); reject != nil {
+		if !g.routeSnapshotReady(ctx) {
+			reject(inofs.ErrAgain)
+			return inofs.Attr{}, inofs.ErrAgain
+		}
+	} else if err := g.resolveBootstrapPath(ctx, parent, name); err != nil {
 		return inofs.Attr{}, err
 	}
 	if !g.hasWorkspaces.Load() && !IsGitIno(parent) {
@@ -157,6 +162,10 @@ inWorkspace:
 					attr.Size = size
 					attr.Blocks = inofs.CalcBlocks(size)
 					w.noteTreeSize(rel, n.ObjectSHA, size)
+				} else if reject := inofs.RouteQueryFrom(ctx); reject != nil && kind == inofs.KindRegular {
+					// A placeholder zero would be cached as an empty ignore file.
+					reject(inofs.ErrAgain)
+					return inofs.Attr{}, inofs.ErrAgain
 				}
 			}
 			return attr, nil

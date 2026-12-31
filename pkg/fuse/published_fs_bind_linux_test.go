@@ -83,6 +83,7 @@ type publishedKernelMock struct {
 	publishedCaps     atomic.Int32
 	publishedGetAttrs atomic.Int32
 	mutations         atomic.Int32
+	workspace         *workspaceTrace
 
 	interruptDirTID     atomic.Int32
 	gateReadPlanOn      atomic.Bool
@@ -187,6 +188,9 @@ func (m *publishedKernelMock) serveHTTP(w http.ResponseWriter, r *http.Request) 
 		_ = json.Unmarshal(body, &peek)
 		if peek.View.Kind == client.V2MetaViewPublished {
 			m.handlePublished(w, r, peek.View.DriveID, body)
+			return
+		}
+		if m.workspace != nil && m.workspace.handleMain(m.base, w, r, body) {
 			return
 		}
 		if r.URL.Path == "/v2/meta/read-plan" && m.gateReadPlanOn.Load() && peek.NodeID == "m_note" {
@@ -424,6 +428,7 @@ func (m *publishedKernelMock) handlePublished(w http.ResponseWriter, r *http.Req
 type publishedKernelRawFS struct {
 	*viewRequestFS
 	readdirPlusCalls atomic.Int32
+	workspace        *workspaceTrace
 }
 
 func (f *publishedKernelRawFS) ReadDirPlus(cancel <-chan struct{}, in *gofuse.ReadIn, out *gofuse.DirEntryList) gofuse.Status {
@@ -510,7 +515,7 @@ func mountPublishedKernelStack(t *testing.T, mock *publishedKernelMock, cfg Moun
 	opts := newGoFuseMountOptions(mountCfg)
 	opts.FsName = "drive9-" + actorID
 	opts.DirectMountStrict = os.Geteuid() == 0
-	stack.raw = &publishedKernelRawFS{viewRequestFS: mv.switcher.adapter}
+	stack.raw = &publishedKernelRawFS{viewRequestFS: mv.switcher.adapter, workspace: mock.workspace}
 	server, err := gofuse.NewServer(stack.raw, mp, opts)
 	if err != nil {
 		if os.Getenv("DRIVE9_REQUIRE_KERNEL_FUSE") == "1" {

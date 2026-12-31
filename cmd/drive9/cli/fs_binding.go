@@ -136,12 +136,12 @@ func fsBindingUsage(op string) string {
 	}
 }
 
-func requestFSBindings(ctx context.Context, point string, update *mountcontrol.FSBindingUpdate) (*mountcontrol.StatusResponse, error) {
+func requestFSBindings(ctx context.Context, point string, update *mountcontrol.FSBindingUpdate, paths ...string) (*mountcontrol.StatusResponse, error) {
 	point, socket, err := resolveMountControlSocket(point)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := mountcontrol.RequestFSBindings(ctx, socket, point, update)
+	resp, err := mountcontrol.RequestFSBindings(ctx, socket, point, update, paths...)
 	if err != nil {
 		var bindingErr *mountcontrol.FSBindingError
 		if errors.As(err, &bindingErr) {

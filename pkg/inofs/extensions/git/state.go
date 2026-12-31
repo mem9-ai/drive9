@@ -23,6 +23,7 @@ import (
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/gitcache"
 	"github.com/mem9-ai/drive9/pkg/gitworktree"
+	"github.com/mem9-ai/drive9/pkg/inofs"
 )
 
 /* Local Git State Checkpointing and Atomic Restore */
@@ -855,6 +856,10 @@ func (g *FS) checkpointAllGitWorkspaces(ctx context.Context) error {
 func (g *FS) ensureWorkspaceState(ctx context.Context, w *workspace) error {
 	if g.localRoot == "" || w == nil || w.isRestoreLatched() {
 		return nil
+	}
+	if reject := inofs.RouteQueryFrom(ctx); reject != nil {
+		reject(inofs.ErrAgain)
+		return inofs.ErrAgain
 	}
 	return g.runForeground(ctx, func(workCtx context.Context) error {
 		if !w.acquireRestore(workCtx) {
