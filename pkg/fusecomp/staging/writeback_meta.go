@@ -222,6 +222,17 @@ type WriteBackMeta struct {
 	// Open descriptors do not survive restart, so the image's original
 	// generation only needs to follow in-memory renames.
 	originalPutGen uint64
+	// Process-local overwrite identity. It cannot prove which inode landed.
+	baseResourceID string
+}
+
+// InodeID returns the best known remote resource identity for this staged
+// entry without conflating pre-upload identity with post-upload ResourceID.
+func (m *WriteBackMeta) InodeID() string {
+	if m == nil {
+		return ""
+	}
+	return cmp.Or(m.ResourceID, m.CreatedResourceID, m.baseResourceID)
 }
 
 // HasCreate reports whether this upload must resume a checkpointed create.
@@ -762,6 +773,19 @@ func (c *WriteBackCache) GetMeta(remotePath string) (*WriteBackMeta, bool) {
 	c.mu.Unlock()
 	c.ReleasePathLock(remotePath, pl)
 	return &cp, true
+}
+
+// SetBaseResourceID records the overwrite's inode in memory for this image only.
+func (c *WriteBackCache) SetBaseResourceID(remotePath string, imageGen uint64, resourceID string) {
+	pl := c.AcquirePathLock(remotePath)
+	defer c.ReleasePathLock(remotePath, pl)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if meta, ok := c.metas[remotePath]; ok && meta.ImageGen() == imageGen && resourceID != "" {
+		updated := cloneWriteBackMeta(meta)
+		updated.baseResourceID = resourceID
+		c.metas[remotePath] = &updated
+	}
 }
 
 // viewMatchesMeta reports whether a data image is the one its metadata

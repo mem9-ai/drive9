@@ -323,6 +323,19 @@ func (idx *PendingIndex) GetMeta(remotePath string) (*WriteBackMeta, bool) {
 	return &cp, true
 }
 
+// SetBaseResourceID records the overwrite's inode in memory for this image only.
+func (idx *PendingIndex) SetBaseResourceID(remotePath string, imageGen uint64, resourceID string) {
+	pl := idx.acquirePathLock(remotePath)
+	defer idx.releasePathLock(remotePath, pl)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if meta, ok := idx.items[remotePath]; ok && meta.ImageGen() == imageGen && resourceID != "" {
+		updated := cloneWriteBackMeta(meta)
+		updated.baseResourceID = resourceID
+		idx.items[remotePath] = &updated
+	}
+}
+
 // HasPending reports whether a pending entry exists for the path. A landed
 // replay fence is not an entry: it lives in the committed-fence map, so every
 // reader of items sees the path as clean.

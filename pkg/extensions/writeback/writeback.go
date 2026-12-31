@@ -7865,8 +7865,12 @@ func (w *Writeback) acknowledgeUploadedCreateWithResource(path string, rev int64
 		if err := w.wbCache.RebasePendingNew(path, rev); err != nil {
 			safeLogPrintf("writeback: rebase pending create %s on revision %d: %v", path, rev, err)
 		}
-		if cacheGeneration != 0 && rev > 0 {
-			if meta, ok := w.wbCache.GetMeta(path); ok && meta != nil {
+		if meta, ok := w.wbCache.GetMeta(path); ok && meta != nil {
+			// A create restaged before acknowledgement is now an overwrite.
+			if resourceID != "" && meta.Kind != staging.PendingNew && meta.InodeID() == "" {
+				w.wbCache.SetBaseResourceID(path, meta.ImageGen(), resourceID)
+			}
+			if cacheGeneration != 0 && rev > 0 {
 				lineage := meta.CacheLineageGen
 				if lineage == 0 {
 					lineage = meta.Generation
@@ -7987,7 +7991,7 @@ func (h *bufferingHandle) bindPendingImage(meta *staging.WriteBackMeta, track pe
 		h.modeAppliedImage = h.modeImage
 	}
 	if h.resourceID == "" {
-		h.resourceID = meta.ResourceID
+		h.resourceID = meta.InodeID()
 	}
 	h.supersededPendingGen = meta.Generation
 	h.supersededPendingSource = track
@@ -11237,15 +11241,15 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 		}
 		writer.mu.Unlock()
 	}
-	// The queue can outlive its writer. Inherit only the mode identity
-	// of a matching overwrite, leaving this opener's content lineage alone.
+	// The queue can outlive its writer and the pathname can be reused.
+	// Only a proven inode match lets this opener share the staged mode.
 	var pending *staging.WriteBackMeta
 	if w.opts.Staging != nil {
 		pending, _ = w.opts.Staging.Pending.GetMeta(h.path)
 	}
 	if h.modeImage.gen == 0 && pending != nil &&
 		pending.Kind != staging.PendingNew && pending.Kind != staging.PendingConflict && !pending.LayerClean &&
-		(pending.ResourceID == "" || h.resourceID == "" || pending.ResourceID == h.resourceID) {
+		h.resourceID != "" && pending.InodeID() == h.resourceID {
 		h.modeImage = stagedImageID{pendingGenQueue, pending.ImageGen()}
 	}
 	if w.wbCache != nil && pending == nil {
@@ -11255,10 +11259,18 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 				h.baseRev = rev
 			}
 		}
+		// A replacement can start at the same revision as the old inode.
+		cacheID := curMeta.InodeID()
 		if curOK && curMeta != nil && curMeta.Kind != staging.PendingNew &&
+			(cacheID == "" || h.resourceID == "" || cacheID == h.resourceID) &&
 			(curMeta.BaseRev == 0 || h.baseRev <= curMeta.BaseRev) {
 			if curMeta.BaseRev == 0 || w.uploader == nil || w.uploader.QueuedOrActive(h.path) {
 				h.bindPendingImage(curMeta, pendingGenCache)
+				if h.resourceID != "" && cacheID != h.resourceID {
+					// Recovery can preserve content lineage without proving
+					// that a descriptor chmod belongs to this image.
+					h.modeImage, h.modeAppliedImage = stagedImageID{}, stagedImageID{}
+				}
 				if h.baseRev == 0 && curMeta.BaseRev > 0 {
 					h.baseRev = curMeta.BaseRev
 				}
@@ -12603,6 +12615,9 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 				if h.baseRev <= 0 {
 					h.baseRev = rst.Revision
 				}
+				if h.resourceID == "" {
+					h.resourceID = rst.ResourceID
+				}
 				h.mu.Unlock()
 			}
 		}
@@ -12645,6 +12660,7 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 			}
 		}
 		isNew, baseRev := h.isNew, h.baseRev
+		resourceID := h.resourceID
 		// A zero-based image (fresh create, or O_TRUNC discarding the base)
 		// holds only zeros beyond its written parts — its spill stays sparse.
 		zeroBase := isNew || h.trunc
@@ -12734,6 +12750,9 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		if err != nil {
 			unlock()
 			return err
+		}
+		if !isNew && resourceID != "" {
+			st.Pending.SetBaseResourceID(stagePath, pendingGen, resourceID)
 		}
 		id := stagedImageID{pendingGenQueue, pendingGen}
 		if err := h.bindStagedImage(stagePath, id, snap, siblings); err != nil {
@@ -13676,6 +13695,9 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 			case serr == nil && st != nil && st.Revision > 0:
 				h.mu.Lock()
 				h.baseRev = st.Revision
+				if h.resourceID == "" {
+					h.resourceID = st.ResourceID
+				}
 				h.mu.Unlock()
 				baseRev = st.Revision
 			case serr == nil:
@@ -13701,6 +13723,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 		h.mu.Unlock()
 		return nil, nil
 	}
+	resourceID := h.resourceID
 	h.mu.Unlock()
 	// supersedesGen was read under the image-capture lock above: the staged
 	// image composed over every pending generation this handle's content
@@ -13716,6 +13739,9 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	wbGen, err := h.w.putWriteCacheSnapshot(path, image, kind, baseRev, snap.mode, snap.hasMode, cacheLineage, cacheAncestors, dur)
 	if err != nil {
 		return nil, err
+	}
+	if !isNew && resourceID != "" {
+		h.w.wbCache.SetBaseResourceID(path, wbGen, resourceID)
 	}
 	if err := h.bindStagedImage(path, stagedImageID{pendingGenCache, wbGen}, snap, siblings); err != nil {
 		return nil, err

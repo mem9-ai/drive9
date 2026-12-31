@@ -440,6 +440,7 @@ func newChmodStageStack(t *testing.T, b *testbackend.Backend, track pendingGenSo
 	opts := Options{Policy: PolicyWriteBack, SyncMode: "interactive"}
 	if track == pendingGenCache {
 		opts.WriteCacheDir = t.TempDir()
+		opts.UploadConcurrency = 1
 	}
 	ch, wb := newUploadStack(t, b, opts)
 	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
@@ -464,6 +465,8 @@ func TestExistingFileSiblingChmod(t *testing.T) {
 		directChmod
 		reopen
 		reopenAfterClose
+		reopenReplaced
+		reopenUnknown
 	)
 	for _, tc := range []struct {
 		name  string
@@ -478,6 +481,9 @@ func TestExistingFileSiblingChmod(t *testing.T) {
 		{"cache/direct-chmod", pendingGenCache, directChmod},
 		{"queue/writable-reopen", pendingGenQueue, reopen},
 		{"queue/reopen-after-close", pendingGenQueue, reopenAfterClose},
+		{"queue/reopen-replaced-inode", pendingGenQueue, reopenReplaced},
+		{"queue/reopen-unknown-inode-fail-closed", pendingGenQueue, reopenUnknown},
+		{"cache/reopen-replaced-inode-same-rev", pendingGenCache, reopenReplaced},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -527,6 +533,90 @@ func TestExistingFileSiblingChmod(t *testing.T) {
 				if n, ok := backend.Node(path); !ok || string(n.Data) != data || n.Mode&0o777 != mode {
 					t.Fatalf("remote file = %+v, want data %q and mode %04o", n, data, mode)
 				}
+			}
+
+			if tc.order == reopenReplaced || tc.order == reopenUnknown {
+				oldID := backend.ObjectID(path)
+				if tc.track == pendingGenCache {
+					// Park the sole uploader on another path. A's Release queues
+					// the overwrite, but B's fchmod can still take its path gate.
+					t.Cleanup(wb.uploader.acquirePath("/hold"))
+					wb.uploader.Submit("/hold")
+				} else {
+					// Only the fake's direct PUT enforces positive revisions.
+					wb.opts.Client.SetSmallFileThresholdForTests(client.DefaultSmallFileThreshold)
+				}
+				wantID := oldID
+				if tc.order == reopenUnknown {
+					// Recovery has the shadow and base revision, but no live inode ID.
+					st := wb.opts.Staging
+					if err := st.Shadow.WriteFull(path, []byte("v1"), 1); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := st.Pending.PutWithBaseRevAndMode(path, 2, staging.PendingOverwrite, 1, 0, false); err != nil {
+						t.Fatal(err)
+					}
+					wb.queue.RecoverPending()
+					wantID = ""
+				} else {
+					a := openExisting(t, ch, path)
+					write(a, "v1")
+					flush(a, 0)
+					if err := a.Release(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				old, track := wb.pendingMetaTrack(path)
+				if track != tc.track || old == nil || old.Kind != staging.PendingOverwrite ||
+					old.BaseRev != 1 || old.InodeID() != wantID || old.ResourceID != "" {
+					t.Fatalf("staged overwrite = %+v, want base inode %q at revision 1", old, wantID)
+				}
+
+				backend.Remove(path)
+				if tc.track == pendingGenCache {
+					backend.Seed(path, []byte("peer"))
+				} else if err := wb.opts.Client.WriteCtx(ctx, path, []byte("peer")); err != nil {
+					t.Fatal(err)
+				}
+				b := openExisting(t, ch, path)
+				peer, ok := backend.Node(path)
+				if !ok || peer.ResourceID == "" || peer.ResourceID == oldID || peer.Mode != 0o644 ||
+					(tc.track == pendingGenCache && peer.Rev != 1) || (tc.track == pendingGenQueue && peer.Rev < 2) {
+					t.Fatalf("unexpected replacement for %q: %+v", oldID, peer)
+				}
+				b.mu.Lock()
+				if b.resourceID != peer.ResourceID || b.supersededPendingGen != 0 {
+					t.Errorf("reopen got inode %q and pending generation %d, want %q and no lineage",
+						b.resourceID, b.supersededPendingGen, peer.ResourceID)
+				}
+				b.mu.Unlock()
+				checkBinding(b, stagedImageID{})
+				chmod(b, 0o600)
+				checkRemote("peer", 0o600)
+				if m, ok := wb.pendingMeta(path); !ok || m.Generation != old.Generation || m.HasMode {
+					t.Fatalf("replacement fchmod changed the old overwrite: %+v", m)
+				}
+				if err := b.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if tc.track == pendingGenCache {
+					if !wb.uploader.CancelQueued(path) {
+						t.Fatal("old overwrite was not queued during reopen")
+					}
+					return
+				}
+				// The newer revision rejects the first PUT. Force any live
+				// last-writer-wins retry to conflict as well.
+				backend.ForceConflict(path, 1)
+				resume()
+				if err := wb.Drain(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if m, ok := wb.pendingMeta(path); !ok || m.Kind != staging.PendingConflict || m.HasMode {
+					t.Fatalf("expected the old overwrite to conflict without a chmod: %+v", m)
+				}
+				checkRemote("peer", 0o600)
+				return
 			}
 
 			a := openExisting(t, ch, path)
