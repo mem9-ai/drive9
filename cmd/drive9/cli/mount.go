@@ -107,6 +107,8 @@ func MountCmd(args []string) error {
 		switch args[0] {
 		case "vault":
 			return vaultMountCmd(args[1:], true)
+		case "bind", "unbind":
+			return FSBinding(args[0], args[1:])
 		case "drain":
 			return MountDrainCmd(args[1:])
 		case "switch":

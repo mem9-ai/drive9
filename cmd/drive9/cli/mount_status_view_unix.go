@@ -38,12 +38,17 @@ func readMountStatusView(point string) (*mountstate.SwitchSnapshot, error) {
 	return fixedMountStatus(status)
 }
 
-func writeMountStatusJSON(w io.Writer, status mountsupervisor.StatusSnapshot, view *mountstate.SwitchSnapshot, viewErr error) error {
+func writeMountStatusJSON(w io.Writer, status mountsupervisor.StatusSnapshot, view *mountstate.SwitchSnapshot, viewErr error, binding *fsBindingOutput, bindingErr error) error {
 	out := struct {
 		mountsupervisor.StatusSnapshot
-		View      *mountstate.SwitchSnapshot `json:"view,omitempty"`
-		ViewError string                     `json:"view_error,omitempty"`
-	}{StatusSnapshot: status, View: view}
+		View           *mountstate.SwitchSnapshot `json:"view,omitempty"`
+		ViewError      string                     `json:"view_error,omitempty"`
+		FSBinding      *fsBindingOutput           `json:"fs_binding,omitempty"`
+		FSBindingError string                     `json:"fs_binding_error,omitempty"`
+	}{StatusSnapshot: status, View: view, FSBinding: binding}
+	if bindingErr != nil {
+		out.FSBindingError = bindingErr.Error()
+	}
 	if viewErr != nil {
 		out.View = nil
 		out.ViewError = viewErr.Error()

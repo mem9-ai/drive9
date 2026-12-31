@@ -133,6 +133,53 @@ func requireExitCode(t *testing.T, err error, want int) {
 	}
 }
 
+func checkBindingStatus(t *testing.T, point string, want *fsBindingOutput) {
+	t.Helper()
+	out, err := captureStdoutE(t, func() error { return runMountStatus([]string{"--json", point}) })
+	var status struct {
+		Binding *fsBindingOutput `json:"fs_binding"`
+		Error   string           `json:"fs_binding_error"`
+	}
+	if err != nil || json.Unmarshal([]byte(out), &status) != nil {
+		t.Fatalf("status: %q, %v", out, err)
+	}
+	if want == nil {
+		if status.Error == "" || strings.Contains(out, `"fs_binding":`) {
+			t.Fatalf("want query failure without a binding: %s", out)
+		}
+	} else if status.Binding == nil || *status.Binding != *want || status.Error != "" || !strings.Contains(out, `"bound":`) {
+		t.Fatalf("want binding %+v: %s", want, out)
+	}
+}
+
+func TestMountStatusBindingText(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		binding *mountcontrol.FSBinding
+		want    string
+	}{
+		{"bound", &mountcontrol.FSBinding{Path: "/tools", FSID: "A"}, "fs_binding: A at /tools (read-only)"},
+		{"unbound", nil, "fs_binding: not bound"},
+		{"failed", nil, "fs_binding_error:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var f *fsBindingControlFixture
+			f = newFSBindingControlFixture(t, func(mountcontrol.DrainRequest) string {
+				if tc.name == "failed" {
+					return "{bad"
+				}
+				return fsBindingStatusJSON(t, f.mountPt, tc.binding, "", "")
+			})
+			out, err := captureStdoutE(t, func() error { return runMountStatus([]string{f.mountPt}) })
+			// The fixture serves the control socket without a kernel mount.
+			requireExitCode(t, err, 1)
+			if !strings.Contains(out, tc.want) || !strings.Contains(out, "healthy: false") {
+				t.Fatalf("status = %q, want %q and mount health", out, tc.want)
+			}
+		})
+	}
+}
+
 func TestFSBindingCLIQueryBindAndUnbind(t *testing.T) {
 	var current *mountcontrol.FSBinding
 	var currentMu sync.Mutex
@@ -163,25 +210,15 @@ func TestFSBindingCLIQueryBindAndUnbind(t *testing.T) {
 		}
 	})
 
-	out, err := captureStdoutE(t, func() error {
-		return FSBinding("binding", []string{"--mount", f.mountPt, "--json"})
-	})
-	if err != nil || strings.TrimSpace(out) != `{"bound":false}` {
-		t.Fatalf("binding unbound = (%q, %v)", out, err)
-	}
+	checkBindingStatus(t, f.mountPt, &fsBindingOutput{})
 
-	out, err = captureStdoutE(t, func() error {
+	out, err := captureStdoutE(t, func() error {
 		return FSBinding("bind", []string{"--mount", f.mountPt, "--fs-id", "A", "--path", "/deps/go", "--json"})
 	})
 	if err != nil || strings.TrimSpace(out) != `{"bound":true,"path":"/deps/go","fs_id":"A","read_only":true}` {
 		t.Fatalf("bind = (%q, %v)", out, err)
 	}
-	out, err = captureStdoutE(t, func() error {
-		return FSBinding("binding", []string{"--mount", f.mountPt, "--json"})
-	})
-	if err != nil || strings.TrimSpace(out) != `{"bound":true,"path":"/deps/go","fs_id":"A","read_only":true}` {
-		t.Fatalf("binding bound = (%q, %v)", out, err)
-	}
+	checkBindingStatus(t, f.mountPt, &fsBindingOutput{Bound: true, Path: "/deps/go", FSID: "A", ReadOnly: true})
 
 	out, err = captureStdoutE(t, func() error {
 		return FSBinding("unbind", []string{"--mount", f.mountPt, "--path", "/deps/go", "--json"})
@@ -197,12 +234,7 @@ func TestFSBindingCLIQueryBindAndUnbind(t *testing.T) {
 		t.Fatalf("unbind update = %+v", requests[4].FSBinding)
 	}
 
-	out, err = captureStdoutE(t, func() error {
-		return FSBinding("binding", []string{"--mount", f.mountPt, "--json"})
-	})
-	if err != nil || strings.TrimSpace(out) != `{"bound":false}` {
-		t.Fatalf("binding after unbind = (%q, %v)", out, err)
-	}
+	checkBindingStatus(t, f.mountPt, &fsBindingOutput{})
 
 	out, err = captureStdoutE(t, func() error {
 		return FSBinding("bind", []string{"--mount", f.mountPt, "--fs-id", "A", "--path", "/deps/go"})
@@ -277,9 +309,10 @@ func TestFSBindingCLIErrorKindsAndLegacyControl(t *testing.T) {
 				return fsBindingStatusJSON(t, f.mountPt, nil, tc.kind, "server failed: "+tc.kind)
 			})
 			_, err := captureStdoutE(t, func() error {
-				return FSBinding("binding", []string{"--mount", f.mountPt})
+				return FSBinding("unbind", []string{"--mount", f.mountPt, "--path", "/deps/go"})
 			})
 			requireExitCode(t, err, tc.code)
+			checkBindingStatus(t, f.mountPt, nil)
 		})
 	}
 	for _, kind := range []string{"busy", "conflict"} {
@@ -304,16 +337,18 @@ func TestFSBindingCLIErrorKindsAndLegacyControl(t *testing.T) {
 			return string(raw)
 		})
 		_, err := captureStdoutE(t, func() error {
-			return FSBinding("binding", []string{"--mount", f.mountPt})
+			return FSBinding("unbind", []string{"--mount", f.mountPt, "--path", "/deps/go"})
 		})
 		requireExitCode(t, err, 5)
+		checkBindingStatus(t, f.mountPt, nil)
 	})
 
 	t.Run("malformed response", func(t *testing.T) {
 		f := newFSBindingControlFixture(t, func(mountcontrol.DrainRequest) string { return "{bad" })
 		_, err := captureStdoutE(t, func() error {
-			return FSBinding("binding", []string{"--mount", f.mountPt})
+			return FSBinding("unbind", []string{"--mount", f.mountPt, "--path", "/deps/go"})
 		})
 		requireNoExitCode(t, err)
+		checkBindingStatus(t, f.mountPt, nil)
 	})
 }
