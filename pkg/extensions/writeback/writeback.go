@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -5249,7 +5250,7 @@ func (h *bufferingHandle) applyExplicitMode(ctx context.Context, path string, mo
 		h.mu.Unlock()
 		return errChmodRetargeted
 	}
-	resourceID, unlinked := h.resourceID, h.unlinked
+	objGen, resourceID, modeImage, unlinked := h.objGen, h.resourceID, h.modeImage, h.unlinked
 	superseded := h.modeSeq != mySeq
 	h.mu.Unlock()
 	if unlinked || superseded {
@@ -5261,7 +5262,35 @@ func (h *bufferingHandle) applyExplicitMode(ctx context.Context, path string, mo
 	if err == nil || modeForbidden(err) {
 		h.clearPendingMode(mySeq)
 	}
+	if err == nil {
+		h.w.retireOlderUnstagedModes(path, h, objGen, resourceID, modeImage, mySeq)
+	}
 	return err
+}
+
+// A known resource ID takes precedence over local object or image identity.
+func (h *bufferingHandle) sameModeObjectLocked(objGen uint64, resourceID string, images ...stagedImageID) bool {
+	if resourceID != "" && h.resourceID != "" {
+		return h.resourceID == resourceID
+	}
+	return objGen != 0 && h.objGen == objGen || h.modeImage.gen != 0 && slices.Contains(images, h.modeImage)
+}
+
+// A successful remote chmod supersedes older deferred chmods and retries
+// that a sibling could otherwise publish on its next write or close.
+func (w *Writeback) retireOlderUnstagedModes(path string, h *bufferingHandle, objGen uint64, resourceID string, modeImage stagedImageID, seq uint64) {
+	w.regMu.Lock()
+	siblings := maps.Clone(w.liveByPath[path])
+	w.regMu.Unlock()
+	delete(siblings, h)
+	for sib := range siblings {
+		sib.mu.Lock()
+		if sib.path == path && !sib.unlinked && sib.sameModeObjectLocked(objGen, resourceID, modeImage) &&
+			sib.hasPendingMode && sib.modeAppliedImage.gen == 0 && sib.modeSeq > 0 && sib.modeSeq < seq {
+			sib.clearPendingModeLocked()
+		}
+		sib.mu.Unlock()
+	}
 }
 
 func (h *bufferingHandle) flushMigratedMode(ctx context.Context) error {
@@ -10430,19 +10459,26 @@ func (w *Writeback) objLandedMutSeq(objGen uint64) uint64 {
 	return seq
 }
 
-// Before the first stage of a create, a sibling may hold the only copy of
-// a chmod. Once staged, the image also records chmods from closed handles.
-func (h *bufferingHandle) stageModeLocked() (uint32, bool, uint64) {
-	prev := h.modeImage
-	if prev.gen == 0 && h.isNew {
-		return h.pendingMode, h.hasPendingMode, h.modeSeq
+type stagedModeSnapshot struct {
+	mode     uint32
+	hasMode  bool
+	fromMeta bool   // Put inherited a mode from the previous image
+	seq      uint64 // pending chmod sequence or cutoff before reading metadata
+}
+
+func (h *bufferingHandle) stageModeLocked() stagedModeSnapshot {
+	if !h.useStagedModeLocked() {
+		// Without a shared image, only this handle's pending chmod can
+		// supersede a sibling's. modeSeq outlives the pending mode.
+		if !h.hasPendingMode {
+			return stagedModeSnapshot{}
+		}
+		return stagedModeSnapshot{mode: h.pendingMode, hasMode: true, seq: h.modeSeq}
 	}
+	prev := h.modeImage
 	// setHandleMode edits the image before advancing the epoch. Take the
 	// cutoff first so bindStagedImage catches any chmod the read misses.
 	seq := h.w.mutEpoch.Load()
-	if !h.useStagedModeLocked() {
-		return h.pendingMode, h.hasPendingMode, seq
-	}
 	var meta *staging.WriteBackMeta
 	switch prev.source {
 	case pendingGenQueue:
@@ -10456,13 +10492,13 @@ func (h *bufferingHandle) stageModeLocked() (uint32, bool, uint64) {
 		if h.hasPendingMode {
 			h.clearPendingModeLocked()
 		}
-		return 0, false, seq
+		return stagedModeSnapshot{seq: seq}
 	}
 	if h.hasPendingMode {
 		// A sibling may have superseded our applied mode. Keep retries in sync.
 		h.pendingMode = meta.Mode
 	}
-	return meta.Mode, true, seq
+	return stagedModeSnapshot{mode: meta.Mode, hasMode: true, fromMeta: true, seq: seq}
 }
 
 // Capture co-open handles before the mode snapshot. Even a sibling that
@@ -10493,7 +10529,7 @@ func (h *bufferingHandle) addStageSiblings(siblings map[*bufferingHandle]struct{
 // bindStagedImage runs under the staging path lock. Keep new chmods out
 // through the handoff. An earlier setHandleMode holds its own mu through
 // the edit, so the scan needs neither nested handle locks nor chmodInFlight.
-func (h *bufferingHandle) bindStagedImage(path string, id stagedImageID, snapshotSeq uint64, siblings map[*bufferingHandle]struct{}) error {
+func (h *bufferingHandle) bindStagedImage(path string, id stagedImageID, snap stagedModeSnapshot, siblings map[*bufferingHandle]struct{}) error {
 	w := h.w
 	w.notifyTestGate("stage:beforeBind")
 	done := make(chan struct{})
@@ -10503,25 +10539,30 @@ func (h *bufferingHandle) bindStagedImage(path string, id stagedImageID, snapsho
 
 	h.mu.Lock()
 	obj, resource, prev := h.objGen, h.resourceID, h.modeImage
+	var hModeSeq uint64
+	if h.hasPendingMode {
+		hModeSeq = h.modeSeq
+	}
 	shareCache := id.source == pendingGenCache && obj != 0 && !h.appendParticipant()
 	h.mu.Unlock()
 	// A reader may have opened the new image during Put.
 	h.addStageSiblings(siblings, path, obj, shareCache)
 
 	var matched []*bufferingHandle
-	seq := snapshotSeq
+	var seq uint64
 	var mode uint32
 	var applied stagedImageID
-	var byInode bool
+	var hasWinner, byInode bool
 	for sib := range siblings {
 		sib.mu.Lock()
-		sameObject := obj != 0 && sib.objGen == obj || prev.gen != 0 && sib.modeImage == prev || sib.modeImage == id
-		if resource != "" && sib.resourceID != "" {
-			sameObject = resource == sib.resourceID
-		}
-		if sameObject && sib.path == path && !sib.unlinked {
+		if sib.path == path && !sib.unlinked && sib.sameModeObjectLocked(obj, resource, prev, id) {
 			matched = append(matched, sib)
-			if sib.hasPendingMode && sib.modeSeq > seq {
+			// A retired image may already have published its applied modes.
+			// If Put inherited no mode, also carry an unstaged chmod or
+			// retry even when it predates the metadata read.
+			unstaged := !snap.fromMeta && sib.modeAppliedImage.gen == 0 && sib.modeSeq > hModeSeq
+			if sib.hasPendingMode && (sib.modeSeq > snap.seq || unstaged) && sib.modeSeq > seq {
+				hasWinner = true
 				seq, mode = sib.modeSeq, sib.pendingMode
 				applied, byInode = sib.modeAppliedImage, sib.pendingModeByInode
 			}
@@ -10535,12 +10576,15 @@ func (h *bufferingHandle) bindStagedImage(path string, id stagedImageID, snapsho
 	retryMode := false
 	h.mu.Lock()
 	h.modeImage = id
-	if seq > snapshotSeq && seq > h.modeSeq {
+	adopted := false
+	if hasWinner && (!h.hasPendingMode || seq > h.modeSeq) {
 		// Keep the winner on the writer too, including across failed stages.
 		h.deferModeLocked(mode, byInode)
 		h.modeSeq, h.modeAppliedImage = seq, applied
+		adopted = true
 	}
-	if h.hasPendingMode && h.modeSeq > snapshotSeq && h.modeAppliedImage != id {
+	needUpdate := adopted || h.modeSeq > snap.seq
+	if h.hasPendingMode && needUpdate && h.modeAppliedImage != id {
 		updated, err := w.updateModeIfImage(path, id, h.pendingMode)
 		if err != nil {
 			h.mu.Unlock()
@@ -11178,11 +11222,10 @@ func (w *Writeback) snapshotPendingOverwrite(path string, writable bool) pending
 }
 
 func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool, pre pendingOverwriteSnap) {
-	if !writable || w == nil || w.wbCache == nil {
+	if !writable || w == nil || (w.wbCache == nil && w.opts.Staging == nil) {
 		w.track(h)
 		return
 	}
-	ledgerOwned := w.opts.Staging != nil && w.opts.Staging.Pending.HasPending(h.path)
 	unlock := w.pathLocks.lock(h.path)
 	defer unlock()
 	// A plain writable open can share a staged overwrite's inode without
@@ -11194,7 +11237,18 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 		}
 		writer.mu.Unlock()
 	}
-	if !ledgerOwned {
+	// The queue can outlive its writer. Inherit only the mode identity
+	// of a matching overwrite, leaving this opener's content lineage alone.
+	var pending *staging.WriteBackMeta
+	if w.opts.Staging != nil {
+		pending, _ = w.opts.Staging.Pending.GetMeta(h.path)
+	}
+	if h.modeImage.gen == 0 && pending != nil &&
+		pending.Kind != staging.PendingNew && pending.Kind != staging.PendingConflict && !pending.LayerClean &&
+		(pending.ResourceID == "" || h.resourceID == "" || pending.ResourceID == h.resourceID) {
+		h.modeImage = stagedImageID{pendingGenQueue, pending.ImageGen()}
+	}
+	if w.wbCache != nil && pending == nil {
 		curMeta, curOK := w.wbCache.GetMeta(h.path)
 		if pre.valid && pre.inFlight && (!curOK || (pre.metaGen != 0 && curMeta.Generation != pre.metaGen)) && !w.unverified.Load() {
 			if rev, _, _, lok := w.landedRecord(h.path); lok && rev > h.baseRev {
@@ -12594,13 +12648,13 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		// A zero-based image (fresh create, or O_TRUNC discarding the base)
 		// holds only zeros beyond its written parts — its spill stays sparse.
 		zeroBase := isNew || h.trunc
-		mode, hasMode, modeSeq := h.stageModeLocked()
+		snap := h.stageModeLocked()
 		// Fresh creates that never carried an explicit chmod still need the
 		// POSIX create mode published. The extent session does not take a mode
 		// field, so without this the promoted inode lands mode 000 and even
 		// root cannot reopen it (the file becomes invisible to fio/verify).
-		if isNew && !hasMode {
-			mode, hasMode = 0o644, true
+		if isNew && !snap.hasMode {
+			snap.mode, snap.hasMode = 0o644, true
 		}
 		// Lineage (v1 ensureStagedSnapshotLineageLocked): a fresh snapshot ID
 		// per staging, parented on this handle's current content snapshot.
@@ -12673,16 +12727,16 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		var pendingGen uint64
 		var err error
 		if spill {
-			pendingGen, err = st.Pending.PutShadowSpillWithModeAndLineage(stagePath, size, kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, true)
+			pendingGen, err = st.Pending.PutShadowSpillWithModeAndLineage(stagePath, size, kind, baseRev, snap.mode, snap.hasMode, snapshotID, parentSnapshotID, true)
 		} else {
-			pendingGen, err = st.Pending.PutWithBaseRevAndModeAndLineage(stagePath, int64(len(image)), kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, true)
+			pendingGen, err = st.Pending.PutWithBaseRevAndModeAndLineage(stagePath, int64(len(image)), kind, baseRev, snap.mode, snap.hasMode, snapshotID, parentSnapshotID, true)
 		}
 		if err != nil {
 			unlock()
 			return err
 		}
 		id := stagedImageID{pendingGenQueue, pendingGen}
-		if err := h.bindStagedImage(stagePath, id, modeSeq, siblings); err != nil {
+		if err := h.bindStagedImage(stagePath, id, snap, siblings); err != nil {
 			unlock()
 			return err
 		}
@@ -12719,8 +12773,8 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 			Size:             size,
 			Kind:             kind,
 			BaseRev:          baseRev,
-			Mode:             mode,
-			HasMode:          hasMode,
+			Mode:             snap.mode,
+			HasMode:          snap.hasMode,
 			ShadowGen:        shadowGen,
 			PendingIndexGen:  pendingGen,
 			ShadowSpill:      spill,
@@ -13574,7 +13628,7 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	image := h.buf.Bytes()
 	snapshot := &writeCacheSnapshot{wgen: h.wgen}
 	baseRev := h.baseRev
-	mode, hasMode, modeSeq := h.stageModeLocked()
+	snap := h.stageModeLocked()
 	// Read the supersession fence in the SAME lock window that captured the
 	// image: it describes this handle's content, not whatever staging happens
 	// to be registered at the path when the meta is written.
@@ -13659,11 +13713,11 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	// remote name itself (a remote key here made every subtree mount's
 	// upload silently no-op — the git-ops clone's config.lock never
 	// landed).
-	wbGen, err := h.w.putWriteCacheSnapshot(path, image, kind, baseRev, mode, hasMode, cacheLineage, cacheAncestors, dur)
+	wbGen, err := h.w.putWriteCacheSnapshot(path, image, kind, baseRev, snap.mode, snap.hasMode, cacheLineage, cacheAncestors, dur)
 	if err != nil {
 		return nil, err
 	}
-	if err := h.bindStagedImage(path, stagedImageID{pendingGenCache, wbGen}, modeSeq, siblings); err != nil {
+	if err := h.bindStagedImage(path, stagedImageID{pendingGenCache, wbGen}, snap, siblings); err != nil {
 		return nil, err
 	}
 	if supersedesSource == pendingGenQueue {

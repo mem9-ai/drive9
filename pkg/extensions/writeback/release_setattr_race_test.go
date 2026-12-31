@@ -435,6 +435,194 @@ func TestFchmodDuringStaging(t *testing.T) {
 	}
 }
 
+func newChmodStageStack(t *testing.T, b *testbackend.Backend, track pendingGenSource) (*fs.Chain, *Writeback, func()) {
+	t.Helper()
+	opts := Options{Policy: PolicyWriteBack, SyncMode: "interactive"}
+	if track == pendingGenCache {
+		opts.WriteCacheDir = t.TempDir()
+	}
+	ch, wb := newUploadStack(t, b, opts)
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+
+	// Hold queued uploads before they acquire the lock needed to restage.
+	allowUpload := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(allowUpload) })
+	t.Cleanup(resume)
+	wb.queue.PathLock = func(path string) func() {
+		<-allowUpload
+		return wb.pathLocks.lock(path)
+	}
+	return ch, wb, resume
+}
+
+func TestExistingFileSiblingChmod(t *testing.T) {
+	type ordering int
+	const (
+		firstStage ordering = iota
+		twoChmods
+		afterLanding
+		directChmod
+		reopen
+		reopenAfterClose
+	)
+	for _, tc := range []struct {
+		name  string
+		track pendingGenSource
+		order ordering
+	}{
+		{"cache/first-stage", pendingGenCache, firstStage},
+		{"queue/first-stage", pendingGenQueue, firstStage},
+		{"cache/older-chmod-flushes-first", pendingGenCache, twoChmods},
+		{"queue/older-chmod-flushes-first", pendingGenQueue, twoChmods},
+		{"cache/after-landing", pendingGenCache, afterLanding},
+		{"cache/direct-chmod", pendingGenCache, directChmod},
+		{"queue/writable-reopen", pendingGenQueue, reopen},
+		{"queue/reopen-after-close", pendingGenQueue, reopenAfterClose},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			const path = "/chmod-existing"
+			backend := testbackend.NewBackend()
+			backend.Seed(path, []byte("v0"))
+			ch, wb, resume := newChmodStageStack(t, backend, tc.track)
+			write := func(h *bufferingHandle, data string) {
+				t.Helper()
+				if err := h.Write(ctx, 0, []byte(data)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			chmod := func(h *bufferingHandle, mode uint32) {
+				t.Helper()
+				if _, err := ch.Dispatch(ctx, &fs.Op{
+					Kind: fs.OpSetAttr, Path: path, Handle: h, Size: -1, Mode: mode, HasMode: true,
+				}); err != nil {
+					t.Fatalf("fchmod(%04o): %v", mode, err)
+				}
+			}
+			// Zero here means an overwrite that leaves remote permissions alone.
+			flush := func(h *bufferingHandle, want uint32) stagedImageID {
+				t.Helper()
+				if err := h.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				m, track := wb.pendingMetaTrack(path)
+				if track != tc.track || m == nil || m.Kind != staging.PendingOverwrite ||
+					m.HasMode != (want != 0) || m.Mode != want {
+					t.Fatalf("staged on track %d: %+v, want track %d and mode %04o", track, m, tc.track, want)
+				}
+				return stagedImageID{track, m.ImageGen()}
+			}
+			checkBinding := func(h *bufferingHandle, id stagedImageID) {
+				t.Helper()
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				if h.modeImage != id || h.hasPendingMode || h.modeAppliedImage.gen != 0 || h.retryMode {
+					t.Errorf("sibling image = %+v, pending = %t, applied = %+v, retry = %t, want %+v with no pending chmod",
+						h.modeImage, h.hasPendingMode, h.modeAppliedImage, h.retryMode, id)
+				}
+			}
+			checkRemote := func(data string, mode uint32) {
+				t.Helper()
+				if n, ok := backend.Node(path); !ok || string(n.Data) != data || n.Mode&0o777 != mode {
+					t.Fatalf("remote file = %+v, want data %q and mode %04o", n, data, mode)
+				}
+			}
+
+			a := openExisting(t, ch, path)
+			var b *bufferingHandle
+			if tc.order != reopen && tc.order != reopenAfterClose {
+				b = openExisting(t, ch, path)
+			}
+			want := uint32(0o600)
+			switch tc.order {
+			case firstStage:
+				// B holds the only copy of the chmod when A publishes first.
+				write(b, "b1")
+				chmod(b, want)
+				write(a, "v1")
+				checkBinding(b, flush(a, want))
+				write(b, "v2")
+				flush(b, want)
+			case twoChmods:
+				write(b, "v1")
+				chmod(b, 0o600)
+				write(a, "v2")
+				want = 0o700
+				chmod(a, want)
+				checkBinding(a, flush(b, want))
+				flush(a, want)
+			case afterLanding, reopen, reopenAfterClose:
+				write(a, "v1")
+				first := flush(a, 0)
+				if tc.order == afterLanding {
+					if err := wb.uploader.UploadSync(ctx, path); err != nil {
+						t.Fatal(err)
+					}
+					if m, ok := wb.pendingMeta(path); ok {
+						t.Fatalf("first image did not retire: %+v", m)
+					}
+					checkRemote("v1", 0o644)
+				} else {
+					if tc.order == reopenAfterClose {
+						// Only the pending index can identify the image on reopen.
+						if err := a.Release(ctx); err != nil {
+							t.Fatal(err)
+						}
+						a = openExisting(t, ch, path)
+						checkBinding(a, first)
+					}
+					b = openExisting(t, ch, path)
+					checkBinding(b, first)
+				}
+				// Keep both buffers identical so B's later close cannot change the data.
+				write(b, "v2")
+				chmod(b, want)
+				if tc.order != afterLanding {
+					if m, ok := wb.pendingMeta(path); !ok || m.ImageGen() != first.gen || !m.HasMode || m.Mode != want {
+						t.Fatalf("reopened writer did not chmod the first queue image: %+v", m)
+					}
+				}
+				write(a, "v2")
+				second := flush(a, want)
+				if second == first {
+					t.Fatal("second flush did not replace the first image")
+				}
+				checkBinding(b, second)
+				if tc.order == afterLanding {
+					if err := wb.uploader.UploadSync(ctx, path); err != nil {
+						t.Fatal(err)
+					}
+					checkRemote("v2", want)
+				}
+			case directChmod:
+				c := openExisting(t, ch, path)
+				write(b, "v1")
+				chmod(b, 0o600)
+				want = 0o755
+				chmod(c, want)
+				checkRemote("v0", want)
+				checkBinding(b, stagedImageID{})
+				if err := c.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+				write(b, "v2")
+				flush(b, 0)
+			}
+			for _, h := range []*bufferingHandle{a, b} {
+				if err := h.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			resume()
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			checkRemote("v2", want)
+		})
+	}
+}
+
 func TestRestagePreservesSiblingChmod(t *testing.T) {
 	type setup int
 	const (
@@ -473,21 +661,7 @@ func TestRestagePreservesSiblingChmod(t *testing.T) {
 			defer cancel()
 			const path = "/chmod-restage"
 			b := testbackend.NewBackend()
-			opts := Options{Policy: PolicyWriteBack, SyncMode: "interactive"}
-			if tc.first == pendingGenCache {
-				opts.WriteCacheDir = t.TempDir()
-			}
-			ch, wb := newUploadStack(t, b, opts)
-			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
-
-			// Hold queued uploads before they acquire the lock needed to restage.
-			allowUpload := make(chan struct{})
-			resume := sync.OnceFunc(func() { close(allowUpload) })
-			defer resume()
-			wb.queue.PathLock = func(path string) func() {
-				<-allowUpload
-				return wb.pathLocks.lock(path)
-			}
+			ch, wb, resume := newChmodStageStack(t, b, tc.first)
 			staged := func(want pendingGenSource) *staging.WriteBackMeta {
 				t.Helper()
 				meta, track := wb.pendingMetaTrack(path)
