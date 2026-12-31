@@ -47,6 +47,7 @@ type toctouHookFS struct {
 	onBeforeReadAt   func(ctx context.Context, ino uint64, off int64, dstLen int)
 	onAfterCreate    func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr)
 	onAfterCreateErr func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr) error
+	onBatchCreate    func(ctx context.Context, items []inofs.BatchCreateItem, base func() ([]inofs.BatchCreateResult, error)) ([]inofs.BatchCreateResult, error)
 	pinOnReadLookup  atomic.Bool
 }
 
@@ -286,7 +287,21 @@ func (h *toctouHookFS) WriteSegments(ctx context.Context, ino uint64, segments [
 }
 
 func (h *toctouHookFS) BatchCreate(ctx context.Context, items []inofs.BatchCreateItem) ([]inofs.BatchCreateResult, error) {
-	results, err := h.mem.BatchCreate(ctx, items)
+	h.mu.Lock()
+	cb := h.onBatchCreate
+	h.mu.Unlock()
+	base := func() ([]inofs.BatchCreateResult, error) {
+		return h.mem.BatchCreate(ctx, items)
+	}
+	var (
+		results []inofs.BatchCreateResult
+		err     error
+	)
+	if cb != nil {
+		results, err = cb(ctx, items, base)
+	} else {
+		results, err = base()
+	}
 	if err == nil && h.pinOnReadLookup.Load() {
 		for i := range results {
 			if results[i].Err == nil {
@@ -2489,7 +2504,7 @@ func TestExclusiveOpenAttrMutationFence(t *testing.T) {
 					return snap, err
 				}
 				ran = true
-				before := w.openAttrMutGen
+				before := w.openAttrFence.gen
 				switch op {
 				case "link":
 					_, err = w.Link(ctx, ino, root, "alias")
@@ -2524,7 +2539,7 @@ func TestExclusiveOpenAttrMutationFence(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, ok := w.openAttr[ino]; ok || w.openAttrMutGen == before || w.inFlightOpenAttrMut != 0 {
+				if _, ok := w.openAttr[ino]; ok || w.openAttrFence.gen == before || w.openAttrFence.activeLocked(0) || w.baseAttrFence.activeLocked(0) {
 					t.Fatalf("mutation did not invalidate cache and complete its fence: %v", w.openAttr)
 				}
 				return snap, nil
@@ -2544,8 +2559,8 @@ func TestExclusiveOpenAttrMutationFence(t *testing.T) {
 				t.Fatalf("GetAttr = (%+v, %v), want %+v", got, err, want)
 			}
 			if op == "async_unlink" {
-				before := w.openAttrMutGen
-				if err := w.flushAllPendingUnlinks(ctx); err != nil || w.openAttrMutGen == before || len(w.openAttr) != 0 {
+				before := w.openAttrFence.gen
+				if err := w.flushAllPendingUnlinks(ctx); err != nil || w.openAttrFence.gen == before || len(w.openAttr) != 0 {
 					t.Fatalf("async commit failed to invalidate cache: %v %v", err, w.openAttr)
 				}
 			}
@@ -2584,7 +2599,7 @@ func TestExclusiveOpenAttrOutOfOrderSetAttr(t *testing.T) {
 			if _, err := w.SetAttr(ctx, ino, request(3)); err != nil {
 				t.Fatal(err)
 			}
-			if calls != 2 || len(w.openAttr) != 0 || w.inFlightOpenAttrMut != 0 {
+			if calls != 2 || len(w.openAttr) != 0 || w.openAttrFence.activeLocked(0) || w.baseAttrFence.activeLocked(0) {
 				t.Fatalf("out-of-order replies: calls=%d cache=%v", calls, w.openAttr)
 			}
 			a, err := w.GetAttr(ctx, ino)
@@ -2769,7 +2784,8 @@ func TestOpenAttrDisabled(t *testing.T) {
 			if err := f.Flush(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if w.openAttr != nil || w.openAttrMutGen != 0 || w.inFlightOpenAttrMut != 0 {
+			if w.openAttr != nil || w.openAttrFence.gen != 0 || w.openAttrFence.activeLocked(0) ||
+				w.baseAttrFence.gen != 0 || w.baseAttrFence.activeLocked(0) {
 				t.Fatal("disabled mount allocated cache or used mutation fence")
 			}
 			if tc.policy == PolicyWriteSync {
@@ -2807,5 +2823,328 @@ func TestOpenAttrDisabled(t *testing.T) {
 				t.Fatalf("recovered %q, %v, want %q", data, err, want)
 			}
 		})
+	}
+}
+
+func TestExclusiveFlushPreservesBaseAcrossUnrelatedOps(t *testing.T) {
+	ops := []string{
+		"unrelated_link",
+		"same_inode_link",
+		"unrelated_unlink",
+		"unrelated_async_unlink",
+		"unrelated_rename",
+		"unrelated_open_trunc",
+		"unrelated_create_trunc",
+		"unrelated_setattr",
+		"unrelated_fallocate",
+		"unrelated_copy",
+	}
+	for _, flushKind := range []string{"flush", "stream"} {
+		for _, op := range ops {
+			t.Run(flushKind+"/"+op, func(t *testing.T) {
+				ctx := t.Context()
+				hook := newToctouHookFS()
+				w, err := New(hook, Config{
+					Policy: PolicyWriteBack, SyncMode: SyncInteractive, Exclusive: true,
+					CacheDir: t.TempDir(), WriteCacheFreeRatio: -1, StreamingChunkBytes: 4096,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+				const root = inofs.RootIno
+				inoA, fA := createOpenAttrFile(t, w, "file-a", os.O_SYNC)
+				inoB, fB := createOpenAttrFile(t, w, "file-b", os.O_SYNC)
+				inoC, fC := createOpenAttrFile(t, w, "file-c", os.O_SYNC)
+				if _, err := fB.WriteAt(ctx, 0, []byte("bbbb")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fC.WriteAt(ctx, 0, []byte("cccc")); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.flushInodeWithTimeout(ctx, inoB, time.Second); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.flushInodeWithTimeout(ctx, inoC, time.Second); err != nil {
+					t.Fatal(err)
+				}
+				if err := fB.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := fC.Release(ctx); err != nil {
+					t.Fatal(err)
+				}
+
+				if _, err := fA.WriteAt(ctx, 0, bytes.Repeat([]byte("a"), 4096)); err != nil {
+					t.Fatal(err)
+				}
+
+				var (
+					committed inofs.Attr
+					intervened bool
+				)
+				hook.onWriteSegments = func(_ context.Context, target uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+					attr, err := base()
+					if err != nil || target != inoA || intervened {
+						return attr, err
+					}
+					intervened = true
+					committed = attr
+
+					// Buffer newer bytes on A while A's flush reply is still in flight.
+					if _, werr := fA.WriteAt(ctx, 4096, []byte("newer")); werr != nil {
+						t.Fatal(werr)
+					}
+
+					// Complete the unrelated (or link-only) operation before A's reply is applied.
+					switch op {
+					case "unrelated_link":
+						if _, oerr := w.Link(ctx, inoB, root, "file-b-link"); oerr != nil {
+							t.Fatal(oerr)
+						}
+					case "same_inode_link":
+						if _, oerr := w.Link(ctx, inoA, root, "file-a-link"); oerr != nil {
+							t.Fatal(oerr)
+						}
+					case "unrelated_unlink":
+						if oerr := w.Unlink(ctx, root, "file-b"); oerr != nil {
+							t.Fatal(oerr)
+						}
+					case "unrelated_async_unlink":
+						if oerr := w.Unlink(ctx, root, "file-b"); oerr != nil {
+							t.Fatal(oerr)
+						}
+						if oerr := w.flushAllPendingUnlinks(ctx); oerr != nil {
+							t.Fatal(oerr)
+						}
+					case "unrelated_rename":
+						if oerr := w.Rename(ctx, root, "file-b", root, "file-b-renamed", 0); oerr != nil {
+							t.Fatal(oerr)
+						}
+					case "unrelated_open_trunc":
+						h, oerr := w.Open(ctx, inoB, uint32(os.O_RDWR|os.O_TRUNC))
+						if oerr != nil {
+							t.Fatal(oerr)
+						}
+						_ = h.Release(ctx)
+					case "unrelated_create_trunc":
+						createOpenAttrFile(t, w, "file-b", os.O_SYNC|os.O_TRUNC)
+					case "unrelated_setattr":
+						bAttr, gerr := hook.mem.GetAttr(ctx, inoB)
+						if gerr != nil {
+							t.Fatal(gerr)
+						}
+						mode := uint32(0o600)
+						if _, oerr := w.SetAttr(ctx, inoB, inofs.SetAttrRequest{Mode: &mode, ExpectedRevision: bAttr.Revision}); oerr != nil {
+							t.Fatal(oerr)
+						}
+					case "unrelated_fallocate":
+						if oerr := w.Fallocate(ctx, inoB, 0, 16, 0); oerr != nil {
+							t.Fatal(oerr)
+						}
+					case "unrelated_copy":
+						if _, oerr := w.CopyFileRange(ctx, inoC, 0, inoB, 0, 4); oerr != nil {
+							t.Fatal(oerr)
+						}
+					}
+					return attr, nil
+				}
+
+				if flushKind == "stream" {
+					w.streamFlushInode(ctx, inoA, w.inodes[inoA])
+				} else {
+					buf := w.inodes[inoA]
+					if !buf.flushMu.tryLock() {
+						t.Fatal("flush lock busy")
+					}
+					err = func() error {
+						defer buf.flushMu.unlock()
+						return w.flushLockedBuf(ctx, inoA, buf)
+					}()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				hook.onWriteSegments = nil
+
+				if !intervened || committed.Revision <= 0 {
+					t.Fatalf("flush did not commit as expected: intervened=%v attr=%+v", intervened, committed)
+				}
+				buf := w.inodes[inoA]
+				if buf == nil || !buf.hasBaseRevision || buf.baseRevision != committed.Revision ||
+					!buf.hasBaseSize || buf.baseSize != committed.Size {
+					t.Fatalf("confirmed flush base discarded: buf=%+v want rev=%d size=%d", buf, committed.Revision, committed.Size)
+				}
+
+				// Make the server unreachable for GetAttr and verify interactive Fsync
+				// stages the remaining bytes locally with zero server RPCs.
+				beforeGetAttr := hook.getAttrCount(inoA)
+				errOffline := errors.New("server unreachable")
+				hook.onGetAttr = func(_ context.Context, _ uint64, _ int, _ func() (inofs.Attr, error)) (inofs.Attr, error) {
+					return inofs.Attr{}, errOffline
+				}
+				if err := fA.Fsync(ctx, false); err != nil {
+					t.Fatalf("interactive Fsync failed while server unreachable: %v", err)
+				}
+				if got := hook.getAttrCount(inoA); got != beforeGetAttr {
+					t.Fatalf("interactive Fsync issued %d GetAttr RPCs, want 0", got-beforeGetAttr)
+				}
+				if !buf.stagedOnDisk || buf.stageFile == "" {
+					t.Fatalf("interactive Fsync did not stage WAL file for A: %+v", buf)
+				}
+				rd, err := w.stage.verifyAndOpen(buf.stageFile)
+				if err != nil {
+					t.Fatalf("verifyAndOpen(%s): %v", buf.stageFile, err)
+				}
+				meta := rd.meta
+				rd.close()
+				if meta.BaseRevision != committed.Revision {
+					t.Fatalf("WAL BaseRevision = %d, want %d", meta.BaseRevision, committed.Revision)
+				}
+
+				hook.onGetAttr = nil
+				if op == "same_inode_link" {
+					// Same-inode Link must still prevent stale Nlink caching in openAttr.
+					if _, cached := w.openAttr[inoA]; cached {
+						t.Fatalf("same-inode Link allowed stale pre-link attr in openAttr: %+v", w.openAttr[inoA])
+					}
+					got, err := w.GetAttr(ctx, inoA)
+					if err != nil || got.Nlink != 2 {
+						t.Fatalf("GetAttr after same-inode Link = (%+v, %v), want Nlink=2", got, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestExclusiveBatchCreatePreservesBaseAcrossUnrelatedOps(t *testing.T) {
+	for _, op := range []string{"unrelated_link", "unrelated_unlink", "unrelated_create_trunc"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := t.Context()
+			hook := newToctouHookFS()
+			w, err := New(hook, Config{
+				Policy: PolicyWriteBack, SyncMode: SyncInteractive, Exclusive: true,
+				CacheDir: t.TempDir(), WriteCacheFreeRatio: -1, StreamingChunkBytes: 4096,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+			const root = inofs.RootIno
+			inoB, fB := createOpenAttrFile(t, w, "other", os.O_SYNC)
+			if err := fB.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			inoA, fA := createOpenAttrFile(t, w, "batch-a", 0)
+			if _, err := fA.WriteAt(ctx, 0, []byte("old")); err != nil {
+				t.Fatal(err)
+			}
+			var committed inofs.Attr
+			hook.onBatchCreate = func(_ context.Context, _ []inofs.BatchCreateItem, base func() ([]inofs.BatchCreateResult, error)) ([]inofs.BatchCreateResult, error) {
+				results, err := base()
+				if err != nil || results[0].Err != nil {
+					return results, err
+				}
+				committed = results[0].Attr
+				if _, werr := fA.WriteAt(ctx, 3, []byte("new")); werr != nil {
+					t.Fatal(werr)
+				}
+				switch op {
+				case "unrelated_link":
+					if _, oerr := w.Link(ctx, inoB, root, "other-link"); oerr != nil {
+						t.Fatal(oerr)
+					}
+				case "unrelated_unlink":
+					if oerr := w.Unlink(ctx, root, "other"); oerr != nil {
+						t.Fatal(oerr)
+					}
+				case "unrelated_create_trunc":
+					createOpenAttrFile(t, w, "other", os.O_SYNC|os.O_TRUNC)
+				}
+				return results, nil
+			}
+			if err := w.materializeTempIno(ctx, inoA, 0); err != nil {
+				t.Fatal(err)
+			}
+			realA := w.resolveIno(inoA)
+			buf := w.inodes[realA]
+			if buf == nil || !buf.hasBaseRevision || buf.baseRevision != committed.Revision {
+				t.Fatalf("BatchCreate base discarded across %s: buf=%+v want rev=%d", op, buf, committed.Revision)
+			}
+
+			beforeGetAttr := hook.getAttrCount(realA)
+			errOffline := errors.New("server unreachable")
+			hook.onGetAttr = func(_ context.Context, _ uint64, _ int, _ func() (inofs.Attr, error)) (inofs.Attr, error) {
+				return inofs.Attr{}, errOffline
+			}
+			if err := fA.Fsync(ctx, false); err != nil {
+				t.Fatalf("interactive Fsync failed while server unreachable: %v", err)
+			}
+			if got := hook.getAttrCount(realA); got != beforeGetAttr {
+				t.Fatalf("interactive Fsync issued %d GetAttr RPCs, want 0", got-beforeGetAttr)
+			}
+			if !buf.stagedOnDisk || buf.stageFile == "" {
+				t.Fatalf("interactive Fsync did not stage WAL file for A: %+v", buf)
+			}
+			rd, err := w.stage.verifyAndOpen(buf.stageFile)
+			if err != nil {
+				t.Fatalf("verifyAndOpen(%s): %v", buf.stageFile, err)
+			}
+			meta := rd.meta
+			rd.close()
+			if meta.BaseRevision != committed.Revision {
+				t.Fatalf("WAL BaseRevision = %d, want %d", meta.BaseRevision, committed.Revision)
+			}
+		})
+	}
+}
+
+func TestExclusiveFailedCreateTruncFailsClosed(t *testing.T) {
+	ctx := t.Context()
+	hook := newToctouHookFS()
+	w := newOpenAttrTestFS(t, hook, PolicyWriteBack, true)
+	ino, f := createOpenAttrFile(t, w, "file", os.O_SYNC)
+	if _, err := f.WriteAt(ctx, 0, []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an ambiguous Create(O_TRUNC) error after the backend already
+	// truncated the file while a flush reply is still in flight.
+	errInjected := errors.New("injected create error")
+	hook.onAfterCreateErr = func(_ context.Context, _ uint64, _ string, _ uint32, _ inofs.Attr) error {
+		return errInjected
+	}
+	var ran bool
+	hook.onWriteSegments = func(_ context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+		stale, err := base()
+		if err != nil || ran {
+			return stale, err
+		}
+		ran = true
+		if _, werr := f.WriteAt(ctx, 3, []byte("tail")); werr != nil {
+			t.Fatal(werr)
+		}
+		if _, _, cerr := w.Create(ctx, inofs.RootIno, "file", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_SYNC|os.O_TRUNC)); !errors.Is(cerr, errInjected) {
+			t.Fatalf("Create(O_TRUNC) err = %v, want %v", cerr, errInjected)
+		}
+		return stale, nil
+	}
+	buf := w.inodes[ino]
+	if !buf.flushMu.tryLock() {
+		t.Fatal("flush lock busy")
+	}
+	err := func() error {
+		defer buf.flushMu.unlock()
+		return w.flushLockedBuf(ctx, ino, buf)
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ran || len(w.openAttr) != 0 || buf.hasBaseRevision || buf.hasBaseSize {
+		t.Fatalf("failed Create(O_TRUNC) did not fail closed: ran=%v cache=%v hasBase=%v/%v",
+			ran, w.openAttr, buf.hasBaseRevision, buf.hasBaseSize)
 	}
 }

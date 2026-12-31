@@ -1328,8 +1328,8 @@ func (w *FS) Recover(ctx context.Context) error {
 	}
 	w.recoverRunMu.Lock()
 	defer w.recoverRunMu.Unlock()
-	w.beginOpenAttrMut(0)
-	defer w.endOpenAttrMut(0)
+	w.beginBaseAttrMut(0)
+	defer w.endBaseAttrMut(0, 0)
 
 	walFiles, tmpRemoved, err := w.stage.scanForRecovery()
 	if err != nil {

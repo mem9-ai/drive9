@@ -357,8 +357,8 @@ type FS struct {
 	linkGen                uint64
 	inFlightOpens          map[uint64]int
 	openAttr               map[uint64]inofs.Attr // committed base, keyed by real inode
-	openAttrMutGen         uint64
-	inFlightOpenAttrMut    int
+	openAttrFence          inodeFence            // direct attr mutations (Link/Unlink/Rename + content)
+	baseAttrFence          inodeFence            // direct content/size/revision mutations only
 	tempToReal             map[uint64]uint64
 	realToTemp             map[uint64]uint64
 	openCounts             map[uint64]int
@@ -669,6 +669,82 @@ func (w *FS) inodeFlushedSinceLocked(ino, since uint64) bool {
 	return w.flushGenFloor > since || w.inodeFlushGen[ino] > since
 }
 
+// inodeFence tracks in-flight and completed direct mutations per inode, with a
+// wildcard global lane (ino == 0) when the affected inode is unknown or applies
+// to all inodes. All methods require w.mu to be held.
+type inodeFence struct {
+	gen            uint64
+	floor          uint64
+	inoGen         map[uint64]uint64
+	inFlightGlobal int
+	inFlightIno    map[uint64]int
+}
+
+func (f *inodeFence) recordLocked(ino uint64) {
+	f.gen++
+	if ino == 0 {
+		clear(f.inoGen)
+		f.floor = f.gen
+		return
+	}
+	if f.inoGen == nil {
+		f.inoGen = make(map[uint64]uint64)
+	}
+	if _, exists := f.inoGen[ino]; !exists && len(f.inoGen) >= maxTrackedFlushGens {
+		clear(f.inoGen)
+		f.floor = f.gen
+	}
+	f.inoGen[ino] = f.gen
+}
+
+func (f *inodeFence) beginLocked(ino uint64) {
+	if ino == 0 {
+		f.inFlightGlobal++
+		return
+	}
+	f.recordLocked(ino)
+	if f.inFlightIno == nil {
+		f.inFlightIno = make(map[uint64]int)
+	}
+	f.inFlightIno[ino]++
+}
+
+func (f *inodeFence) endLocked(beginIno, resolvedIno uint64) {
+	if beginIno == 0 {
+		f.inFlightGlobal--
+	} else if c := f.inFlightIno[beginIno]; c <= 1 {
+		delete(f.inFlightIno, beginIno)
+	} else {
+		f.inFlightIno[beginIno] = c - 1
+	}
+	f.recordLocked(resolvedIno)
+}
+
+func (f *inodeFence) activeLocked(ino uint64) bool {
+	if f.inFlightGlobal > 0 {
+		return true
+	}
+	if ino == 0 {
+		return len(f.inFlightIno) > 0
+	}
+	return f.inFlightIno[ino] > 0
+}
+
+func (f *inodeFence) changedSinceLocked(ino, since uint64) bool {
+	if f.inFlightGlobal > 0 || f.floor > since {
+		return true
+	}
+	if ino == 0 {
+		return f.gen > since || len(f.inFlightIno) > 0
+	}
+	return f.inFlightIno[ino] > 0 || f.inoGen[ino] > since
+}
+
+type openAttrFenceSnap struct {
+	attrGen uint64
+	baseGen uint64
+}
+
 func (w *FS) openAttrCacheEnabled() bool {
 	return w.cfg.Exclusive && w.cfg.Policy != PolicyWriteSync
 }
@@ -684,25 +760,58 @@ func (w *FS) invalidateOpenAttrLocked(ino uint64) {
 	}
 }
 
-// Fence both edges of a direct mutation. An overlapping RPC may have
-// started before the mutation or while it was in flight. Namespace
-// operations with an unknown target invalidate all open attributes.
-func (w *FS) beginOpenAttrMut(ino uint64) { w.changeOpenAttrMut(ino, 1) }
-func (w *FS) endOpenAttrMut(ino uint64)   { w.changeOpenAttrMut(ino, -1) }
-
-func (w *FS) changeOpenAttrMut(ino uint64, delta int) {
+// Fence direct attribute-only mutations (Link, Unlink, Rename) that change
+// Nlink/Ctime without altering committed file content or revision.
+func (w *FS) beginOpenAttrMut(ino uint64) {
 	if !w.openAttrCacheEnabled() {
 		return
 	}
 	w.mu.Lock()
 	w.invalidateOpenAttrLocked(ino)
-	w.openAttrMutGen++
-	w.inFlightOpenAttrMut += delta
+	w.openAttrFence.beginLocked(ino)
+	w.mu.Unlock()
+}
+
+func (w *FS) endOpenAttrMut(ino uint64) {
+	if !w.openAttrCacheEnabled() {
+		return
+	}
+	w.mu.Lock()
+	w.invalidateOpenAttrLocked(ino)
+	w.openAttrFence.endLocked(ino, ino)
+	w.mu.Unlock()
+}
+
+// Fence direct content/size/revision mutations (SetAttr, Open/Create O_TRUNC,
+// Fallocate, CopyFileRange, Recover). When ino == 0, cached openAttr reads are
+// bypassed while the RPC is in flight and evicted selectively once resolvedIno
+// is known (or globally if resolvedIno == 0 on error/Recover).
+func (w *FS) beginBaseAttrMut(ino uint64) {
+	if !w.openAttrCacheEnabled() {
+		return
+	}
+	w.mu.Lock()
+	if ino != 0 {
+		w.invalidateOpenAttrLocked(ino)
+	}
+	w.openAttrFence.beginLocked(ino)
+	w.baseAttrFence.beginLocked(ino)
+	w.mu.Unlock()
+}
+
+func (w *FS) endBaseAttrMut(beginIno, resolvedIno uint64) {
+	if !w.openAttrCacheEnabled() {
+		return
+	}
+	w.mu.Lock()
+	w.invalidateOpenAttrLocked(resolvedIno)
+	w.openAttrFence.endLocked(beginIno, resolvedIno)
+	w.baseAttrFence.endLocked(beginIno, resolvedIno)
 	w.mu.Unlock()
 }
 
 func (w *FS) cachedOpenAttrLocked(ino uint64) (inofs.Attr, bool) {
-	if !w.openAttrCacheEnabled() {
+	if !w.openAttrCacheEnabled() || w.openAttrFence.activeLocked(ino) {
 		return inofs.Attr{}, false
 	}
 	attr, ok := w.openAttr[ino]
@@ -713,11 +822,21 @@ func (w *FS) openAttrGenLocked() uint64 {
 	if !w.openAttrCacheEnabled() {
 		return 0
 	}
-	return w.openAttrMutGen
+	return w.openAttrFence.gen
 }
 
-func (w *FS) setOpenAttrIfFreshLocked(ino uint64, attr inofs.Attr, startMutGen uint64) {
-	if !w.openAttrCacheEnabled() || w.inFlightOpenAttrMut != 0 || w.openAttrMutGen != startMutGen {
+func (w *FS) openAttrFenceSnapLocked() openAttrFenceSnap {
+	if !w.openAttrCacheEnabled() {
+		return openAttrFenceSnap{}
+	}
+	return openAttrFenceSnap{
+		attrGen: w.openAttrFence.gen,
+		baseGen: w.baseAttrFence.gen,
+	}
+}
+
+func (w *FS) setOpenAttrIfFreshLocked(ino uint64, attr inofs.Attr, startAttrGen uint64) {
+	if !w.openAttrCacheEnabled() || w.openAttrFence.changedSinceLocked(ino, startAttrGen) {
 		return
 	}
 	if ino <= inofs.RootIno || IsTempIno(ino) || w.unlinkedInos[ino] ||
@@ -746,13 +865,13 @@ func (w *FS) fetchBaseAttr(ctx context.Context, ino uint64) (inofs.Attr, error) 
 		return w.Inner.GetAttr(ctx, ino)
 	}
 	w.mu.Lock()
-	startMutGen, preFlushGen := w.openAttrMutGen, w.flushCommitGen
+	startAttrGen, preFlushGen := w.openAttrFence.gen, w.flushCommitGen
 	w.mu.Unlock()
 	attr, err := w.Inner.GetAttr(ctx, ino)
 	if err == nil {
 		w.mu.Lock()
-		if preFlushGen == w.flushCommitGen {
-			w.setOpenAttrIfFreshLocked(ino, attr, startMutGen)
+		if !w.inodeFlushedSinceLocked(ino, preFlushGen) {
+			w.setOpenAttrIfFreshLocked(ino, attr, startAttrGen)
 		}
 		w.mu.Unlock()
 	}
@@ -1031,10 +1150,11 @@ func updateBufBaseRevisionLocked(buf *inodeBuf, attr inofs.Attr) {
 	buf.baseRevErr = nil
 }
 
-func (w *FS) updateBufCommittedAttrLocked(buf *inodeBuf, attr inofs.Attr, startMutGen uint64) {
-	// A delayed flush can predate a direct truncate. On exclusive mounts
-	// discard the old base so the next write or WAL stage fetches it anew.
-	if w.openAttrCacheEnabled() && (w.openAttrMutGen != startMutGen || w.inFlightOpenAttrMut != 0) {
+func (w *FS) updateBufCommittedAttrLocked(ino uint64, buf *inodeBuf, attr inofs.Attr, startBaseGen uint64) {
+	// A delayed flush can predate a direct truncate or content mutation on
+	// this inode. On exclusive mounts discard the old base so the next write
+	// or WAL stage fetches it anew.
+	if w.openAttrCacheEnabled() && w.baseAttrFence.changedSinceLocked(ino, startBaseGen) {
 		buf.baseRevision, buf.hasBaseRevision = 0, false
 		buf.baseSize, buf.hasBaseSize = 0, false
 		buf.baseRevErr = nil
@@ -1750,9 +1870,7 @@ func (w *FS) GetAttr(ctx context.Context, ino uint64) (inofs.Attr, error) {
 			}
 			continue
 		}
-		if preFlushGen == w.flushCommitGen {
-			w.setOpenAttrIfFreshLocked(curResolved, attr, startMutGen)
-		}
+		w.setOpenAttrIfFreshLocked(curResolved, attr, startMutGen)
 		out := w.overlayAttrLocked(attr, nil, nil)
 		w.mu.Unlock()
 		return out, nil
@@ -2050,8 +2168,8 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		w.mu.Unlock()
-		w.beginOpenAttrMut(resolved)
-		defer w.endOpenAttrMut(resolved)
+		w.beginBaseAttrMut(resolved)
+		defer w.endBaseAttrMut(resolved, resolved)
 		attr, err := w.Inner.SetAttr(ctx, resolved, req)
 		if err != nil {
 			w.mu.Lock()
@@ -2070,8 +2188,8 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 	}
 	w.mu.Unlock()
 
-	w.beginOpenAttrMut(resolved)
-	defer w.endOpenAttrMut(resolved)
+	w.beginBaseAttrMut(resolved)
+	defer w.endBaseAttrMut(resolved, resolved)
 	attr, err := w.Inner.SetAttr(ctx, resolved, req)
 	if err != nil {
 		w.mu.Lock()
@@ -2288,18 +2406,25 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 			if innerReceipt != nil {
 				defer innerReceipt.ReleaseAll(w.pinner)
 			}
-			if int(flags)&os.O_TRUNC != 0 {
-				w.beginOpenAttrMut(0)
-				defer w.endOpenAttrMut(0)
+			var truncTarget uint64
+			truncFence := int(flags)&os.O_TRUNC != 0 && int(flags)&os.O_EXCL == 0
+			if truncFence {
+				w.beginBaseAttrMut(0)
+				defer func() {
+					w.endBaseAttrMut(0, truncTarget)
+				}()
 			}
 			attr, innerFile, err := w.Inner.Create(innerCtx, resParent, name, mode, flags)
 			if err != nil {
-				if int(flags)&os.O_TRUNC != 0 && int(flags)&os.O_EXCL == 0 {
+				if truncFence {
 					w.mu.Lock()
 					w.recordInodeFlushCommitLocked(0)
 					w.mu.Unlock()
 				}
 				return inofs.Attr{}, nil, err
+			}
+			if truncFence && attr.Ino != 0 {
+				truncTarget = attr.Ino
 			}
 			base := attr
 			if int(flags)&os.O_TRUNC != 0 {
@@ -2475,12 +2600,12 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 
 	trunc := int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags)
 	if trunc {
-		w.beginOpenAttrMut(resolved)
+		w.beginBaseAttrMut(resolved)
 	}
 	innerFile, err := w.Inner.Open(ctx, resolved, flags)
 	if err != nil {
 		if trunc {
-			w.endOpenAttrMut(resolved)
+			w.endBaseAttrMut(resolved, resolved)
 			w.mu.Lock()
 			w.recordInodeFlushCommitLocked(resolved)
 			w.mu.Unlock()
@@ -2516,7 +2641,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		}
 		w.recordInodeFlushCommitLocked(resolved)
 		w.mu.Unlock()
-		w.endOpenAttrMut(resolved)
+		w.endBaseAttrMut(resolved, resolved)
 		if hadBuf && w.needsBaseRevision() {
 			truncAttr, gerr := w.fetchBaseAttr(ctx, resolved)
 			w.mu.Lock()
@@ -3359,8 +3484,8 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		w.mu.Unlock()
-		w.beginOpenAttrMut(resolved)
-		defer w.endOpenAttrMut(resolved)
+		w.beginBaseAttrMut(resolved)
+		defer w.endBaseAttrMut(resolved, resolved)
 		err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 		w.mu.Lock()
 		w.recordInodeFlushCommitLocked(resolved)
@@ -3406,8 +3531,8 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 		w.mu.Lock()
 		resolved = w.resolveInoLocked(ino)
 		w.mu.Unlock()
-		w.beginOpenAttrMut(resolved)
-		defer w.endOpenAttrMut(resolved)
+		w.beginBaseAttrMut(resolved)
+		defer w.endBaseAttrMut(resolved, resolved)
 		err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 		w.mu.Lock()
 		w.recordInodeFlushCommitLocked(resolved)
@@ -3445,8 +3570,8 @@ func (w *FS) Fallocate(ctx context.Context, ino uint64, off, length int64, mode 
 	w.mu.Lock()
 	resolved := w.resolveInoLocked(ino)
 	w.mu.Unlock()
-	w.beginOpenAttrMut(resolved)
-	defer w.endOpenAttrMut(resolved)
+	w.beginBaseAttrMut(resolved)
+	defer w.endBaseAttrMut(resolved, resolved)
 	err := inofs.ForwardFallocate(ctx, w.Inner, resolved, off, length, mode)
 	w.mu.Lock()
 	w.recordInodeFlushCommitLocked(resolved)
@@ -3667,7 +3792,7 @@ func (w *FS) persistStageWithStageMuLocked(
 		if w.openAttrCacheEnabled() && !isTemp && !buf.hasBaseRevision && buf.baseRevErr == nil {
 			// A fenced flush may leave dirty data with no base and no
 			// intervening WriteAt before this stage.
-			startMutGen, preFlushGen := w.openAttrMutGen, w.flushCommitGen
+			startBaseGen, preFlushGen := w.baseAttrFence.gen, w.flushCommitGen
 			w.mu.Unlock()
 			attr, err := w.Inner.GetAttr(inofs.WithBypassCache(ctx), resolved)
 			if err != nil {
@@ -3677,7 +3802,7 @@ func (w *FS) persistStageWithStageMuLocked(
 				return true, nil, inofs.ErrStale
 			}
 			w.mu.Lock()
-			if w.inodes[resolved] == buf && w.openAttrMutGen == startMutGen &&
+			if w.inodes[resolved] == buf && !w.baseAttrFence.changedSinceLocked(resolved, startBaseGen) &&
 				!w.inodeFlushedSinceLocked(resolved, preFlushGen) {
 				setBufBaseRevisionLocked(buf, attr.Revision, attr.Size, true)
 			}

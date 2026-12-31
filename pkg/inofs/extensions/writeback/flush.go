@@ -580,10 +580,10 @@ func (w *FS) commitTempBatch(
 		batchCtx = inofs.WithLookupPin(ctx, batchReceipt)
 		defer batchReceipt.ReleaseAll(w.pinner)
 	}
-	var startMutGen uint64
+	var fenceSnap openAttrFenceSnap
 	if w.openAttrCacheEnabled() {
 		w.mu.Lock()
-		startMutGen = w.openAttrMutGen
+		fenceSnap = w.openAttrFenceSnapLocked()
 		w.mu.Unlock()
 	}
 	results, rpcErr := inofs.ForwardBatchCreate(batchCtx, w.Inner, items)
@@ -679,7 +679,7 @@ func (w *FS) commitTempBatch(
 			delete(w.inodes, tn.tempIno)
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
-				w.updateBufCommittedAttrLocked(buf, attr, startMutGen)
+				w.updateBufCommittedAttrLocked(realIno, buf, attr, fenceSnap.baseGen)
 				if prep.tookInline || buf.stageOpID == "" {
 					buf.stageOpID = newStageOpID()
 				}
@@ -711,7 +711,7 @@ func (w *FS) commitTempBatch(
 		w.flushDoneSeq++
 		w.recordInodeFlushCommitLocked(realIno)
 		w.invalidateOpenAttrLocked(realIno)
-		w.setOpenAttrIfFreshLocked(realIno, attr, startMutGen)
+		w.setOpenAttrIfFreshLocked(realIno, attr, fenceSnap.attrGen)
 		if batchReceipt != nil && batchReceipt.Take(realIno) {
 			needPin := w.needPinLocked(realIno)
 			if needPin && !w.pinnedInos[realIno] {
@@ -957,7 +957,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	buf.inFlightTruncateFloor = truncateFloor
 	buf.inFlightHasPendingSize = hasPendingSize
 	buf.inFlightPendingSize = pendingSize
-	startMutGen := w.openAttrGenLocked()
+	fenceSnap := w.openAttrFenceSnapLocked()
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -1114,7 +1114,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 		buf.intervalGen++
 		if hasCommittedAttr {
-			w.updateBufCommittedAttrLocked(buf, committedAttr, startMutGen)
+			w.updateBufCommittedAttrLocked(realIno, buf, committedAttr, fenceSnap.baseGen)
 		}
 		if committedAttr.Revision > 0 {
 			buf.stageOpID = newStageOpID()
@@ -1173,7 +1173,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 	} else {
 		if hasCommittedAttr {
-			w.updateBufCommittedAttrLocked(buf, committedAttr, startMutGen)
+			w.updateBufCommittedAttrLocked(realIno, buf, committedAttr, fenceSnap.baseGen)
 		}
 		buf.stageOpID = newStageOpID()
 		if buf.stagedOnDisk {
@@ -1182,7 +1182,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		w.syncBufAccountingLocked(buf)
 	}
 	w.invalidateOpenAttrLocked(realIno)
-	w.setOpenAttrIfFreshLocked(realIno, committedAttr, startMutGen)
+	w.setOpenAttrIfFreshLocked(realIno, committedAttr, fenceSnap.attrGen)
 	w.finishFlushLocked(releaseRefs)
 	if stageToRemove != "" && w.stage != nil {
 		w.stage.RemoveFile(stageToRemove)

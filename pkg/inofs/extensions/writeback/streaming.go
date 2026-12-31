@@ -351,7 +351,7 @@ func (w *FS) streamFlushBatch(
 			buf.inFlightHasPendingSize = true
 			buf.inFlightPendingSize = floor
 		}
-		startMutGen := w.openAttrGenLocked()
+		fenceSnap := w.openAttrFenceSnapLocked()
 		w.mu.Unlock()
 
 		w.inFlightOps.Add(1)
@@ -392,9 +392,9 @@ func (w *FS) streamFlushBatch(
 			needTruncRefresh bool
 			truncSyncNow     bool
 		)
-		w.updateBufCommittedAttrLocked(buf, tAttr, startMutGen)
+		w.updateBufCommittedAttrLocked(realIno, buf, tAttr, fenceSnap.baseGen)
 		w.invalidateOpenAttrLocked(realIno)
-		w.setOpenAttrIfFreshLocked(realIno, tAttr, startMutGen)
+		w.setOpenAttrIfFreshLocked(realIno, tAttr, fenceSnap.attrGen)
 		if tAttr.Revision > 0 {
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
@@ -496,7 +496,7 @@ func (w *FS) streamFlushBatch(
 	w.syncBufAccountingLocked(buf)
 	needPreRefresh := w.stage != nil
 	stagedSynced := buf.stagedSynced
-	startMutGen := w.openAttrGenLocked()
+	fenceSnap := w.openAttrFenceSnapLocked()
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -571,7 +571,7 @@ func (w *FS) streamFlushBatch(
 		buf.intervals.restoreUnder(&buf.inFlight)
 		buf.intervalGen++
 		if hasCommittedAttr {
-			w.updateBufCommittedAttrLocked(buf, committedAttr, startMutGen)
+			w.updateBufCommittedAttrLocked(realIno, buf, committedAttr, fenceSnap.baseGen)
 		}
 		w.recordInodeFlushCommitLocked(realIno)
 		if committedAttr.Revision > 0 {
@@ -627,7 +627,7 @@ func (w *FS) streamFlushBatch(
 		}
 	} else {
 		if hasCommittedAttr {
-			w.updateBufCommittedAttrLocked(buf, committedAttr, startMutGen)
+			w.updateBufCommittedAttrLocked(realIno, buf, committedAttr, fenceSnap.baseGen)
 		}
 		buf.stageOpID = newStageOpID()
 		if buf.stagedOnDisk {
@@ -639,7 +639,7 @@ func (w *FS) streamFlushBatch(
 		keepStreaming = buf.streamReady && w.inodes[realIno] == buf
 	}
 	w.invalidateOpenAttrLocked(realIno)
-	w.setOpenAttrIfFreshLocked(realIno, committedAttr, startMutGen)
+	w.setOpenAttrIfFreshLocked(realIno, committedAttr, fenceSnap.attrGen)
 	w.finishFlushLocked(releaseRefs)
 	if stageToRemove != "" && w.stage != nil {
 		w.stage.RemoveFile(stageToRemove)
