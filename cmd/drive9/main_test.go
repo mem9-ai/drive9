@@ -445,6 +445,21 @@ func TestLayerListReportsEmbeddedServerUnsupported(t *testing.T) {
 	}
 }
 
+func TestPublishedFSBindingCommands(t *testing.T) {
+	for _, op := range []string{"bind", "binding", "unbind"} {
+		t.Run(op, func(t *testing.T) {
+			_, stderr, codes := captureDispatchOutput(t, "mount", []string{op, "--help"})
+			if len(codes) != 0 || !strings.Contains(stderr, "usage: drive9 mount "+op+" --mount") {
+				t.Errorf("mount %s help: exits %v, stderr %q", op, codes, stderr)
+			}
+			_, stderr, codes = captureDispatchOutput(t, "fs", []string{op, "--help"})
+			if len(codes) != 1 || codes[0] != 2 || !strings.Contains(stderr, "drive9 fs: unknown command") {
+				t.Errorf("fs %s: exits %v, stderr %q", op, codes, stderr)
+			}
+		})
+	}
+}
+
 func TestDispatchSubcommandHelpShowsUsageWithoutFatalPrefix(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

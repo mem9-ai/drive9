@@ -26,13 +26,13 @@ type fsBindingExitError struct {
 func (e *fsBindingExitError) Error() string { return e.message }
 func (e *fsBindingExitError) ExitCode() int { return e.code }
 
-// FSBinding implements `drive9 fs bind|binding|unbind` against a live Main
+// FSBinding implements `drive9 mount bind|binding|unbind` against a live Main
 // v2 FUSE mount's local control socket.
 func FSBinding(op string, args []string) error {
 	if op != "bind" && op != "binding" && op != "unbind" {
-		return fmt.Errorf("unknown fs binding command %q", op)
+		return fmt.Errorf("unknown mount binding command %q", op)
 	}
-	flags := flag.NewFlagSet("fs "+op, flag.ContinueOnError)
+	flags := flag.NewFlagSet("mount "+op, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var points repeatStrings
 	flags.Var(&points, "mount", "one local FUSE mountpoint (required)")
@@ -148,13 +148,13 @@ func printFSBinding(asJSON bool, out fsBindingOutput) error {
 func fsBindingUsage(op string) string {
 	switch op {
 	case "bind":
-		return "usage: drive9 fs bind --mount <mountpoint> --fs-id ID --path <path> [--json]"
+		return "usage: drive9 mount bind --mount <mountpoint> --fs-id ID --path <path> [--json]"
 	case "binding":
-		return "usage: drive9 fs binding --mount <mountpoint> [--json]"
+		return "usage: drive9 mount binding --mount <mountpoint> [--json]"
 	case "unbind":
-		return "usage: drive9 fs unbind --mount <mountpoint> --path <path> [--expected-fs-id ID] [--json]"
+		return "usage: drive9 mount unbind --mount <mountpoint> --path <path> [--expected-fs-id ID] [--json]"
 	default:
-		return "usage: drive9 fs <bind|binding|unbind>"
+		return "usage: drive9 mount <bind|binding|unbind>"
 	}
 }
 

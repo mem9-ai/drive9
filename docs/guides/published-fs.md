@@ -61,7 +61,7 @@ credentials and an existing main mount. For example, on a supported Linux host
 they can bind the read-only filesystem and list its contents.
 
 ```bash
-drive9 fs bind --mount /mnt/drive9 --fs-id fs_001 --path /tools
+drive9 mount bind --mount /mnt/drive9 --fs-id fs_001 --path /tools
 ls /mnt/drive9/tools
 ```
 
