@@ -3260,60 +3260,133 @@ func TestExclusiveInFlightCreateTruncDoesNotBlockUnrelatedInteractiveFsync(t *te
 }
 
 func TestExclusiveFailedCreateTruncFailsClosed(t *testing.T) {
-	ctx := t.Context()
-	hook := newToctouHookFS()
-	w := newOpenAttrTestFS(t, hook, PolicyWriteBack, true)
-	ino, f := createOpenAttrFile(t, w, "file", os.O_SYNC)
-	if _, err := f.WriteAt(ctx, 0, []byte("old")); err != nil {
-		t.Fatal(err)
-	}
-	// Simulate an ambiguous Create(O_TRUNC) error after the backend already
-	// truncated the file while a flush reply is still in flight.
-	errInjected := errors.New("injected create error")
-	hook.onAfterCreateErr = func(_ context.Context, _ uint64, _ string, _ uint32, _ inofs.Attr) error {
-		return errInjected
-	}
-	var ran bool
-	hook.onWriteSegments = func(_ context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
-		stale, err := base()
-		if err != nil || ran {
-			return stale, err
-		}
-		ran = true
-		if _, werr := f.WriteAt(ctx, 3, []byte("tail")); werr != nil {
-			t.Fatal(werr)
-		}
-		if _, _, cerr := w.Create(ctx, inofs.RootIno, "file", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_SYNC|os.O_TRUNC)); !errors.Is(cerr, errInjected) {
-			t.Fatalf("Create(O_TRUNC) err = %v, want %v", cerr, errInjected)
-		}
-		return stale, nil
-	}
-	buf := w.inodes[ino]
-	if !buf.flushMu.tryLock() {
-		t.Fatal("flush lock busy")
-	}
-	err := func() error {
-		defer buf.flushMu.unlock()
-		return w.flushLockedBuf(ctx, ino, buf)
-	}()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ran || len(w.openAttr) != 0 || buf.hasBaseRevision || buf.hasBaseSize {
-		t.Fatalf("failed Create(O_TRUNC) did not fail closed: ran=%v cache=%v hasBase=%v/%v",
-			ran, w.openAttr, buf.hasBaseRevision, buf.hasBaseSize)
-	}
-	// Next WAL stage must refresh the post-truncate revision in one GetAttr and
-	// replay cleanly after restart.
-	remote, err := hook.mem.GetAttr(ctx, ino)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-	meta, _ := readSingleWALMeta(t, w.stage)
-	if meta.BaseRevision != remote.Revision {
-		t.Fatalf("WAL BaseRevision = %d, want post-truncate %d", meta.BaseRevision, remote.Revision)
+	for _, tc := range []struct {
+		name               string
+		flushBeforeErr     bool
+		useStream          bool
+		verifyRestartReply bool
+	}{
+		{name: "error_before_flush", flushBeforeErr: false, useStream: false, verifyRestartReply: true},
+		{name: "flush_before_late_error", flushBeforeErr: true, useStream: false, verifyRestartReply: true},
+		{name: "stream_before_late_error", flushBeforeErr: true, useStream: true, verifyRestartReply: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			hook := newToctouHookFS()
+			w := newOpenAttrTestFS(t, hook, PolicyWriteBack, true)
+			ino, f := createOpenAttrFile(t, w, "file", os.O_SYNC)
+			initialData := []byte("old")
+			if tc.useStream {
+				initialData = bytes.Repeat([]byte("o"), 4096)
+			}
+			if _, err := f.WriteAt(ctx, 0, initialData); err != nil {
+				t.Fatal(err)
+			}
+
+			// Simulate an ambiguous Create(O_TRUNC) error after the backend already
+			// truncated the file while a flush reply is in flight.
+			errInjected := errors.New("injected create error")
+			var (
+				createEntered = make(chan struct{})
+				releaseCreate = make(chan struct{})
+				createDone    = make(chan error, 1)
+				ran           bool
+			)
+			if tc.flushBeforeErr {
+				hook.mu.Lock()
+				hook.onAfterCreateErr = func(_ context.Context, _ uint64, name string, _ uint32, _ inofs.Attr) error {
+					if name == "file" {
+						close(createEntered)
+						<-releaseCreate
+						return errInjected
+					}
+					return nil
+				}
+				hook.mu.Unlock()
+			} else {
+				hook.mu.Lock()
+				hook.onAfterCreateErr = func(_ context.Context, _ uint64, _ string, _ uint32, _ inofs.Attr) error {
+					return errInjected
+				}
+				hook.mu.Unlock()
+			}
+
+			hook.onWriteSegments = func(_ context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+				stale, err := base()
+				if err != nil || ran {
+					return stale, err
+				}
+				ran = true
+				if _, werr := f.WriteAt(ctx, int64(len(initialData)), []byte("tail")); werr != nil {
+					t.Fatal(werr)
+				}
+				if tc.flushBeforeErr {
+					go func() {
+						_, _, cerr := w.Create(ctx, inofs.RootIno, "file", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_SYNC|os.O_TRUNC))
+						createDone <- cerr
+					}()
+					<-createEntered
+				} else {
+					if _, _, cerr := w.Create(ctx, inofs.RootIno, "file", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_SYNC|os.O_TRUNC)); !errors.Is(cerr, errInjected) {
+						t.Fatalf("Create(O_TRUNC) err = %v, want %v", cerr, errInjected)
+					}
+				}
+				return stale, nil
+			}
+
+			buf := w.inodes[ino]
+			if tc.useStream {
+				w.streamFlushInode(ctx, ino, buf)
+			} else {
+				if !buf.flushMu.tryLock() {
+					t.Fatal("flush lock busy")
+				}
+				err := func() error {
+					defer buf.flushMu.unlock()
+					return w.flushLockedBuf(ctx, ino, buf)
+				}()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if tc.flushBeforeErr {
+				close(releaseCreate)
+				if cerr := <-createDone; !errors.Is(cerr, errInjected) {
+					t.Fatalf("late Create(O_TRUNC) err = %v, want %v", cerr, errInjected)
+				}
+			}
+
+			if !ran || len(w.openAttr) != 0 || buf.hasBaseRevision || buf.hasBaseSize {
+				t.Fatalf("failed Create(O_TRUNC) did not fail closed: ran=%v cache=%v hasBase=%v/%v",
+					ran, w.openAttr, buf.hasBaseRevision, buf.hasBaseSize)
+			}
+			// Next WAL stage must refresh the post-truncate revision in one GetAttr and
+			// replay cleanly after restart.
+			remote, err := hook.mem.GetAttr(ctx, ino)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Flush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			meta, _ := readSingleWALMeta(t, w.stage)
+			if meta.BaseRevision != remote.Revision {
+				t.Fatalf("WAL BaseRevision = %d, want post-truncate %d", meta.BaseRevision, remote.Revision)
+			}
+			if tc.verifyRestartReply {
+				restarted, err := New(hook.mem, w.cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = restarted.Stop(context.Background()) })
+				if err := restarted.Recover(ctx); err != nil {
+					t.Fatalf("restart Recover after refreshed WAL failed: %v", err)
+				}
+				if restarted.StagedCount() != 0 {
+					t.Fatalf("expected WAL retired after Recover, got %d", restarted.StagedCount())
+				}
+			}
+		})
 	}
 }

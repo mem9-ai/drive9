@@ -758,6 +758,35 @@ func (w *FS) exclusiveTruncChangedSinceLocked(ino, since uint64) bool {
 	return w.exclusiveTruncFloor > since || w.exclusiveTruncIno[ino] > since
 }
 
+// clearExclusiveBufBaseLocked clears an already-installed base revision on a
+// real dirty buffer (or all real dirty buffers when target == 0) when an
+// ambiguous truncate failure arrives after an overlapping flush reply already
+// installed a pre-truncate revision.
+func (w *FS) clearExclusiveBufBaseLocked(target uint64) {
+	if !w.openAttrCacheEnabled() {
+		return
+	}
+	clearOne := func(buf *inodeBuf) {
+		if buf == nil {
+			return
+		}
+		buf.baseRevision, buf.hasBaseRevision = 0, false
+		buf.baseSize, buf.hasBaseSize = 0, false
+		buf.baseRevErr = nil
+		buf.stagedDirtyGen = 0
+	}
+	if target != 0 {
+		clearOne(w.inodes[target])
+		return
+	}
+	for ino, buf := range w.inodes {
+		if IsTempIno(ino) {
+			continue
+		}
+		clearOne(buf)
+	}
+}
+
 func isNonMutatingCreateErr(err error) bool {
 	return errors.Is(err, inofs.ErrExist) ||
 		errors.Is(err, inofs.ErrIsDir) ||
@@ -2359,6 +2388,7 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 					w.mu.Lock()
 					if !isNonMutatingCreateErr(err) {
 						w.recordExclusiveTruncLocked(0)
+						w.clearExclusiveBufBaseLocked(0)
 					}
 					w.recordInodeFlushCommitLocked(0)
 					w.mu.Unlock()
@@ -2371,6 +2401,9 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 				if w.openAttrCacheEnabled() {
 					if buf := w.inodes[base.Ino]; buf != nil {
 						w.updateBufCommittedAttrLocked(base.Ino, buf, base, w.exclusiveTruncGen)
+						if buf.stagedOnDisk {
+							buf.stagedDirtyGen = 0
+						}
 					}
 					w.recordExclusiveTruncLocked(base.Ino)
 				}
@@ -2552,7 +2585,10 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		if trunc {
 			w.endOpenAttrMut(resolved)
 			w.mu.Lock()
-			w.recordExclusiveTruncLocked(resolved)
+			if !isNonMutatingCreateErr(err) {
+				w.recordExclusiveTruncLocked(resolved)
+				w.clearExclusiveBufBaseLocked(resolved)
+			}
 			w.recordInodeFlushCommitLocked(resolved)
 			w.mu.Unlock()
 		}
