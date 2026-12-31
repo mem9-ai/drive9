@@ -449,7 +449,11 @@ func TestPublishedFSBindingCommands(t *testing.T) {
 	for _, op := range []string{"bind", "binding", "unbind"} {
 		t.Run(op, func(t *testing.T) {
 			_, stderr, codes := captureDispatchOutput(t, "mount", []string{op, "--help"})
-			if len(codes) != 0 || !strings.Contains(stderr, "usage: drive9 mount "+op+" --mount") {
+			if op == "binding" {
+				if len(codes) == 0 || strings.Contains(stderr, "usage: drive9 mount binding") {
+					t.Errorf("retired mount binding still accepted: %q", stderr)
+				}
+			} else if len(codes) != 0 || !strings.Contains(stderr, "usage: drive9 mount "+op+" --mount") {
 				t.Errorf("mount %s help: exits %v, stderr %q", op, codes, stderr)
 			}
 			_, stderr, codes = captureDispatchOutput(t, "fs", []string{op, "--help"})

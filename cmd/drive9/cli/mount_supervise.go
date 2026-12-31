@@ -188,11 +188,29 @@ func runMountStatus(args []string) error {
 	mp := fs.Arg(0)
 	snap := mountsupervisor.CollectStatus(mp)
 	view, viewErr := readMountStatusView(mp)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	resp, bindingErr := requestFSBindings(ctx, mp, nil)
+	var binding *fsBindingOutput
+	if bindingErr == nil {
+		binding = &fsBindingOutput{}
+		if b := resp.FSBinding; b != nil {
+			binding = &fsBindingOutput{Bound: true, Path: b.Path, FSID: b.FSID, ReadOnly: true}
+		}
+	}
 	if *asJSON {
-		return writeMountStatusJSON(os.Stdout, snap, view, viewErr)
+		return writeMountStatusJSON(os.Stdout, snap, view, viewErr, binding, bindingErr)
 	}
 	if err := writeMountStatusView(os.Stdout, view, viewErr); err != nil {
 		return err
+	}
+	switch {
+	case bindingErr != nil:
+		fmt.Printf("fs_binding_error: %s\n", bindingErr)
+	case binding.Bound:
+		fmt.Printf("fs_binding: %s at %s (read-only)\n", binding.FSID, binding.Path)
+	default:
+		fmt.Println("fs_binding: not bound")
 	}
 	fmt.Printf("mountpoint: %s\n", snap.MountPoint)
 	fmt.Printf("state: %s\n", snap.State)

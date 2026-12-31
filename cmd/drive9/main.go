@@ -543,12 +543,10 @@ func usage(code int) {
 			"                         drain pending writes for a live FUSE mount\n"+
 			"  mount bind --mount <mountpoint> --fs-id ID --path <path> [--json]\n"+
 			"                         bind one read-only Published FS into a main FUSE mount\n"+
-			"  mount binding --mount <mountpoint> [--json]\n"+
-			"                         show the Published FS bound to a main FUSE mount\n"+
 			"  mount unbind --mount <mountpoint> --path <path> [--expected-fs-id ID] [--json]\n"+
 			"                         remove a Published FS binding from a main FUSE mount\n"+
 			"  mount status [--json] <mountpoint>\n"+
-			"                         show supervised mount health/status\n"+
+			"                         show mount health, view and Published FS binding\n"+
 			"  mount health <mountpoint>\n"+
 			"                         exit 0 if mount healthy, else 1\n"+
 			"  mount ensure [--reset] [--restart] <mountpoint>\n"+

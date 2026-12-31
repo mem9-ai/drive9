@@ -26,10 +26,10 @@ type fsBindingExitError struct {
 func (e *fsBindingExitError) Error() string { return e.message }
 func (e *fsBindingExitError) ExitCode() int { return e.code }
 
-// FSBinding implements `drive9 mount bind|binding|unbind` against a live Main
+// FSBinding implements `drive9 mount bind|unbind` against a live Main
 // v2 FUSE mount's local control socket.
 func FSBinding(op string, args []string) error {
-	if op != "bind" && op != "binding" && op != "unbind" {
+	if op != "bind" && op != "unbind" {
 		return fmt.Errorf("unknown mount binding command %q", op)
 	}
 	flags := flag.NewFlagSet("mount "+op, flag.ContinueOnError)
@@ -57,35 +57,15 @@ func FSBinding(op string, args []string) error {
 		return errors.New(usage)
 	}
 
-	canonicalPath := ""
-	if op != "binding" {
-		var err error
-		canonicalPath, err = mountstate.ValidateFSBindingPath(path)
-		if err != nil || canonicalPath != path {
-			if err != nil {
-				return fmt.Errorf("--path: %w", err)
-			}
-			return fmt.Errorf("--path: invalid non-canonical path %q", path)
-		}
+	canonicalPath, err := mountstate.ValidateFSBindingPath(path)
+	if err != nil {
+		return fmt.Errorf("--path: %w", err)
+	}
+	if canonicalPath != path {
+		return fmt.Errorf("--path: invalid non-canonical path %q", path)
 	}
 
 	switch op {
-	case "binding":
-		resp, err := requestFSBindings(points[0], nil)
-		if err != nil {
-			return err
-		}
-		if resp.FSBinding == nil {
-			if *asJSON {
-				return json.NewEncoder(os.Stdout).Encode(fsBindingOutput{Bound: false})
-			}
-			_, err = fmt.Fprintln(os.Stdout, "not bound")
-			return err
-		}
-		return printFSBinding(*asJSON, fsBindingOutput{
-			Bound: true, Path: resp.FSBinding.Path, FSID: resp.FSBinding.FSID, ReadOnly: true,
-		})
-
 	case "bind":
 		if fsID == "" {
 			return errors.New("--fs-id is required")
@@ -93,7 +73,7 @@ func FSBinding(op string, args []string) error {
 		if err := mountstate.ValidatePublishedFSID(fsID); err != nil {
 			return fmt.Errorf("--fs-id: %w", err)
 		}
-		resp, err := requestFSBindings(points[0], &mountcontrol.FSBindingUpdate{Path: canonicalPath, FSID: fsID})
+		resp, err := requestFSBindings(context.Background(), points[0], &mountcontrol.FSBindingUpdate{Path: canonicalPath, FSID: fsID})
 		if err != nil {
 			return err
 		}
@@ -103,7 +83,7 @@ func FSBinding(op string, args []string) error {
 
 	case "unbind":
 		if !flagProvided(flags, "expected-fs-id") {
-			resp, err := requestFSBindings(points[0], nil)
+			resp, err := requestFSBindings(context.Background(), points[0], nil)
 			if err != nil {
 				return err
 			}
@@ -118,7 +98,7 @@ func FSBinding(op string, args []string) error {
 		if err := mountstate.ValidatePublishedFSID(expectedFSID); err != nil {
 			return fmt.Errorf("--expected-fs-id: %w", err)
 		}
-		if _, err := requestFSBindings(points[0], &mountcontrol.FSBindingUpdate{Path: canonicalPath, ExpectedFSID: expectedFSID}); err != nil {
+		if _, err := requestFSBindings(context.Background(), points[0], &mountcontrol.FSBindingUpdate{Path: canonicalPath, ExpectedFSID: expectedFSID}); err != nil {
 			return err
 		}
 		if *asJSON {
@@ -149,21 +129,19 @@ func fsBindingUsage(op string) string {
 	switch op {
 	case "bind":
 		return "usage: drive9 mount bind --mount <mountpoint> --fs-id ID --path <path> [--json]"
-	case "binding":
-		return "usage: drive9 mount binding --mount <mountpoint> [--json]"
 	case "unbind":
 		return "usage: drive9 mount unbind --mount <mountpoint> --path <path> [--expected-fs-id ID] [--json]"
 	default:
-		return "usage: drive9 mount <bind|binding|unbind>"
+		return "usage: drive9 mount <bind|unbind>"
 	}
 }
 
-func requestFSBindings(point string, update *mountcontrol.FSBindingUpdate) (*mountcontrol.StatusResponse, error) {
+func requestFSBindings(ctx context.Context, point string, update *mountcontrol.FSBindingUpdate) (*mountcontrol.StatusResponse, error) {
 	point, socket, err := resolveMountControlSocket(point)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := mountcontrol.RequestFSBindings(context.Background(), socket, point, update)
+	resp, err := mountcontrol.RequestFSBindings(ctx, socket, point, update)
 	if err != nil {
 		var bindingErr *mountcontrol.FSBindingError
 		if errors.As(err, &bindingErr) {

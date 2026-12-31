@@ -787,7 +787,6 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 				}},
 				{Title: "Published FS", Flags: []visualHelpFlag{
 					{Name: "bind --mount <mountpoint> --fs-id ID --path <path> [--json]", Desc: "bind one read-only Published FS into a main FUSE mount"},
-					{Name: "binding --mount <mountpoint> [--json]", Desc: "show the Published FS bound to a main FUSE mount"},
 					{Name: "unbind --mount <mountpoint> --path <path> [--expected-fs-id ID] [--json]", Desc: "remove a Published FS binding from a main FUSE mount"},
 				}},
 				{Title: "Supervision", Flags: []visualHelpFlag{
@@ -893,7 +892,7 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 		{
 			Name:    "mount status",
 			Args:    "[--json] <mountpoint>",
-			Summary: "show supervised mount health and process state",
+			Summary: "show mount health, process state, view and Published FS binding",
 			Flags: []visualHelpFlag{
 				{Name: "--json", Desc: "emit machine-readable status JSON"},
 			},

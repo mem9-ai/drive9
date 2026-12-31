@@ -62,8 +62,23 @@ they can bind the read-only filesystem and list its contents.
 
 ```bash
 drive9 mount bind --mount /mnt/drive9 --fs-id fs_001 --path /tools
+drive9 mount status --json /mnt/drive9
 ls /mnt/drive9/tools
+drive9 mount unbind --mount /mnt/drive9 --path /tools --expected-fs-id fs_001
 ```
+
+Use `drive9 mount status /mnt/drive9` for human-readable output. In JSON,
+`view.binding` describes the Main or Layer view. Check the separate top-level
+fields for the Published FS before acting on the result.
+
+| Query result | JSON fields |
+| --- | --- |
+| Bound | `"fs_binding": {"bound": true, "path": "/tools", "fs_id": "fs_001", "read_only": true}` |
+| Unbound | `"fs_binding": {"bound": false}` |
+| Query failed or unsupported | `fs_binding_error` contains the diagnostic and `fs_binding` is absent |
+
+A missing `fs_binding` means the binding is unknown. The JSON command can
+succeed even when the binding query fails. Mount health is reported separately.
 
 Consumers pay for their reads. Region visibility grants no cross-region access,
 cross-organization clone permission or write access.
