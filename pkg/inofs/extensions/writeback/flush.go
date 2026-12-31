@@ -580,10 +580,10 @@ func (w *FS) commitTempBatch(
 		batchCtx = inofs.WithLookupPin(ctx, batchReceipt)
 		defer batchReceipt.ReleaseAll(w.pinner)
 	}
-	var startMutGen uint64
+	var startMutGen, startTruncGen uint64
 	if w.openAttrCacheEnabled() {
 		w.mu.Lock()
-		startMutGen = w.openAttrMutGen
+		startMutGen, startTruncGen = w.openAttrMutGen, w.exclusiveTruncGen
 		w.mu.Unlock()
 	}
 	results, rpcErr := inofs.ForwardBatchCreate(batchCtx, w.Inner, items)
@@ -679,7 +679,7 @@ func (w *FS) commitTempBatch(
 			delete(w.inodes, tn.tempIno)
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
-				w.updateBufCommittedAttrLocked(buf, attr)
+				w.updateBufCommittedAttrLocked(realIno, buf, attr, startTruncGen)
 				if prep.tookInline || buf.stageOpID == "" {
 					buf.stageOpID = newStageOpID()
 				}
@@ -957,7 +957,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	buf.inFlightTruncateFloor = truncateFloor
 	buf.inFlightHasPendingSize = hasPendingSize
 	buf.inFlightPendingSize = pendingSize
-	startMutGen := w.openAttrGenLocked()
+	startMutGen, startTruncGen := w.openAttrGenLocked(), w.exclusiveTruncGenLocked()
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -1114,7 +1114,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 		buf.intervalGen++
 		if hasCommittedAttr {
-			w.updateBufCommittedAttrLocked(buf, committedAttr)
+			w.updateBufCommittedAttrLocked(realIno, buf, committedAttr, startTruncGen)
 		}
 		if committedAttr.Revision > 0 {
 			buf.stageOpID = newStageOpID()
@@ -1173,7 +1173,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 	} else {
 		if hasCommittedAttr {
-			w.updateBufCommittedAttrLocked(buf, committedAttr)
+			w.updateBufCommittedAttrLocked(realIno, buf, committedAttr, startTruncGen)
 		}
 		buf.stageOpID = newStageOpID()
 		if buf.stagedOnDisk {

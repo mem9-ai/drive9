@@ -359,6 +359,9 @@ type FS struct {
 	openAttr               map[uint64]inofs.Attr // committed base, keyed by real inode
 	openAttrMutGen         uint64
 	inFlightOpenAttrMut    int
+	exclusiveTruncGen      uint64            // completed exclusive direct truncates (no in-flight wildcard)
+	exclusiveTruncFloor    uint64            // global floor for ambiguous failed Create(O_TRUNC) / map cap
+	exclusiveTruncIno      map[uint64]uint64 // per-inode completed truncate gen
 	tempToReal             map[uint64]uint64
 	realToTemp             map[uint64]uint64
 	openCounts             map[uint64]int
@@ -715,6 +718,55 @@ func (w *FS) openAttrGenLocked() uint64 {
 	return w.openAttrMutGen
 }
 
+func (w *FS) exclusiveTruncGenLocked() uint64 {
+	if !w.openAttrCacheEnabled() {
+		return 0
+	}
+	return w.exclusiveTruncGen
+}
+
+// recordExclusiveTruncLocked records a completed direct truncate on exclusive
+// mounts without using any in-flight wildcard lane: normal in-flight
+// Create(O_TRUNC) on another inode never perturbs unrelated files, while
+// per-inode completed truncates (Open/Create O_TRUNC) and ambiguous failed
+// Create(O_TRUNC) errors still prevent delayed pre-truncate flush/BatchCreate
+// replies from installing a stale base revision.
+func (w *FS) recordExclusiveTruncLocked(ino uint64) {
+	if !w.openAttrCacheEnabled() {
+		return
+	}
+	w.exclusiveTruncGen++
+	if ino == 0 {
+		clear(w.exclusiveTruncIno)
+		w.exclusiveTruncFloor = w.exclusiveTruncGen
+		return
+	}
+	if w.exclusiveTruncIno == nil {
+		w.exclusiveTruncIno = make(map[uint64]uint64)
+	}
+	if _, exists := w.exclusiveTruncIno[ino]; !exists && len(w.exclusiveTruncIno) >= maxTrackedFlushGens {
+		clear(w.exclusiveTruncIno)
+		w.exclusiveTruncFloor = w.exclusiveTruncGen
+	}
+	w.exclusiveTruncIno[ino] = w.exclusiveTruncGen
+}
+
+func (w *FS) exclusiveTruncChangedSinceLocked(ino, since uint64) bool {
+	if !w.openAttrCacheEnabled() {
+		return false
+	}
+	return w.exclusiveTruncFloor > since || w.exclusiveTruncIno[ino] > since
+}
+
+func isNonMutatingCreateErr(err error) bool {
+	return errors.Is(err, inofs.ErrExist) ||
+		errors.Is(err, inofs.ErrIsDir) ||
+		errors.Is(err, inofs.ErrNotDir) ||
+		errors.Is(err, inofs.ErrNotFound) ||
+		errors.Is(err, inofs.ErrPermission) ||
+		errors.Is(err, inofs.ErrInvalid)
+}
+
 func (w *FS) setOpenAttrIfFreshLocked(ino uint64, attr inofs.Attr, startMutGen uint64) {
 	if !w.openAttrCacheEnabled() || w.inFlightOpenAttrMut != 0 || w.openAttrMutGen != startMutGen {
 		return
@@ -1030,12 +1082,26 @@ func updateBufBaseRevisionLocked(buf *inodeBuf, attr inofs.Attr) {
 	buf.baseRevErr = nil
 }
 
-func (w *FS) updateBufCommittedAttrLocked(buf *inodeBuf, attr inofs.Attr) {
-	// On exclusive mounts, server revisions for an inode are strictly
-	// monotonic; never let a delayed older flush reply roll back a newer
-	// base revision already installed by a direct truncate.
-	if w.openAttrCacheEnabled() && buf.hasBaseRevision && attr.Revision > 0 && attr.Revision < buf.baseRevision {
-		return
+func (w *FS) updateBufCommittedAttrLocked(ino uint64, buf *inodeBuf, attr inofs.Attr, startTruncGen uint64) {
+	if w.openAttrCacheEnabled() {
+		// On exclusive mounts, server revisions for an inode are strictly
+		// monotonic; never let a delayed older flush reply roll back a newer
+		// base revision already installed by a direct truncate.
+		if buf.hasBaseRevision && attr.Revision > 0 && attr.Revision < buf.baseRevision {
+			return
+		}
+		// If a direct truncate on this inode (or an ambiguous failed
+		// Create(O_TRUNC)) completed after this flush/BatchCreate started and
+		// no newer revision was already installed in buf (e.g. BatchCreate
+		// before remap or lost Create(O_TRUNC) reply), discard the stale base
+		// so the next write or WAL stage refreshes it cleanly.
+		if w.exclusiveTruncChangedSinceLocked(ino, startTruncGen) {
+			buf.baseRevision, buf.hasBaseRevision = 0, false
+			buf.baseSize, buf.hasBaseSize = 0, false
+			buf.baseRevErr = nil
+			buf.stagedDirtyGen = 0
+			return
+		}
 	}
 	if attr.Size >= 0 {
 		buf.baseSize = attr.Size
@@ -2291,6 +2357,9 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 			if err != nil {
 				if truncFence {
 					w.mu.Lock()
+					if !isNonMutatingCreateErr(err) {
+						w.recordExclusiveTruncLocked(0)
+					}
 					w.recordInodeFlushCommitLocked(0)
 					w.mu.Unlock()
 				}
@@ -2301,8 +2370,9 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 				w.mu.Lock()
 				if w.openAttrCacheEnabled() {
 					if buf := w.inodes[base.Ino]; buf != nil {
-						w.updateBufCommittedAttrLocked(buf, base)
+						w.updateBufCommittedAttrLocked(base.Ino, buf, base, w.exclusiveTruncGen)
 					}
+					w.recordExclusiveTruncLocked(base.Ino)
 				}
 				w.recordInodeFlushCommitLocked(attr.Ino)
 				attr = w.overlayAttrLocked(attr, innerReceipt, outerReceipt)
@@ -2482,6 +2552,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		if trunc {
 			w.endOpenAttrMut(resolved)
 			w.mu.Lock()
+			w.recordExclusiveTruncLocked(resolved)
 			w.recordInodeFlushCommitLocked(resolved)
 			w.mu.Unlock()
 		}
@@ -2514,6 +2585,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			buf.streamReady = false
 			w.syncBufAccountingLocked(buf)
 		}
+		w.recordExclusiveTruncLocked(resolved)
 		w.recordInodeFlushCommitLocked(resolved)
 		w.mu.Unlock()
 		w.endOpenAttrMut(resolved)
@@ -3569,7 +3641,7 @@ func (w *FS) persistStageForInodeCtx(ctx context.Context, ino uint64, syncNow bo
 		}
 		w.mu.Unlock()
 
-		done, waitCh, err := w.persistStageLockedBuf(resolver, ino, buf, syncNow, !waitedInFlightCreate)
+		done, waitCh, err := w.persistStageLockedBuf(ctx, resolver, ino, buf, syncNow, !waitedInFlightCreate)
 		if waitCh != nil {
 			if err := waitCreate(waitCh); err != nil {
 				return err
@@ -3583,6 +3655,7 @@ func (w *FS) persistStageForInodeCtx(ctx context.Context, ino uint64, syncNow bo
 }
 
 func (w *FS) persistStageLockedBuf(
+	ctx context.Context,
 	resolver inofs.NodeIDResolver,
 	ino uint64,
 	buf *inodeBuf,
@@ -3591,10 +3664,11 @@ func (w *FS) persistStageLockedBuf(
 ) (bool, <-chan struct{}, error) {
 	buf.stageMu.Lock()
 	defer buf.stageMu.Unlock()
-	return w.persistStageWithStageMuLocked(resolver, ino, buf, syncNow, waitInFlightCreate, false)
+	return w.persistStageWithStageMuLocked(ctx, resolver, ino, buf, syncNow, waitInFlightCreate, false)
 }
 
 func (w *FS) persistStageWithStageMuLocked(
+	ctx context.Context,
 	resolver inofs.NodeIDResolver,
 	ino uint64,
 	buf *inodeBuf,
@@ -3658,6 +3732,27 @@ func (w *FS) persistStageWithStageMuLocked(
 			w.mu.Lock()
 			if buf.stageFile == existingFile {
 				_ = w.clearBufStageLocked(resolved, buf)
+			}
+			w.mu.Unlock()
+			continue
+		}
+		if w.openAttrCacheEnabled() && !isTemp && !buf.hasBaseRevision && buf.baseRevErr == nil {
+			// A completed truncate (e.g. Open(O_TRUNC) before BatchCreate remap or
+			// ambiguous failed Create(O_TRUNC)) discarded a stale base with no
+			// intervening WriteAt; fetch the post-truncate revision directly.
+			startTruncGen, preFlushGen := w.exclusiveTruncGen, w.flushCommitGen
+			w.mu.Unlock()
+			attr, err := w.Inner.GetAttr(inofs.WithBypassCache(ctx), resolved)
+			if err != nil {
+				return true, nil, err
+			}
+			if attr.Revision <= 0 {
+				return true, nil, inofs.ErrStale
+			}
+			w.mu.Lock()
+			if w.inodes[resolved] == buf && !w.exclusiveTruncChangedSinceLocked(resolved, startTruncGen) &&
+				!w.inodeFlushedSinceLocked(resolved, preFlushGen) {
+				setBufBaseRevisionLocked(buf, attr.Revision, attr.Size, true)
 			}
 			w.mu.Unlock()
 			continue
