@@ -893,11 +893,11 @@ func (u *WriteBackUploader) overwriteModeResource(meta *staging.WriteBackMeta) s
 	if meta.Kind != staging.PendingOverwrite {
 		return ""
 	}
-	if meta.HasMode && meta.BaseResourceID() != "" {
-		return meta.BaseResourceID()
+	if meta.HasMode && meta.BaseResourceID != "" {
+		return meta.BaseResourceID
 	}
 	if cur, ok := u.cache.GetMeta(meta.Path); ok && cur.PutGen() == meta.PutGen() && (meta.HasMode || cur.HasMode) {
-		return cmp.Or(meta.BaseResourceID(), cur.BaseResourceID())
+		return cmp.Or(meta.BaseResourceID, cur.BaseResourceID)
 	}
 	return ""
 }

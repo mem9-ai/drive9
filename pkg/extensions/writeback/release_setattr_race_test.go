@@ -436,12 +436,19 @@ func TestFchmodDuringStaging(t *testing.T) {
 	}
 }
 
-func newChmodStageStack(t *testing.T, b http.Handler, track pendingGenSource) (*fs.Chain, *Writeback, func()) {
+func newChmodStageStack(t *testing.T, b http.Handler, track pendingGenSource, dir string) (*fs.Chain, *Writeback, func()) {
 	t.Helper()
 	opts := Options{Policy: PolicyWriteBack, SyncMode: "interactive"}
 	if track == pendingGenCache {
-		opts.WriteCacheDir = t.TempDir()
+		opts.WriteCacheDir = dir
 		opts.UploadConcurrency = 1
+	} else {
+		st, err := staging.NewStaging(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(st.Close)
+		opts.Staging = st
 	}
 	ch, wb := newUploadStack(t, b, opts)
 	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
@@ -455,6 +462,135 @@ func newChmodStageStack(t *testing.T, b http.Handler, track pendingGenSource) (*
 		return wb.pathLocks.lock(path)
 	}
 	return ch, wb, resume
+}
+
+func TestChmodOverwriteRecoveryRejectsReplacement(t *testing.T) {
+	const path = "/chmod-restart"
+	for _, tc := range []struct {
+		name       string
+		track      pendingGenSource
+		updateMode bool
+		fsync      bool
+	}{
+		{name: "queue/flush", track: pendingGenQueue},
+		{name: "queue/fsync", track: pendingGenQueue, fsync: true},
+		{name: "queue/update-mode", track: pendingGenQueue, updateMode: true},
+		{name: "cache/flush", track: pendingGenCache},
+		{name: "cache/update-mode", track: pendingGenCache, updateMode: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			backend := testbackend.NewBackend()
+			backend.Seed(path, []byte("old"))
+			oldID := backend.ObjectID(path)
+
+			// Subtest cleanup stops the workers and closes the ledger before
+			// restart. Cancel only the in-memory work, leaving the WAL intact.
+			if !t.Run("stage", func(t *testing.T) {
+				ch, wb, _ := newChmodStageStack(t, backend, tc.track, dir)
+				t.Cleanup(func() {
+					for _, cancel := range wb.queue.cancelPathEntries(path) {
+						cancel()
+					}
+				})
+				ctx := t.Context()
+				h := openExisting(t, ch, path)
+				// Discard the descriptor without submitting a cache upload on Release.
+				defer fs.ReleaseRejectedOpen(ctx, h)
+				if err := h.Write(ctx, 0, []byte("mine")); err != nil {
+					t.Fatal(err)
+				}
+				if !tc.updateMode {
+					if _, err := ch.Dispatch(ctx, &fs.Op{
+						Kind: fs.OpSetAttr, Path: path, Handle: h, Size: -1, Mode: 0o600, HasMode: true,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				stage := h.Flush
+				if tc.fsync {
+					stage = h.Sync
+				}
+				if err := stage(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if tc.updateMode {
+					if m, ok := wb.pendingMeta(path); !ok || m.HasMode {
+						t.Fatalf("expected data-only staging before UpdateMode, got %+v", m)
+					}
+					update := wb.opts.Staging.Pending.UpdateMode
+					if tc.track == pendingGenCache {
+						update = wb.wbCache.UpdateMode
+					}
+					if err := update(path, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}) {
+				return
+			}
+			if reqs := backend.Requests(); reqs["PUT /v1/fs"+path] != 0 || reqs["POST /v2/meta/setattr"] != 0 {
+				t.Fatalf("published before restart: %v", reqs)
+			}
+			backend.Remove(path)
+			backend.Seed(path, []byte("peer"))
+			peerID := backend.ObjectID(path)
+			if oldID == "" || peerID == "" || peerID == oldID {
+				t.Fatalf("expected distinct inodes, got %q and %q", oldID, peerID)
+			}
+
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					if got := r.Header.Get("X-Dat9-Expected-Revision"); got != "1" {
+						t.Errorf("recovered PUT revision = %q, want 1", got)
+					}
+					if got := r.Header.Get("X-Dat9-Expected-Resource"); got != oldID {
+						t.Errorf("recovered PUT resource = %q, want %q", got, oldID)
+					}
+				}
+				backend.ServeHTTP(w, r)
+			})
+			_, wb, resume := newChmodStageStack(t, handler, tc.track, dir)
+			wb.opts.Client.SetSmallFileThresholdForTests(client.DefaultSmallFileThreshold)
+			if tc.track == pendingGenQueue {
+				if err := wb.opts.Staging.Recover(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m, track := wb.pendingMetaTrack(path)
+			if track != tc.track || m == nil || m.Kind != staging.PendingOverwrite || m.BaseRev != 1 ||
+				m.BaseResourceID != oldID || m.ResourceID != "" || !m.HasMode || m.Mode != 0o600 {
+				t.Fatalf("recovered track %d meta = %+v, want overwrite of %q at revision 1 with mode 0600", track, m, oldID)
+			}
+			resume()
+			if tc.track == pendingGenQueue {
+				wb.queue.RecoverPending()
+			} else {
+				wb.uploader.RecoverPending()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if reqs := backend.Requests(); reqs["PUT /v1/fs"+path] != 1 || reqs["POST /v2/meta/setattr"] != 0 {
+				t.Errorf("expected one PUT and no chmod, got %v", reqs)
+			}
+			if n, ok := backend.Node(path); !ok || n.ResourceID != peerID || n.Rev != 1 || string(n.Data) != "peer" || n.Mode != 0o644 {
+				t.Errorf("replacement changed on recovery: %+v", n)
+			}
+			wantKind := staging.PendingOverwrite
+			if tc.track == pendingGenQueue {
+				wantKind = staging.PendingConflict
+				if err := wb.queue.PathTerminalFailure(path); !errors.Is(err, client.ErrResourceMismatch) {
+					t.Errorf("terminal failure = %v, want resource mismatch", err)
+				}
+			}
+			if m, ok := wb.pendingMeta(path); !ok || m.Kind != wantKind || m.BaseResourceID != oldID || m.ResourceID != "" {
+				t.Errorf("lost or retargeted recovered overwrite: %+v", m)
+			}
+		})
+	}
 }
 
 func TestCloseSyncChmodOverwriteReplacement(t *testing.T) {
@@ -555,7 +691,7 @@ func TestExistingFileSiblingChmod(t *testing.T) {
 					backend.ServeHTTP(w, r)
 				})
 			}
-			ch, wb, resume := newChmodStageStack(t, handler, tc.track)
+			ch, wb, resume := newChmodStageStack(t, handler, tc.track, t.TempDir())
 			updateMode = wb.opts.Staging.Pending.UpdateMode
 			if tc.track == pendingGenCache {
 				updateMode = wb.wbCache.UpdateMode
@@ -620,7 +756,7 @@ func TestExistingFileSiblingChmod(t *testing.T) {
 					flush(a, 0o600)
 				}
 				m, ok := wb.pendingMeta(path)
-				if !ok || m.BaseRev != 1 || m.BaseResourceID() != oldID || m.ResourceID != "" {
+				if !ok || m.BaseRev != 1 || m.BaseResourceID != oldID || m.ResourceID != "" {
 					t.Fatalf("staged overwrite = %+v, want base inode %q at revision 1", m, oldID)
 				}
 				if tc.track == pendingGenQueue {
@@ -694,7 +830,7 @@ func TestExistingFileSiblingChmod(t *testing.T) {
 				}
 				wantID := oldID
 				if tc.order == reopenUnknown {
-					// Recovery has the shadow and base revision, but no live inode ID.
+					// A legacy record has the shadow and base revision but no inode ID.
 					st := wb.opts.Staging
 					if err := st.Shadow.WriteFull(path, []byte("v1"), 1); err != nil {
 						t.Fatal(err)
@@ -897,7 +1033,7 @@ func TestRestagePreservesSiblingChmod(t *testing.T) {
 			defer cancel()
 			const path = "/chmod-restage"
 			b := testbackend.NewBackend()
-			ch, wb, resume := newChmodStageStack(t, b, tc.first)
+			ch, wb, resume := newChmodStageStack(t, b, tc.first, t.TempDir())
 			staged := func(want pendingGenSource) *staging.WriteBackMeta {
 				t.Helper()
 				meta, track := wb.pendingMetaTrack(path)
@@ -1056,6 +1192,15 @@ func TestRestagePreservesSiblingChmod(t *testing.T) {
 			}
 			if tc.setup == beforeAck {
 				acknowledge()
+				reopened, err := staging.NewWriteBackCache(wb.opts.WriteCacheDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				n, _ := b.Node(path)
+				if m, ok := reopened.GetMeta(path); !ok || m.Kind != staging.PendingOverwrite || m.BaseRev != n.Rev ||
+					m.BaseResourceID == "" || m.BaseResourceID != n.ResourceID || m.ResourceID != "" {
+					t.Errorf("restaged create did not persist the acknowledged inode and revision: %+v, remote %+v", m, n)
+				}
 			}
 			second := staged(tc.second)
 			if tc.first == tc.second && second.ImageGen() == first.ImageGen() {

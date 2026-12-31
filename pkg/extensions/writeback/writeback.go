@@ -6751,8 +6751,7 @@ func (h *bufferingHandle) syncOwnState(ctx context.Context) error {
 	// every fsync behind unrelated uploads). Without a ledger nothing is
 	// locally durable, so strict applies.
 	if h.w.interactive && h.w.opts.Policy == PolicyWriteBack && h.w.queue != nil && h.w.opts.Staging != nil {
-		// v1 interactive fsync: the staging is unconditionally durable and
-		// a JournalFsync frame fences the async commit's marker ordering.
+		// Interactive fsync makes the full pending record durable before enqueue.
 		if err := h.stageAndEnqueueOpt(ctx, true, true, false); err != nil {
 			return err
 		}
@@ -7863,26 +7862,8 @@ func (w *Writeback) acknowledgeUploadedCreateWithResource(path string, rev int64
 		h.mu.Unlock()
 	}
 	if w.wbCache != nil {
-		if err := w.wbCache.RebasePendingNew(path, rev); err != nil {
+		if err := w.wbCache.RebasePendingNew(path, rev, resourceID, cacheGeneration); err != nil {
 			safeLogPrintf("writeback: rebase pending create %s on revision %d: %v", path, rev, err)
-		}
-		if meta, ok := w.wbCache.GetMeta(path); ok && meta != nil {
-			// A create restaged before acknowledgement is now an overwrite.
-			if resourceID != "" && meta.Kind != staging.PendingNew && meta.InodeID() == "" {
-				w.wbCache.SetBaseResourceID(path, meta.ImageGen(), resourceID)
-			}
-			if cacheGeneration != 0 && rev > 0 {
-				lineage := meta.CacheLineageGen
-				if lineage == 0 {
-					lineage = meta.Generation
-				}
-				if lineage == cacheGeneration || cacheGenInList(meta.CacheAncestorGens, cacheGeneration) {
-					// The uploaded entry (deferred-mode window) or a newer
-					// staged descendant still present on disk derives from
-					// the revision this upload just published.
-					_ = w.wbCache.RebaseBaseRevIfGeneration(path, meta.Generation, rev)
-				}
-			}
 		}
 	}
 }
@@ -11267,7 +11248,7 @@ func (w *Writeback) registerExistingOpenHandle(h *bufferingHandle, writable bool
 			(curMeta.BaseRev == 0 || h.baseRev <= curMeta.BaseRev) {
 			if curMeta.BaseRev == 0 || w.uploader == nil || w.uploader.QueuedOrActive(h.path) {
 				h.bindPendingImage(curMeta, pendingGenCache)
-				if h.resourceID != "" && cacheID != h.resourceID {
+				if cacheID == "" {
 					// Recovery can preserve content lineage without proving
 					// that a descriptor chmod belongs to this image.
 					h.modeImage, h.modeAppliedImage = stagedImageID{}, stagedImageID{}
@@ -12582,9 +12563,7 @@ func (h *bufferingHandle) stageAndEnqueue(ctx context.Context) error {
 
 // stageAndEnqueueOpt is stageAndEnqueue with explicit durability controls:
 // durable forces the shadow fsync even under lazy staging, and journalFsync
-// appends a JournalFsync frame after staging so the async commit's
-// JournalCommit marker lands at a higher Seq — replay then cannot
-// resurrect a path the commit settled (v1 interactive fsync ordering).
+// syncs the pending WAL frame before the async commit can be dispatched.
 func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journalFsync, retainBuffer bool) error {
 	h.mu.Lock()
 	closed := h.closed
@@ -12728,6 +12707,7 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		if isNew {
 			kind = staging.PendingNew
 			baseRev = 0
+			resourceID = ""
 		}
 		var image []byte
 		var stageErr error
@@ -12771,19 +12751,14 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		if image != nil && w.pendingSeeder != nil {
 			w.pendingSeeder(stagePath, image)
 		}
-		var pendingGen uint64
-		var err error
-		if spill {
-			pendingGen, err = st.Pending.PutShadowSpillWithModeAndLineage(stagePath, size, kind, baseRev, snap.mode, snap.hasMode, snapshotID, parentSnapshotID, true)
-		} else {
-			pendingGen, err = st.Pending.PutWithBaseRevAndModeAndLineage(stagePath, int64(len(image)), kind, baseRev, snap.mode, snap.hasMode, snapshotID, parentSnapshotID, true)
-		}
+		pendingGen, err := st.Pending.PutLiveSnapshot(staging.WriteBackMeta{
+			Path: stagePath, Size: size, Kind: kind, ShadowSpill: spill,
+			BaseRev: baseRev, BaseResourceID: resourceID, Mode: snap.mode, HasMode: snap.hasMode,
+			SnapshotID: snapshotID, ParentSnapshotID: parentSnapshotID,
+		})
 		if err != nil {
 			unlock()
 			return err
-		}
-		if !isNew && resourceID != "" {
-			st.Pending.SetBaseResourceID(stagePath, pendingGen, resourceID)
 		}
 		id := stagedImageID{pendingGenQueue, pendingGen}
 		if err := h.bindStagedImage(stagePath, id, snap, siblings); err != nil {
@@ -12791,16 +12766,9 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 			return err
 		}
 		if journalFsync && st.Journal != nil {
-			// The frame is the durability barrier fsync(2) promises: it orders
-			// this path's pending frame below the commit marker recovery will see.
-			// Its failure (WAL full, EIO) must fail the barrier instead of
-			// reporting a durable close that never happened.
-			if err := st.Journal.AppendSync(staging.JournalEntry{
-				Op:      staging.JournalFsync,
-				Path:    stagePath,
-				Length:  size,
-				BaseRev: baseRev,
-			}); err != nil {
+			// A later revision-only JournalFsync would supersede the full
+			// pending record on replay, losing the inode and mode.
+			if err := st.Journal.FsyncShared(); err != nil {
 				unlock()
 				// The mode stays armed (it is consumed after Enqueue), so the retry
 				// this error provokes restages with the chmod still attached.
@@ -13512,21 +13480,15 @@ const (
 // durability: the v1 ladder uses the three-barrier stage put (both file
 // contents + one directory sync); full durability keeps the four-barrier
 // put for the boundaries where the pair is the only authority.
-func (w *Writeback) putWriteCacheSnapshot(path string, image []byte, kind staging.PendingKind, baseRev int64, mode uint32, hasMode bool, cacheLineage uint64, cacheAncestors []uint64, dur stageDurability) (uint64, error) {
-	size := int64(len(image))
+func (w *Writeback) putWriteCacheSnapshot(meta staging.WriteBackMeta, image []byte, dur stageDurability) (uint64, error) {
+	syncMode := staging.CacheSyncFull
 	if dur == stageV1Ladder {
+		syncMode = staging.CacheSyncDirOnce
 		if w.lazy {
-			gen, _, err := w.wbCache.PutWithBaseRevAndModeAndLineageTimingsNoSyncCacheLineage(path, image, size, kind, baseRev, mode, hasMode, "", "", false, cacheLineage, cacheAncestors)
-			return gen, err
+			syncMode = staging.CacheSyncNone
 		}
-		gen, _, err := w.wbCache.PutWithBaseRevAndModeAndLineageTimingsDirSyncCacheLineage(path, image, size, kind, baseRev, mode, hasMode, "", "", false, cacheLineage, cacheAncestors)
-		return gen, err
 	}
-	// The full-sync lineage put is the plain put's durability with the
-	// generation returned (same wbSyncFull path; the supersession mark and
-	// snapshot bookkeeping need the generation).
-	gen, _, err := w.wbCache.PutWithBaseRevAndModeAndLineageTimingsCacheLineage(path, image, size, kind, baseRev, mode, hasMode, "", "", false, cacheLineage, cacheAncestors)
-	return gen, err
+	return w.wbCache.PutSnapshot(meta, image, syncMode)
 }
 
 func (h *bufferingHandle) wakeStageNameWaitersLocked() {
@@ -13757,10 +13719,6 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 			}
 		}
 	}
-	kind := staging.PendingOverwrite
-	if isNew {
-		kind = staging.PendingNew
-	}
 	h.mu.Lock()
 	if h.unlinked || h.closed {
 		h.mu.Unlock()
@@ -13768,6 +13726,11 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	}
 	resourceID := h.resourceID
 	h.mu.Unlock()
+	kind := staging.PendingOverwrite
+	if isNew {
+		kind = staging.PendingNew
+		resourceID = ""
+	}
 	// supersedesGen was read under the image-capture lock above: the staged
 	// image composed over every pending generation this handle's content
 	// actually includes — recorded when the handle staged through the queue
@@ -13779,12 +13742,13 @@ func (h *bufferingHandle) stageToWriteCache(ctx context.Context, dur stageDurabi
 	// remote name itself (a remote key here made every subtree mount's
 	// upload silently no-op — the git-ops clone's config.lock never
 	// landed).
-	wbGen, err := h.w.putWriteCacheSnapshot(path, image, kind, baseRev, snap.mode, snap.hasMode, cacheLineage, cacheAncestors, dur)
+	wbGen, err := h.w.putWriteCacheSnapshot(staging.WriteBackMeta{
+		Path: path, Kind: kind, BaseRev: baseRev, BaseResourceID: resourceID,
+		Mode: snap.mode, HasMode: snap.hasMode,
+		CacheLineageGen: cacheLineage, CacheAncestorGens: cacheAncestors,
+	}, image, dur)
 	if err != nil {
 		return nil, err
-	}
-	if !isNew && resourceID != "" {
-		h.w.wbCache.SetBaseResourceID(path, wbGen, resourceID)
 	}
 	if err := h.bindStagedImage(path, stagedImageID{pendingGenCache, wbGen}, snap, siblings); err != nil {
 		return nil, err

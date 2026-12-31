@@ -1743,7 +1743,7 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 	entry := &CommitEntry{
 		Path:              path,
 		BaseRev:           meta.BaseRev,
-		BaseResourceID:    meta.BaseResourceID(),
+		BaseResourceID:    meta.BaseResourceID,
 		Size:              meta.Size,
 		Kind:              meta.Kind,
 		ShadowSpill:       meta.ShadowSpill,
@@ -2553,7 +2553,7 @@ func (cq *CommitQueue) overwriteModeResource(entry *CommitEntry) string {
 	}
 	if cq.index != nil && entry.putGen() != 0 {
 		if m, ok := cq.index.GetMeta(entry.Path); ok && m.PutGen() == entry.putGen() && (entry.HasMode || m.HasMode) {
-			return cmp.Or(entry.BaseResourceID, m.BaseResourceID())
+			return cmp.Or(entry.BaseResourceID, m.BaseResourceID)
 		}
 	}
 	return ""
@@ -3351,7 +3351,7 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, appl
 			}
 			if ok && meta.HasMode {
 				mode, hasMode = meta.Mode, true
-				baseID = cmp.Or(baseID, meta.BaseResourceID())
+				baseID = cmp.Or(baseID, meta.BaseResourceID)
 			}
 		}
 

@@ -87,7 +87,7 @@ type WriteBackCache struct {
 	// ListPendingPaths avoid local disk I/O and JSON parsing on hot paths.
 	metas      map[string]*WriteBackMeta
 	totalBytes int64
-	// unsynced tracks entries written with wbSyncNone whose .dat/.meta files
+	// unsynced tracks entries written with CacheSyncNone whose .dat/.meta files
 	// have not yet been covered by SyncPending.
 	unsynced map[string]uint64
 	// lostGens mirrors the durable view-loss markers (path -> lost generation),
@@ -155,7 +155,8 @@ type WriteBackMeta struct {
 	PutGeneration    uint64      `json:"put_generation,omitempty"`
 	Kind             PendingKind `json:"kind"`
 	BaseRev          int64       `json:"base_rev,omitempty"`
-	ResourceID       string      `json:"resource_id,omitempty"` // Upload completion identity for PendingChmod.
+	BaseResourceID   string      `json:"base_resource_id,omitempty"` // Inode an overwrite was staged against.
+	ResourceID       string      `json:"resource_id,omitempty"`      // Upload completion identity for PendingChmod.
 	ShadowSpill      bool        `json:"shadow_spill,omitempty"`
 	Mode             uint32      `json:"mode,omitempty"`
 	HasMode          bool        `json:"has_mode,omitempty"`
@@ -222,21 +223,10 @@ type WriteBackMeta struct {
 	// Open descriptors do not survive restart, so the image's original
 	// generation only needs to follow in-memory renames.
 	originalPutGen uint64
-	// Process-local overwrite identity. It cannot prove which inode landed.
-	baseResourceID string
-}
-
-// BaseResourceID identifies the inode an overwrite was staged against.
-// It is never proof of the landed ResourceID for a chmod retry.
-func (m *WriteBackMeta) BaseResourceID() string {
-	if m == nil {
-		return ""
-	}
-	return m.baseResourceID
 }
 
 func (m *WriteBackMeta) overwriteTargetChanged(resourceID string) bool {
-	return m.Kind == PendingOverwrite && m.baseResourceID != "" && m.baseResourceID != resourceID
+	return m.Kind == PendingOverwrite && m.BaseResourceID != "" && m.BaseResourceID != resourceID
 }
 
 // InodeID returns the best known remote resource identity for this staged
@@ -245,7 +235,7 @@ func (m *WriteBackMeta) InodeID() string {
 	if m == nil {
 		return ""
 	}
-	return cmp.Or(m.ResourceID, m.CreatedResourceID, m.baseResourceID)
+	return cmp.Or(m.ResourceID, m.CreatedResourceID, m.BaseResourceID)
 }
 
 // HasCreate reports whether this upload must resume a checkpointed create.
@@ -679,7 +669,7 @@ func (c *WriteBackCache) PutWithBaseRevAndModeTimings(remotePath string, data []
 // used by FileHandle staging. Legacy callers deliberately store empty lineage,
 // which is safe because such metadata cannot authorize a growth rebase.
 func (c *WriteBackCache) PutWithBaseRevAndModeAndLineageTimings(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, liveAncestors ...string) (uint64, WriteBackPutTimings, error) {
-	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, 0, nil, wbSyncFull, liveAncestors)
+	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, "", mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, 0, nil, CacheSyncFull, liveAncestors)
 }
 
 // PutWithBaseRevAndModeAndLineageTimingsNoSync is the non-durable variant of
@@ -689,7 +679,7 @@ func (c *WriteBackCache) PutWithBaseRevAndModeAndLineageTimings(remotePath strin
 // elsewhere — the shadow store + pending index — so at most the snapshot's
 // freshness (not its integrity) is lost on a crash.
 func (c *WriteBackCache) PutWithBaseRevAndModeAndLineageTimingsNoSync(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, liveAncestors ...string) (uint64, WriteBackPutTimings, error) {
-	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, 0, nil, wbSyncNone, liveAncestors)
+	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, "", mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, 0, nil, CacheSyncNone, liveAncestors)
 }
 
 // PutWithBaseRevAndModeAndLineageTimingsDirSync is the v1 close-path stage
@@ -704,28 +694,37 @@ func (c *WriteBackCache) PutWithBaseRevAndModeAndLineageTimingsNoSync(remotePath
 // time (the entry is pruned — lost cleanly, matching v1's crash-before-
 // WAL-fsync window — instead of uploading stale bytes at the new base).
 func (c *WriteBackCache) PutWithBaseRevAndModeAndLineageTimingsDirSync(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, liveAncestors ...string) (uint64, WriteBackPutTimings, error) {
-	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, 0, nil, wbSyncDirOnce, liveAncestors)
+	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, "", mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, 0, nil, CacheSyncDirOnce, liveAncestors)
 }
 
 // PutWithBaseRevAndModeAndLineageTimingsCacheLineage is the full-durability
 // variant that persists the write-back-cache lineage root in the same meta
 // write (no post-put rewrite/fsync).
 func (c *WriteBackCache) PutWithBaseRevAndModeAndLineageTimingsCacheLineage(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, cacheLineage uint64, cacheAncestors []uint64, liveAncestors ...string) (uint64, WriteBackPutTimings, error) {
-	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, cacheLineage, cacheAncestors, wbSyncFull, liveAncestors)
+	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, "", mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, cacheLineage, cacheAncestors, CacheSyncFull, liveAncestors)
 }
 
 // PutWithBaseRevAndModeAndLineageTimingsDirSyncCacheLineage is the
 // three-barrier close variant that persists the cache lineage root in the
 // same meta write.
 func (c *WriteBackCache) PutWithBaseRevAndModeAndLineageTimingsDirSyncCacheLineage(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, cacheLineage uint64, cacheAncestors []uint64, liveAncestors ...string) (uint64, WriteBackPutTimings, error) {
-	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, cacheLineage, cacheAncestors, wbSyncDirOnce, liveAncestors)
+	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, "", mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, cacheLineage, cacheAncestors, CacheSyncDirOnce, liveAncestors)
 }
 
 // PutWithBaseRevAndModeAndLineageTimingsNoSyncCacheLineage stages a .dat/.meta
 // pair via atomic tmp+rename without per-close fsync barriers (--writeback-sync-window
 // lazy staging), marking the entry unsynced for background SyncPending/SyncLoop.
 func (c *WriteBackCache) PutWithBaseRevAndModeAndLineageTimingsNoSyncCacheLineage(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, cacheLineage uint64, cacheAncestors []uint64, liveAncestors ...string) (uint64, WriteBackPutTimings, error) {
-	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, cacheLineage, cacheAncestors, wbSyncNone, liveAncestors)
+	return c.putWithBaseRevAndModeAndLineage(remotePath, data, size, kind, baseRev, "", mode, hasMode, snapshotID, parentSnapshotID, lineageTrusted, cacheLineage, cacheAncestors, CacheSyncNone, liveAncestors)
+}
+
+// PutSnapshot stages the payload, overwrite preconditions and cache lineage
+// together. The cache allocates a fresh generation for the supplied bytes.
+func (c *WriteBackCache) PutSnapshot(meta WriteBackMeta, data []byte, syncMode CacheSyncMode) (uint64, error) {
+	gen, _, err := c.putWithBaseRevAndModeAndLineage(meta.Path, data, int64(len(data)), meta.Kind,
+		meta.BaseRev, meta.BaseResourceID, meta.Mode, meta.HasMode, meta.SnapshotID, meta.ParentSnapshotID,
+		meta.lineageTrusted, meta.CacheLineageGen, meta.CacheAncestorGens, syncMode, meta.liveAncestors)
+	return gen, err
 }
 
 // Get reads the cached data for remotePath. Returns nil, false if not cached.
@@ -786,19 +785,6 @@ func (c *WriteBackCache) GetMeta(remotePath string) (*WriteBackMeta, bool) {
 	c.mu.Unlock()
 	c.ReleasePathLock(remotePath, pl)
 	return &cp, true
-}
-
-// SetBaseResourceID records the overwrite's inode in memory for this image only.
-func (c *WriteBackCache) SetBaseResourceID(remotePath string, imageGen uint64, resourceID string) {
-	pl := c.AcquirePathLock(remotePath)
-	defer c.ReleasePathLock(remotePath, pl)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if meta, ok := c.metas[remotePath]; ok && meta.ImageGen() == imageGen && resourceID != "" {
-		updated := cloneWriteBackMeta(meta)
-		updated.baseResourceID = resourceID
-		c.metas[remotePath] = &updated
-	}
 }
 
 // viewMatchesMeta reports whether a data image is the one its metadata
@@ -1100,37 +1086,39 @@ func (c *WriteBackCache) RebaseBaseRevIfGeneration(remotePath string, generation
 	return true
 }
 
-// RebasePendingNew carries a real create's revision to a newer pending image.
-func (c *WriteBackCache) RebasePendingNew(remotePath string, baseRev int64) error {
-	if baseRev <= 0 {
-		return nil
-	}
+// RebasePendingNew carries a landing's inode and revision to a restaged image
+// in the same metadata write. Only a descendant can advance an existing base.
+func (c *WriteBackCache) RebasePendingNew(remotePath string, baseRev int64, resourceID string, cacheGeneration uint64) error {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 
 	c.mu.Lock()
 	meta, ok := c.metas[remotePath]
-	if !ok || meta.Kind != PendingNew || meta.BaseRev != 0 {
+	if !ok {
+		c.mu.Unlock()
+		return nil
+	}
+	rebase := meta.Kind == PendingNew && meta.BaseRev == 0 && baseRev > 0
+	bind := resourceID != "" && (rebase || meta.Kind != PendingNew && meta.InodeID() == "")
+	advance := cacheGeneration != 0 && baseRev > 0 && baseRev > meta.BaseRev &&
+		(cmp.Or(meta.CacheLineageGen, meta.Generation) == cacheGeneration || slices.Contains(meta.CacheAncestorGens, cacheGeneration))
+	if !rebase && !bind && !advance {
 		c.mu.Unlock()
 		return nil
 	}
 	updated := cloneWriteBackMeta(meta)
-	updated.Kind = PendingOverwrite
-	updated.BaseRev = baseRev
-	updated.Generation = c.nextGen.Add(1)
-	c.mu.Unlock()
-
-	metaBytes, err := json.Marshal(updated)
-	if err != nil {
-		return fmt.Errorf("writeback marshal create acknowledgement: %w", err)
+	if rebase {
+		updated.Kind = PendingOverwrite
+		updated.Generation = c.nextGen.Add(1)
 	}
-	if err := atomicWrite(c.MetaFile(remotePath), metaBytes); err != nil {
-		return fmt.Errorf("writeback persist create acknowledgement: %w", err)
+	if bind {
+		updated.BaseResourceID = resourceID
 	}
-	c.mu.Lock()
-	c.setMetaLocked(remotePath, &updated)
+	if rebase || advance {
+		updated.BaseRev = baseRev
+	}
 	c.mu.Unlock()
-	return nil
+	return c.persistMeta(&updated)
 }
 
 // MarkChmodPending records that data has reached the remote server and only
@@ -1656,14 +1644,14 @@ func (c *WriteBackCache) validateScannedMeta(scannedMetaName string, meta *Write
 	return scannedMetaName == HashPath(meta.Path)+".meta"
 }
 
-// wbSyncMode selects a put's crash cost (see the exported variants).
-type wbSyncMode uint8
+// CacheSyncMode selects a put's crash cost (see the exported variants).
+type CacheSyncMode uint8
 
 const (
-	// wbSyncFull fsyncs each file and the directory rename after each
+	// CacheSyncFull fsyncs each file and the directory rename after each
 	// rename — four barriers. The pair is the only durable authority.
-	wbSyncFull wbSyncMode = iota
-	// wbSyncDirOnce is the v1 close-path stage cost: fsync both files'
+	CacheSyncFull CacheSyncMode = iota
+	// CacheSyncDirOnce is the v1 close-path stage cost: fsync both files'
 	// contents before their renames, then ONE directory fsync publishing
 	// the pair together — three barriers. The two renames are not ordered
 	// against each other before that sync, so a crash in between can mix
@@ -1671,13 +1659,13 @@ const (
 	// such a torn pair at read time and prunes it (a cleanly lost entry,
 	// never stale bytes uploaded at the new base). After the sync the pair
 	// is durable together.
-	wbSyncDirOnce
-	// wbSyncNone writes atomically without fsyncs; the durable authority
+	CacheSyncDirOnce
+	// CacheSyncNone writes atomically without fsyncs; the durable authority
 	// must already exist elsewhere (shadow store + pending index).
-	wbSyncNone
+	CacheSyncNone
 )
 
-func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, cacheLineage uint64, cacheAncestors []uint64, syncMode wbSyncMode, liveAncestors []string) (uint64, WriteBackPutTimings, error) {
+func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data []byte, size int64, kind PendingKind, baseRev int64, baseResourceID string, mode uint32, hasMode bool, snapshotID, parentSnapshotID string, lineageTrusted bool, cacheLineage uint64, cacheAncestors []uint64, syncMode CacheSyncMode, liveAncestors []string) (uint64, WriteBackPutTimings, error) {
 	var t WriteBackPutTimings
 
 	// Phase 1: acquire per-path lock (serializes same-path Put/Remove/etc.)
@@ -1709,10 +1697,10 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 	writeDat := atomicWrite
 	writeMeta := atomicWrite
 	switch syncMode {
-	case wbSyncNone:
+	case CacheSyncNone:
 		writeDat = atomicWriteNoSync
 		writeMeta = atomicWriteNoSync
-	case wbSyncDirOnce:
+	case CacheSyncDirOnce:
 		// Both files' CONTENTS are synced before their renames; the single
 		// trailing directory sync (below) publishes the pair together. A
 		// per-file directory sync here would both cost a third barrier and
@@ -1743,6 +1731,7 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 		PutGeneration:     gen,
 		Kind:              kind,
 		BaseRev:           baseRev,
+		BaseResourceID:    baseResourceID,
 		Mode:              mode & posixPermissionModeMask,
 		HasMode:           hasMode,
 		DataCRC:           crc32.ChecksumIEEE(data),
@@ -1774,7 +1763,7 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 		return 0, t, fmt.Errorf("writeback put meta: %w", err)
 	}
 	t.MetaWrite = time.Since(metaStart)
-	if syncMode == wbSyncDirOnce {
+	if syncMode == CacheSyncDirOnce {
 		// One directory fsync makes both renames durable together — with
 		// the two content syncs above, three barriers total instead of the
 		// durable put's four (v1's close-path stage paid two for its
@@ -1789,7 +1778,7 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 	c.mu.Lock()
 	cp := meta
 	c.setMetaLocked(remotePath, &cp)
-	if syncMode == wbSyncNone {
+	if syncMode == CacheSyncNone {
 		if c.unsynced == nil {
 			c.unsynced = make(map[string]uint64)
 		}
@@ -1836,7 +1825,7 @@ func (c *WriteBackCache) DurableGeneration() uint64 {
 	return c.durableGen.Load()
 }
 
-// SyncPending flushes all wbSyncNone entries currently awaiting disk sync.
+// SyncPending flushes all CacheSyncNone entries currently awaiting disk sync.
 func (c *WriteBackCache) SyncPending() error {
 	if c == nil {
 		return nil

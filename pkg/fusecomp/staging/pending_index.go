@@ -310,6 +310,13 @@ func (idx *PendingIndex) PutShadowSpillWithModeAndLineage(remotePath string, siz
 	return idx.putInternal(WriteBackMeta{Path: remotePath, Size: size, Kind: kind, BaseRev: baseRev, Mode: mode, HasMode: hasMode, SnapshotID: snapshotID, ParentSnapshotID: parentSnapshotID, lineageTrusted: lineageTrusted, liveAncestors: liveAncestors, ShadowSpill: true})
 }
 
+// PutLiveSnapshot publishes a writer's shadow and its overwrite preconditions
+// in one pending record. Only the snapshot lineage is process-local.
+func (idx *PendingIndex) PutLiveSnapshot(meta WriteBackMeta) (uint64, error) {
+	meta.lineageTrusted = true
+	return idx.putInternal(meta)
+}
+
 // GetMeta reads metadata from memory only. O(1), no disk I/O.
 func (idx *PendingIndex) GetMeta(remotePath string) (*WriteBackMeta, bool) {
 	idx.mu.RLock()
@@ -321,19 +328,6 @@ func (idx *PendingIndex) GetMeta(remotePath string) (*WriteBackMeta, bool) {
 	}
 	cp := cloneWriteBackMeta(meta)
 	return &cp, true
-}
-
-// SetBaseResourceID records the overwrite's inode in memory for this image only.
-func (idx *PendingIndex) SetBaseResourceID(remotePath string, imageGen uint64, resourceID string) {
-	pl := idx.acquirePathLock(remotePath)
-	defer idx.releasePathLock(remotePath, pl)
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	if meta, ok := idx.items[remotePath]; ok && meta.ImageGen() == imageGen && resourceID != "" {
-		updated := cloneWriteBackMeta(meta)
-		updated.baseResourceID = resourceID
-		idx.items[remotePath] = &updated
-	}
 }
 
 // HasPending reports whether a pending entry exists for the path. A landed
