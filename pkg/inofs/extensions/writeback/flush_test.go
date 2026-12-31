@@ -2727,26 +2727,32 @@ func TestExclusiveOpenAttrDelayedBatchCreate(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = h.Release(ctx)
-		if _, err := f.WriteAt(ctx, 0, []byte("new")); err != nil {
-			t.Fatal(err)
-		}
 		return results, nil
 	}
 	if err := w.materializeTempIno(ctx, ino, 0); err != nil {
 		t.Fatal(err)
 	}
 	real := w.resolveIno(ino)
-	buf := w.inodes[real]
-	if len(w.openAttr) != 0 || buf == nil || buf.hasBaseRevision || buf.hasBaseSize {
-		t.Fatal("delayed BatchCreate published pre-truncate attributes")
+	if len(w.openAttr) != 0 {
+		t.Fatalf("delayed BatchCreate published pre-truncate attributes into openAttr: %+v", w.openAttr)
+	}
+	remote, err := mem.GetAttr(ctx, real)
+	if err != nil || remote.Size != 0 {
+		t.Fatalf("remote after truncate = (%+v, %v), want size 0", remote, err)
+	}
+	got, err := w.GetAttr(ctx, ino)
+	if err != nil || got.Size != 0 || got.Revision != remote.Revision {
+		t.Fatalf("GetAttr after delayed BatchCreate = (%+v, %v), want %+v", got, err, remote)
+	}
+	if _, err := f.WriteAt(ctx, 0, []byte("new")); err != nil {
+		t.Fatal(err)
 	}
 	if err := f.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
 	meta, _ := readSingleWALMeta(t, w.stage)
-	remote, err := mem.GetAttr(ctx, real)
-	if err != nil || remote.Size != 0 || meta.BaseRevision != remote.Revision {
-		t.Fatalf("batch WAL base = %d, remote = (%+v, %v)", meta.BaseRevision, remote, err)
+	if meta.BaseRevision != remote.Revision {
+		t.Fatalf("batch WAL base = %d, want post-truncate %d", meta.BaseRevision, remote.Revision)
 	}
 }
 
@@ -2788,8 +2794,7 @@ func TestOpenAttrDisabled(t *testing.T) {
 			if err := f.Flush(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if w.openAttr != nil || w.openAttrMutGen != 0 || w.inFlightOpenAttrMut != 0 ||
-				w.exclusiveTruncGen != 0 || w.exclusiveTruncFloor != 0 || len(w.exclusiveTruncIno) != 0 {
+			if w.openAttr != nil || w.openAttrMutGen != 0 || w.inFlightOpenAttrMut != 0 {
 				t.Fatal("disabled mount allocated cache or used mutation fence")
 			}
 			if tc.policy == PolicyWriteSync {
@@ -3259,134 +3264,157 @@ func TestExclusiveInFlightCreateTruncDoesNotBlockUnrelatedInteractiveFsync(t *te
 	}
 }
 
-func TestExclusiveFailedCreateTruncFailsClosed(t *testing.T) {
-	for _, tc := range []struct {
-		name               string
-		flushBeforeErr     bool
-		useStream          bool
-		verifyRestartReply bool
-	}{
-		{name: "error_before_flush", flushBeforeErr: false, useStream: false, verifyRestartReply: true},
-		{name: "flush_before_late_error", flushBeforeErr: true, useStream: false, verifyRestartReply: true},
-		{name: "stream_before_late_error", flushBeforeErr: true, useStream: true, verifyRestartReply: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			hook := newToctouHookFS()
-			w := newOpenAttrTestFS(t, hook, PolicyWriteBack, true)
-			ino, f := createOpenAttrFile(t, w, "file", os.O_SYNC)
-			initialData := []byte("old")
-			if tc.useStream {
-				initialData = bytes.Repeat([]byte("o"), 4096)
-			}
-			if _, err := f.WriteAt(ctx, 0, initialData); err != nil {
-				t.Fatal(err)
-			}
+func TestExclusiveCreateTruncDoesNotRestampPreTruncateStagedBytes(t *testing.T) {
+	ctx := t.Context()
+	hook := newToctouHookFS()
+	w, err := New(hook, Config{
+		Policy: PolicyWriteBack, SyncMode: SyncInteractive, Exclusive: true,
+		CacheDir: t.TempDir(), WriteCacheFreeRatio: -1, StreamingChunkBytes: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Stop(context.Background()) })
 
-			// Simulate an ambiguous Create(O_TRUNC) error after the backend already
-			// truncated the file while a flush reply is in flight.
-			errInjected := errors.New("injected create error")
-			var (
-				createEntered = make(chan struct{})
-				releaseCreate = make(chan struct{})
-				createDone    = make(chan error, 1)
-				ran           bool
-			)
-			if tc.flushBeforeErr {
-				hook.mu.Lock()
-				hook.onAfterCreateErr = func(_ context.Context, _ uint64, name string, _ uint32, _ inofs.Attr) error {
-					if name == "file" {
-						close(createEntered)
-						<-releaseCreate
-						return errInjected
-					}
-					return nil
-				}
-				hook.mu.Unlock()
-			} else {
-				hook.mu.Lock()
-				hook.onAfterCreateErr = func(_ context.Context, _ uint64, _ string, _ uint32, _ inofs.Attr) error {
-					return errInjected
-				}
-				hook.mu.Unlock()
-			}
+	// Create an existing nonempty file on the backend at revision R.
+	ino, f := createOpenAttrFile(t, w, "file", os.O_SYNC)
+	if _, err := f.WriteAt(ctx, 0, []byte("seed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.flushInodeWithTimeout(ctx, ino, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	preTruncRemote, err := hook.mem.GetAttr(ctx, ino)
+	if err != nil || preTruncRemote.Size != 4 || preTruncRemote.Revision <= 0 {
+		t.Fatalf("pre-truncate remote = (%+v, %v)", preTruncRemote, err)
+	}
 
-			hook.onWriteSegments = func(_ context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
-				stale, err := base()
-				if err != nil || ran {
-					return stale, err
-				}
-				ran = true
-				if _, werr := f.WriteAt(ctx, int64(len(initialData)), []byte("tail")); werr != nil {
-					t.Fatal(werr)
-				}
-				if tc.flushBeforeErr {
-					go func() {
-						_, _, cerr := w.Create(ctx, inofs.RootIno, "file", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_SYNC|os.O_TRUNC))
-						createDone <- cerr
-					}()
-					<-createEntered
-				} else {
-					if _, _, cerr := w.Create(ctx, inofs.RootIno, "file", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_SYNC|os.O_TRUNC)); !errors.Is(cerr, errInjected) {
-						t.Fatalf("Create(O_TRUNC) err = %v, want %v", cerr, errInjected)
-					}
-				}
-				return stale, nil
-			}
+	// Buffer and stage pre-truncate bytes locally (not yet uploaded remotely).
+	if _, err := f.WriteAt(ctx, 0, []byte("pre-trunc-bytes")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Fsync(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	buf := w.inodes[ino]
+	if buf == nil || !buf.hasBaseRevision || buf.baseRevision != preTruncRemote.Revision {
+		t.Fatalf("staged buf before truncate = %+v, want baseRev=%d", buf, preTruncRemote.Revision)
+	}
 
-			buf := w.inodes[ino]
-			if tc.useStream {
-				w.streamFlushInode(ctx, ino, buf)
-			} else {
-				if !buf.flushMu.tryLock() {
-					t.Fatal("flush lock busy")
-				}
-				err := func() error {
-					defer buf.flushMu.unlock()
-					return w.flushLockedBuf(ctx, ino, buf)
-				}()
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
+	// A non-deferred Create(O_TRUNC) truncates the same file remotely to R+1, size 0.
+	_, fTrunc, err := w.Create(ctx, inofs.RootIno, "file", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_SYNC|os.O_TRUNC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fTrunc.Release(context.Background()) })
 
-			if tc.flushBeforeErr {
-				close(releaseCreate)
-				if cerr := <-createDone; !errors.Is(cerr, errInjected) {
-					t.Fatalf("late Create(O_TRUNC) err = %v, want %v", cerr, errInjected)
-				}
-			}
+	postTruncRemote, err := hook.mem.GetAttr(ctx, ino)
+	if err != nil || postTruncRemote.Size != 0 || postTruncRemote.Revision <= preTruncRemote.Revision {
+		t.Fatalf("post-truncate remote = (%+v, %v), want size=0 rev>%d", postTruncRemote, err, preTruncRemote.Revision)
+	}
+	if len(w.openAttr) != 0 {
+		t.Fatalf("Create(O_TRUNC) left stale openAttr: %+v", w.openAttr)
+	}
+	if buf.baseRevision != preTruncRemote.Revision {
+		t.Fatalf("Create(O_TRUNC) re-stamped pre-truncate buffer base to %d, want %d", buf.baseRevision, preTruncRemote.Revision)
+	}
 
-			if !ran || len(w.openAttr) != 0 || buf.hasBaseRevision || buf.hasBaseSize {
-				t.Fatalf("failed Create(O_TRUNC) did not fail closed: ran=%v cache=%v hasBase=%v/%v",
-					ran, w.openAttr, buf.hasBaseRevision, buf.hasBaseSize)
-			}
-			// Next WAL stage must refresh the post-truncate revision in one GetAttr and
-			// replay cleanly after restart.
-			remote, err := hook.mem.GetAttr(ctx, ino)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := f.Flush(ctx); err != nil {
-				t.Fatal(err)
-			}
-			meta, _ := readSingleWALMeta(t, w.stage)
-			if meta.BaseRevision != remote.Revision {
-				t.Fatalf("WAL BaseRevision = %d, want post-truncate %d", meta.BaseRevision, remote.Revision)
-			}
-			if tc.verifyRestartReply {
-				restarted, err := New(hook.mem, w.cfg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = restarted.Stop(context.Background()) })
-				if err := restarted.Recover(ctx); err != nil {
-					t.Fatalf("restart Recover after refreshed WAL failed: %v", err)
-				}
-				if restarted.StagedCount() != 0 {
-					t.Fatalf("expected WAL retired after Recover, got %d", restarted.StagedCount())
-				}
-			}
-		})
+	// A subsequent Fsync on the existing handle without any post-truncate write
+	// must NOT re-stamp those old bytes onto R+1.
+	if err := f.Fsync(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := readSingleWALMeta(t, w.stage)
+	if meta.BaseRevision != preTruncRemote.Revision {
+		t.Fatalf("WAL BaseRevision after Create(O_TRUNC)+Fsync = %d, want original %d (must not re-stamp to %d)",
+			meta.BaseRevision, preTruncRemote.Revision, postTruncRemote.Revision)
+	}
+
+	// Crash recovery must detect the revision conflict instead of restoring
+	// pre-truncate bytes over the truncated file.
+	restarted, err := New(hook.mem, w.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Stop(context.Background()) })
+	if err := restarted.Recover(ctx); !errors.Is(err, ErrRecoveryConflict) {
+		t.Fatalf("Recover after Create(O_TRUNC) = %v, want ErrRecoveryConflict", err)
+	}
+	afterRecover, err := hook.mem.GetAttr(ctx, ino)
+	if err != nil || afterRecover.Size != 0 || afterRecover.Revision != postTruncRemote.Revision {
+		t.Fatalf("remote after recovery = (%+v, %v), want untouched truncated file %+v", afterRecover, err, postTruncRemote)
+	}
+}
+
+func TestExclusiveFailedCreateTruncDoesNotClearUnrelatedOfflineWAL(t *testing.T) {
+	ctx := t.Context()
+	hook := newToctouHookFS()
+	w, err := New(hook, Config{
+		Policy: PolicyWriteBack, SyncMode: SyncInteractive, Exclusive: true,
+		CacheDir: t.TempDir(), WriteCacheFreeRatio: -1, StreamingChunkBytes: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+	// Create two files A and B.
+	inoA, fA := createOpenAttrFile(t, w, "file-a", os.O_SYNC)
+	_, fB := createOpenAttrFile(t, w, "file-b", os.O_SYNC)
+	if err := fB.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Buffer and durably stage A's write locally.
+	if _, err := fA.WriteAt(ctx, 0, []byte("durable-a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fA.Fsync(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	bufA := w.inodes[inoA]
+	if bufA == nil || !bufA.hasBaseRevision || !bufA.stagedOnDisk || !bufA.stagedSynced || bufA.stagedDirtyGen != bufA.dirtyGen {
+		t.Fatalf("file A WAL state before outage = %+v", bufA)
+	}
+	origBaseRev := bufA.baseRevision
+
+	// Simulate a backend outage: GetAttr fails and an ambiguous Create(O_TRUNC)
+	// on unrelated file B fails with a transport error.
+	errTransport := errors.New("connection reset by peer")
+	hook.mu.Lock()
+	hook.onAfterCreateErr = func(_ context.Context, _ uint64, name string, _ uint32, _ inofs.Attr) error {
+		if name == "file-b" {
+			return errTransport
+		}
+		return nil
+	}
+	hook.onGetAttr = func(_ context.Context, _ uint64, _ int, _ func() (inofs.Attr, error)) (inofs.Attr, error) {
+		return inofs.Attr{}, errTransport
+	}
+	hook.mu.Unlock()
+
+	if _, _, cerr := w.Create(ctx, inofs.RootIno, "file-b", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_SYNC|os.O_TRUNC)); !errors.Is(cerr, errTransport) {
+		t.Fatalf("Create(O_TRUNC) on B err = %v, want %v", cerr, errTransport)
+	}
+	if len(w.openAttr) != 0 {
+		t.Fatalf("ambiguous Create(O_TRUNC) error left openAttr populated: %+v", w.openAttr)
+	}
+	if !bufA.hasBaseRevision || bufA.baseRevision != origBaseRev || bufA.stagedDirtyGen != bufA.dirtyGen {
+		t.Fatalf("unrelated Create(O_TRUNC) error disturbed file A WAL state: hasBase=%v rev=%d (want %d) stagedDirtyGen=%d dirtyGen=%d",
+			bufA.hasBaseRevision, bufA.baseRevision, origBaseRev, bufA.stagedDirtyGen, bufA.dirtyGen)
+	}
+
+	// Interactive Fsync on A during the same outage must succeed from its synced
+	// WAL with zero backend GetAttr RPCs.
+	beforeGetAttr := hook.getAttrCount(inoA)
+	if err := fA.Fsync(ctx, false); err != nil {
+		t.Fatalf("offline interactive Fsync on A failed after unrelated Create(O_TRUNC) error: %v", err)
+	}
+	if got := hook.getAttrCount(inoA); got != beforeGetAttr {
+		t.Fatalf("offline interactive Fsync on A issued %d GetAttr RPCs, want 0", got-beforeGetAttr)
+	}
+	meta, _ := readSingleWALMeta(t, w.stage)
+	if meta.BaseRevision != origBaseRev {
+		t.Fatalf("file A WAL BaseRevision = %d, want %d", meta.BaseRevision, origBaseRev)
 	}
 }
