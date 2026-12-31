@@ -466,7 +466,7 @@ func newChmodStageStack(t *testing.T, b http.Handler, track pendingGenSource, di
 
 // PutWithBaseRevAndMode omits base_resource_id, just as the pre-upgrade
 // writer did. An unwired pending index writes .meta instead of the WAL.
-func stageLegacyOverwrite(t *testing.T, wb *Writeback, path string, metaFile, hasMode bool) {
+func stageLegacyOverwrite(t *testing.T, wb *Writeback, path string, metaFile, hasMode, fsync bool) {
 	t.Helper()
 	data := []byte("mine")
 	size := int64(len(data))
@@ -499,6 +499,12 @@ func stageLegacyOverwrite(t *testing.T, wb *Writeback, path string, metaFile, ha
 	if _, err := idx.PutWithBaseRevAndMode(path, size, staging.PendingOverwrite, 1, mode, hasMode); err != nil {
 		t.Fatal(err)
 	}
+	if fsync {
+		// Interactive fsync followed the pending record with a data-only frame.
+		if err := st.Journal.AppendSync(staging.JournalEntry{Op: staging.JournalFsync, Path: path, Length: size, BaseRev: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestChmodOverwriteRecoveryRejectsReplacement(t *testing.T) {
@@ -513,6 +519,7 @@ func TestChmodOverwriteRecoveryRejectsReplacement(t *testing.T) {
 	}{
 		{name: "queue/pre-upgrade-meta", track: pendingGenQueue, legacy: true, metaFile: true},
 		{name: "queue/pre-upgrade-wal", track: pendingGenQueue, legacy: true},
+		{name: "queue/pre-upgrade-fsync-wal", track: pendingGenQueue, legacy: true, fsync: true},
 		{name: "cache/pre-upgrade", track: pendingGenCache, legacy: true},
 		{name: "queue/pre-upgrade-late-mode", track: pendingGenQueue, legacy: true, updateMode: true},
 		{name: "cache/pre-upgrade-late-mode", track: pendingGenCache, legacy: true, updateMode: true},
@@ -534,7 +541,7 @@ func TestChmodOverwriteRecoveryRejectsReplacement(t *testing.T) {
 			if !t.Run("stage", func(t *testing.T) {
 				ch, wb, _ := newChmodStageStack(t, backend, tc.track, dir)
 				if tc.legacy {
-					stageLegacyOverwrite(t, wb, path, tc.metaFile, modeOnDisk)
+					stageLegacyOverwrite(t, wb, path, tc.metaFile, modeOnDisk, tc.fsync)
 					return
 				}
 				t.Cleanup(func() {

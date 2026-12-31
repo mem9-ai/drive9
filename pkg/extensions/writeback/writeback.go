@@ -12789,8 +12789,8 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 			return err
 		}
 		if journalFsync && st.Journal != nil {
-			// A later revision-only JournalFsync would supersede the full
-			// pending record on replay, losing the inode and mode.
+			// Sync the full pending record directly. Older readers would let
+			// a trailing JournalFsync hide its inode and mode.
 			if err := st.Journal.FsyncShared(); err != nil {
 				unlock()
 				// The mode stays armed (it is consumed after Enqueue), so the retry

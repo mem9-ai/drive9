@@ -59,6 +59,72 @@ func TestPendingIndexJournalRouteAndReplay(t *testing.T) {
 	}
 }
 
+func TestJournalFsyncPreservesMatchingPendingMeta(t *testing.T) {
+	st, err := NewStaging(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+
+	standalone := []string{"/after-commit", "/after-unlink", "/after-fence", "/different-size", "/different-rev"}
+	for _, path := range append([]string{"/paired", "/short"}, standalone...) {
+		data := []byte("data")
+		meta := WriteBackMeta{
+			Path: path, Size: 4, Kind: PendingOverwrite, BaseRev: 7, BaseResourceID: "original",
+			HasMode: true, Mode: 0o600, ShadowSpill: true,
+		}
+		switch path {
+		case "/short":
+			data = data[:3]
+		case "/different-size":
+			meta.Size = 3
+		case "/different-rev":
+			meta.BaseRev = 6
+		}
+		if err := st.Shadow.WriteFull(path, data, 7); err != nil {
+			t.Fatal(err)
+		}
+		gen, err := st.Pending.PutLiveSnapshot(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch path {
+		case "/after-commit":
+			mustAppend(t, st.Journal, JournalEntry{Op: JournalCommit, Path: path})
+		case "/after-unlink":
+			mustAppend(t, st.Journal, JournalEntry{Op: JournalUnlink, Path: path})
+		case "/after-fence":
+			if marked, err := st.Pending.MarkCommittedIfGeneration(path, gen, 0); err != nil || !marked {
+				t.Fatalf("mark committed = %v, %v", marked, err)
+			}
+		}
+		mustAppend(t, st.Journal, JournalEntry{Op: JournalFsync, Path: path, Length: 4, BaseRev: 7})
+	}
+	mustFsync(t, st.Journal)
+
+	idx, err := NewPendingIndex(st.Pending.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(idx.Close)
+	if err := ReplayJournalIntoPending(st.Journal, idx, st.Shadow); err != nil {
+		t.Fatal(err)
+	}
+	if m, ok := idx.GetMeta("/paired"); !ok || !m.Recovered() || !m.HasMode || m.Mode != 0o600 ||
+		!m.ShadowSpill || m.BaseResourceID != "original" {
+		t.Errorf("paired fsync lost metadata: %+v", m)
+	}
+	for _, path := range standalone {
+		if m, ok := idx.GetMeta(path); !ok || !m.Recovered() || m.Kind != PendingOverwrite || m.Size != 4 || m.BaseRev != 7 ||
+			m.HasMode || m.Mode != 0 || m.ShadowSpill || m.BaseResourceID != "" {
+			t.Errorf("%s: expected standalone fsync, got %+v", path, m)
+		}
+	}
+	if idx.HasPending("/short") {
+		t.Error("fsync resurrected a short shadow")
+	}
+}
+
 // TestJournalPendingMetaSupersededByCommit verifies a commit marker written
 // after the pending-meta frame prevents resurrection on replay.
 func TestJournalPendingMetaSupersededByCommit(t *testing.T) {

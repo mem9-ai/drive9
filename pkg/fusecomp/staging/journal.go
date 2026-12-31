@@ -167,34 +167,34 @@ func ReplayJournalIntoPending(j *Journal, idx *PendingIndex, shadows *ShadowStor
 		return err
 	}
 
-	// A path can have both frame kinds (close published a meta frame, a later
-	// fsync(2) added a data frame, or vice versa); the newest frame wins.
-	ressurrect := func(path string, e JournalEntry, fromMeta bool) error {
-		if doneSeq, ok := latestDone[path]; ok && doneSeq > e.Seq {
+	// Check the newest frame before considering any earlier metadata.
+	resurrect := func(e JournalEntry) error {
+		path := e.Path
+		doneSeq := latestDone[path]
+		if doneSeq > e.Seq {
 			return nil // committed or unlinked after the last local record
 		}
+		fence, fenced := idx.CommittedFence(path)
+		if e.Op == JournalFsync && fenced && fence.JournalSeq != 0 && e.Seq <= fence.JournalSeq {
+			return nil // the fence covers the fsync and its preceding metadata
+		}
 		var meta WriteBackMeta
-		if fromMeta {
-			if err := json.Unmarshal(e.Meta, &meta); err != nil {
+		if m, ok := latestMeta[path]; ok && m.Seq >= doneSeq {
+			if err := json.Unmarshal(m.Meta, &meta); err != nil {
 				return fmt.Errorf("journal replay resurrect %s: %w", path, err)
 			}
-		}
-		// A landed-image fence masks exactly the frames it was written after:
-		// a pending-meta frame at or below the fenced generation, and a data
-		// frame at or below the journal sequence current at fence time. Newer
-		// frames are a later write that was acknowledged before the crash, so
-		// they must replay — dropping them would lose fsync'd data.
-		if fence, ok := idx.CommittedFence(path); ok {
-			masked := false
-			if fromMeta {
-				masked = meta.Generation != 0 && meta.Generation <= fence.Generation
-			} else {
-				masked = fence.JournalSeq != 0 && e.Seq <= fence.JournalSeq
-			}
-			if masked {
+			masked := fenced && meta.Generation != 0 && meta.Generation <= fence.Generation
+			if e.Op == JournalPendingMeta && masked {
 				return nil
 			}
+			// Legacy interactive fsync appended only length and base revision
+			// after the full record. Keep that record's mode, identity and kind
+			// unless it belongs to an already committed image.
+			if e.Op == JournalFsync && !masked && meta.Size == e.Length && meta.BaseRev == e.BaseRev {
+				e = m
+			}
 		}
+		fromMeta := e.Op == JournalPendingMeta
 		if current, ok := idx.GetMeta(path); ok {
 			// A conflict record is terminal for replay: the image must not be
 			// published at all, and no older WAL frame may displace it.
@@ -264,7 +264,7 @@ func ReplayJournalIntoPending(j *Journal, idx *PendingIndex, shadows *ShadowStor
 		if m, ok := latestMeta[path]; ok && m.Seq > e.Seq {
 			continue // the meta frame is newer and carries full fidelity
 		}
-		if err := ressurrect(path, e, false); err != nil {
+		if err := resurrect(e); err != nil {
 			return err
 		}
 	}
@@ -272,7 +272,7 @@ func ReplayJournalIntoPending(j *Journal, idx *PendingIndex, shadows *ShadowStor
 		if d, ok := latestData[path]; ok && d.Seq > e.Seq {
 			continue // the fsync frame is newer
 		}
-		if err := ressurrect(path, e, true); err != nil {
+		if err := resurrect(e); err != nil {
 			return err
 		}
 	}
