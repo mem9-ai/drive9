@@ -103,6 +103,8 @@ func newExclusiveAsyncNSTestRuntime(
 				"storage_capabilities": map[string]any{
 					"extent_content_layout_v2": true,
 					"batch_write_mode_v1":      true,
+					"completion_identity_v1":   true,
+					"create_mode_v1":           true,
 				},
 			})
 			return

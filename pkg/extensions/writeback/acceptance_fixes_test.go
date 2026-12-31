@@ -40,6 +40,11 @@ func TestReopenActiveUnflushedCreateAllModesAndPolicies(t *testing.T) {
 			b := testbackend.NewBackend()
 			var heads, puts atomic.Int32
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/status" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"status":"ok","storage_capabilities":{"completion_identity_v1":true,"create_mode_v1":true}}`))
+					return
+				}
 				switch r.Method {
 				case http.MethodHead:
 					heads.Add(1)
