@@ -2504,7 +2504,7 @@ func TestExclusiveOpenAttrMutationFence(t *testing.T) {
 					return snap, err
 				}
 				ran = true
-				before := w.openAttrFence.gen
+				before := w.openAttrMutGen
 				switch op {
 				case "link":
 					_, err = w.Link(ctx, ino, root, "alias")
@@ -2539,7 +2539,7 @@ func TestExclusiveOpenAttrMutationFence(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, ok := w.openAttr[ino]; ok || w.openAttrFence.gen == before || w.openAttrFence.activeLocked(0) || w.baseAttrFence.activeLocked(0) {
+				if _, ok := w.openAttr[ino]; ok || w.openAttrMutGen == before || w.inFlightOpenAttrMut != 0 {
 					t.Fatalf("mutation did not invalidate cache and complete its fence: %v", w.openAttr)
 				}
 				return snap, nil
@@ -2559,8 +2559,8 @@ func TestExclusiveOpenAttrMutationFence(t *testing.T) {
 				t.Fatalf("GetAttr = (%+v, %v), want %+v", got, err, want)
 			}
 			if op == "async_unlink" {
-				before := w.openAttrFence.gen
-				if err := w.flushAllPendingUnlinks(ctx); err != nil || w.openAttrFence.gen == before || len(w.openAttr) != 0 {
+				before := w.openAttrMutGen
+				if err := w.flushAllPendingUnlinks(ctx); err != nil || w.openAttrMutGen == before || len(w.openAttr) != 0 {
 					t.Fatalf("async commit failed to invalidate cache: %v %v", err, w.openAttr)
 				}
 			}
@@ -2599,7 +2599,7 @@ func TestExclusiveOpenAttrOutOfOrderSetAttr(t *testing.T) {
 			if _, err := w.SetAttr(ctx, ino, request(3)); err != nil {
 				t.Fatal(err)
 			}
-			if calls != 2 || len(w.openAttr) != 0 || w.openAttrFence.activeLocked(0) || w.baseAttrFence.activeLocked(0) {
+			if calls != 2 || len(w.openAttr) != 0 || w.inFlightOpenAttrMut != 0 {
 				t.Fatalf("out-of-order replies: calls=%d cache=%v", calls, w.openAttr)
 			}
 			a, err := w.GetAttr(ctx, ino)
@@ -2678,12 +2678,16 @@ func TestExclusiveOpenAttrDelayedFlush(t *testing.T) {
 			}
 			if op == "flush_open" || op == "stream_write" {
 				buf := w.inodes[ino]
-				if buf == nil || buf.hasBaseRevision || buf.hasBaseSize {
-					t.Fatal("delayed commit left a stale base on pending data")
+				if buf == nil || !buf.hasBaseRevision || buf.baseRevision != remote.Revision || !buf.hasBaseSize || buf.baseSize != 0 {
+					t.Fatalf("delayed commit rolled back post-truncate base: buf=%+v want rev=%d size=0", buf, remote.Revision)
 				}
-				// No intervening WriteAt to refresh the WAL base.
+				// No intervening WriteAt and no extra GetAttr needed: WAL stages directly with post-truncate revision.
+				beforeStageGetAttr := hook.getAttrCount(ino)
 				if err := f.Flush(ctx); err != nil {
 					t.Fatal(err)
+				}
+				if got := hook.getAttrCount(ino); got != beforeStageGetAttr {
+					t.Fatalf("WAL stage issued %d GetAttr RPCs, want 0", got-beforeStageGetAttr)
 				}
 				meta, _ := readSingleWALMeta(t, w.stage)
 				if meta.BaseRevision != remote.Revision {
@@ -2732,17 +2736,17 @@ func TestExclusiveOpenAttrDelayedBatchCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	real := w.resolveIno(ino)
-	buf := w.inodes[real]
-	if len(w.openAttr) != 0 || buf == nil || buf.hasBaseRevision || buf.hasBaseSize {
-		t.Fatal("delayed BatchCreate published pre-truncate attributes")
+	if len(w.openAttr) != 0 {
+		t.Fatalf("delayed BatchCreate published pre-truncate attributes into openAttr: %+v", w.openAttr)
 	}
-	if err := f.Flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-	meta, _ := readSingleWALMeta(t, w.stage)
 	remote, err := mem.GetAttr(ctx, real)
-	if err != nil || remote.Size != 0 || meta.BaseRevision != remote.Revision {
-		t.Fatalf("batch WAL base = %d, remote = (%+v, %v)", meta.BaseRevision, remote, err)
+	if err != nil || remote.Size != 0 {
+		t.Fatalf("remote attr = (%+v, %v), want size=0", remote, err)
+	}
+	// Because openAttr was fenced, GetAttr bypasses stale pre-truncate attrs and reads post-truncate rev.
+	got, err := w.GetAttr(ctx, real)
+	if err != nil || got.Revision != remote.Revision {
+		t.Fatalf("GetAttr = (%+v, %v), want rev %d", got, err, remote.Revision)
 	}
 }
 
@@ -2784,8 +2788,7 @@ func TestOpenAttrDisabled(t *testing.T) {
 			if err := f.Flush(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if w.openAttr != nil || w.openAttrFence.gen != 0 || w.openAttrFence.activeLocked(0) ||
-				w.baseAttrFence.gen != 0 || w.baseAttrFence.activeLocked(0) {
+			if w.openAttr != nil || w.openAttrMutGen != 0 || w.inFlightOpenAttrMut != 0 {
 				t.Fatal("disabled mount allocated cache or used mutation fence")
 			}
 			if tc.policy == PolicyWriteSync {
@@ -3103,48 +3106,154 @@ func TestExclusiveBatchCreatePreservesBaseAcrossUnrelatedOps(t *testing.T) {
 	}
 }
 
-func TestExclusiveFailedCreateTruncFailsClosed(t *testing.T) {
-	ctx := t.Context()
-	hook := newToctouHookFS()
-	w := newOpenAttrTestFS(t, hook, PolicyWriteBack, true)
-	ino, f := createOpenAttrFile(t, w, "file", os.O_SYNC)
-	if _, err := f.WriteAt(ctx, 0, []byte("old")); err != nil {
-		t.Fatal(err)
-	}
-	// Simulate an ambiguous Create(O_TRUNC) error after the backend already
-	// truncated the file while a flush reply is still in flight.
-	errInjected := errors.New("injected create error")
-	hook.onAfterCreateErr = func(_ context.Context, _ uint64, _ string, _ uint32, _ inofs.Attr) error {
-		return errInjected
-	}
-	var ran bool
-	hook.onWriteSegments = func(_ context.Context, _ uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
-		stale, err := base()
-		if err != nil || ran {
-			return stale, err
-		}
-		ran = true
-		if _, werr := f.WriteAt(ctx, 3, []byte("tail")); werr != nil {
-			t.Fatal(werr)
-		}
-		if _, _, cerr := w.Create(ctx, inofs.RootIno, "file", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_SYNC|os.O_TRUNC)); !errors.Is(cerr, errInjected) {
-			t.Fatalf("Create(O_TRUNC) err = %v, want %v", cerr, errInjected)
-		}
-		return stale, nil
-	}
-	buf := w.inodes[ino]
-	if !buf.flushMu.tryLock() {
-		t.Fatal("flush lock busy")
-	}
-	err := func() error {
-		defer buf.flushMu.unlock()
-		return w.flushLockedBuf(ctx, ino, buf)
-	}()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ran || len(w.openAttr) != 0 || buf.hasBaseRevision || buf.hasBaseSize {
-		t.Fatalf("failed Create(O_TRUNC) did not fail closed: ran=%v cache=%v hasBase=%v/%v",
-			ran, w.openAttr, buf.hasBaseRevision, buf.hasBaseSize)
+func TestExclusiveInFlightCreateTruncDoesNotBlockUnrelatedInteractiveFsync(t *testing.T) {
+	for _, kind := range []string{"flush", "stream", "batch"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := t.Context()
+			hook := newToctouHookFS()
+			w, err := New(hook, Config{
+				Policy: PolicyWriteBack, SyncMode: SyncInteractive, Exclusive: true,
+				CacheDir: t.TempDir(), WriteCacheFreeRatio: -1, StreamingChunkBytes: 4096,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = w.Stop(context.Background()) })
+
+			const root = inofs.RootIno
+			_, fB := createOpenAttrFile(t, w, "file-b", os.O_SYNC)
+			if err := fB.Release(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			var inoA uint64
+			var fA inofs.File
+			if kind == "batch" {
+				inoA, fA = createOpenAttrFile(t, w, "file-a", 0)
+				if _, err := fA.WriteAt(ctx, 0, []byte("old")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				inoA, fA = createOpenAttrFile(t, w, "file-a", os.O_SYNC)
+				if _, err := fA.WriteAt(ctx, 0, bytes.Repeat([]byte("a"), 4096)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Start B's non-deferred Create(O_TRUNC) and hold its reply until AFTER A
+			// handles its flush/BatchCreate response and completes offline interactive Fsync.
+			createEntered := make(chan struct{})
+			releaseCreate := make(chan struct{})
+			createDone := make(chan error, 1)
+			hook.mu.Lock()
+			hook.onAfterCreate = func(_ context.Context, _ uint64, name string, _ uint32, _ inofs.Attr) {
+				if name == "file-b" {
+					close(createEntered)
+					<-releaseCreate
+				}
+			}
+			hook.mu.Unlock()
+
+			startHeldCreateB := func() {
+				go func() {
+					_, h, cerr := w.Create(ctx, root, "file-b", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_SYNC|os.O_TRUNC))
+					if cerr == nil && h != nil {
+						_ = h.Release(ctx)
+					}
+					createDone <- cerr
+				}()
+				<-createEntered
+			}
+
+			var (
+				committed  inofs.Attr
+				intervened bool
+			)
+			if kind == "batch" {
+				hook.onBatchCreate = func(_ context.Context, _ []inofs.BatchCreateItem, base func() ([]inofs.BatchCreateResult, error)) ([]inofs.BatchCreateResult, error) {
+					results, berr := base()
+					if berr != nil || results[0].Err != nil || intervened {
+						return results, berr
+					}
+					intervened = true
+					committed = results[0].Attr
+					if _, werr := fA.WriteAt(ctx, 3, []byte("newer")); werr != nil {
+						t.Fatal(werr)
+					}
+					startHeldCreateB()
+					return results, nil
+				}
+				if err := w.materializeTempIno(ctx, inoA, 0); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				hook.onWriteSegments = func(_ context.Context, target uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+					attr, werr := base()
+					if werr != nil || target != inoA || intervened {
+						return attr, werr
+					}
+					intervened = true
+					committed = attr
+					if _, werr := fA.WriteAt(ctx, 4096, []byte("newer")); werr != nil {
+						t.Fatal(werr)
+					}
+					startHeldCreateB()
+					return attr, nil
+				}
+				if kind == "stream" {
+					w.streamFlushInode(ctx, inoA, w.inodes[inoA])
+				} else {
+					buf := w.inodes[inoA]
+					if !buf.flushMu.tryLock() {
+						t.Fatal("flush lock busy")
+					}
+					err = func() error {
+						defer buf.flushMu.unlock()
+						return w.flushLockedBuf(ctx, inoA, buf)
+					}()
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			realA := w.resolveIno(inoA)
+			buf := w.inodes[realA]
+			if !intervened || buf == nil || !buf.hasBaseRevision || buf.baseRevision != committed.Revision {
+				close(releaseCreate)
+				<-createDone
+				t.Fatalf("in-flight Create(O_TRUNC) on B discarded A's confirmed base: buf=%+v want rev=%d", buf, committed.Revision)
+			}
+
+			// While B's Create(O_TRUNC) is STILL in flight AND server GetAttr is offline,
+			// interactive Fsync on A must stage locally with 0 GetAttr RPCs.
+			beforeGetAttr := hook.getAttrCount(realA)
+			hook.mu.Lock()
+			hook.onGetAttr = func(_ context.Context, _ uint64, _ int, _ func() (inofs.Attr, error)) (inofs.Attr, error) {
+				return inofs.Attr{}, errors.New("server unreachable")
+			}
+			hook.mu.Unlock()
+
+			fsyncErr := fA.Fsync(ctx, false)
+			close(releaseCreate)
+			if cerr := <-createDone; cerr != nil {
+				t.Fatalf("Create(O_TRUNC) on B failed: %v", cerr)
+			}
+			if fsyncErr != nil {
+				t.Fatalf("interactive Fsync on A failed while B's Create(O_TRUNC) was in flight: %v", fsyncErr)
+			}
+			if got := hook.getAttrCount(realA); got != beforeGetAttr {
+				t.Fatalf("interactive Fsync issued %d GetAttr RPCs, want 0", got-beforeGetAttr)
+			}
+			rd, err := w.stage.verifyAndOpen(buf.stageFile)
+			if err != nil {
+				t.Fatalf("verifyAndOpen(%s): %v", buf.stageFile, err)
+			}
+			meta := rd.meta
+			rd.close()
+			if meta.BaseRevision != committed.Revision {
+				t.Fatalf("WAL BaseRevision = %d, want %d", meta.BaseRevision, committed.Revision)
+			}
+		})
 	}
 }
