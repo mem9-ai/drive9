@@ -12,18 +12,18 @@ import (
 
 type ignoreProbeFS struct {
 	*inofs.MemFS
-	failLookup string
-	readErr    error
-	readSize   int
-	reads      int
+	failLookup   string
+	rejectLookup bool
+	readErr      error
+	readSize     int
+	reads        int
 }
 
 func (f *ignoreProbeFS) Lookup(ctx context.Context, parent uint64, name string) (inofs.Attr, error) {
 	if name == f.failLookup {
 		f.failLookup = ""
-		if reject := inofs.RouteQueryFrom(ctx); name == "node_modules" && reject != nil {
+		if reject := inofs.RouteQueryFrom(ctx); f.rejectLookup && reject != nil {
 			reject(inofs.ErrAgain)
-			return inofs.Attr{}, inofs.ErrAgain
 		}
 		return inofs.Attr{}, syscall.EIO
 	}
@@ -123,15 +123,24 @@ func TestIgnoreRouteAfterOrdinaryReadFailure(t *testing.T) {
 
 func TestRemoteParentRouteCause(t *testing.T) {
 	ctx := t.Context()
-	inner := &ignoreProbeFS{MemFS: inofs.NewMemFS(), failLookup: "node_modules"}
+	inner := &ignoreProbeFS{MemFS: inofs.NewMemFS()}
 	l := mustNewLocalize(t, inner, Config{LocalRoot: t.TempDir(), Profile: "coding-agent", ApplyBuiltinDefaults: true, RemoteOnlyPatterns: []string{"**/node_modules/keep/**"}})
 	parent, err := l.Mkdir(ctx, inofs.RootIno, "node_modules", 0755)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []error{inofs.ErrAgain, inofs.ErrNotFound} {
-		if got, err := l.SymlinkStorage(ctx, parent.Ino, "/node_modules/keep"); got != "" || !errors.Is(err, want) {
-			t.Fatalf("route: %q %v, want %v", got, err, want)
+	for _, tc := range []struct {
+		failLookup string
+		reject     bool
+		want       error
+	}{
+		{"node_modules", true, inofs.ErrAgain},
+		{"node_modules", false, syscall.EIO},
+		{"", false, inofs.ErrNotFound},
+	} {
+		inner.failLookup, inner.rejectLookup = tc.failLookup, tc.reject
+		if got, err := l.SymlinkStorage(ctx, parent.Ino, "/node_modules/keep"); got != "" || !errors.Is(err, tc.want) {
+			t.Fatalf("route: %q %v, want %v", got, err, tc.want)
 		}
 	}
 }

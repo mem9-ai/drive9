@@ -2030,6 +2030,44 @@ func TestWorkspaceGitStateCheckpointAndRestore(t *testing.T) {
 	if got := string(readAllAt(t, g2, bAttr.Ino)); got != "v2\n" {
 		t.Fatalf("cat-file ReadAt(b.txt) = %q, want %q", got, "v2\\n")
 	}
+	t.Run("route retries unknown ignore size", func(t *testing.T) {
+		rules := filepath.Join(t.TempDir(), "rules")
+		if err := os.WriteFile(rules, []byte("target\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Compute the ID without making the blob available yet.
+		sha := runGitTestCmd(t, restoredRepo, "hash-object", rules)
+		empty := runGitTestCmd(t, restoredRepo, "hash-object", "-w", "--stdin")
+		mock.setTree("ws-ckpt", baseHead, []client.GitTreeNode{
+			{Path: ".gitignore", Kind: "file", Mode: "100644", ObjectSHA: sha, SizeBytes: -1},
+			{Path: "empty", Kind: "file", Mode: "100644", ObjectSHA: empty, SizeBytes: -1},
+		})
+		g2.Reload(ctx)
+		loc, err := localize.New(g2, localize.Config{Profile: "coding-agent", ApplyBuiltinDefaults: true, LocalRoot: freshLocalRoot, DeclarativeLocal: g2.RoutesLocalCtx})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent, err := loc.Lookup(ctx, inofs.RootIno, "repo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a, err := g2.Lookup(ctx, parent.Ino, ".gitignore"); err != nil || a.Size != 0 {
+			t.Fatalf("ordinary lookup: %+v %v", a, err)
+		}
+		probe, cancel := inofs.WithRouteQuery(ctx)
+		defer cancel(nil)
+		if a, err := g2.Lookup(probe, parent.Ino, "empty"); err != nil || a.Size != 0 || probe.Err() != nil {
+			t.Fatalf("empty blob: %+v %v, cause %v", a, err, context.Cause(probe))
+		}
+		route := func() (string, error) { return loc.SymlinkStorage(ctx, parent.Ino, "/repo/target") }
+		if got, err := route(); got != "" || !errors.Is(err, inofs.ErrAgain) {
+			t.Fatalf("unknown ignore size: %q %v", got, err)
+		}
+		runGitTestCmd(t, restoredRepo, "hash-object", "-w", rules)
+		if got, err := route(); got != "local-conditional" || err != nil {
+			t.Fatalf("retry after blob became available: %q %v", got, err)
+		}
+	})
 }
 
 /* Additional Edge-Case Tests */

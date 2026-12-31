@@ -1103,12 +1103,12 @@ func (l *FS) SymlinkStorage(ctx context.Context, parent uint64, viewPath string)
 	}
 	if ov == nil {
 		if local {
-			_, found := l.resolveRemoteDir(ctx, dir)
+			_, lookupErr := l.lookupRemoteDir(ctx, dir)
 			if err := context.Cause(ctx); err != nil {
 				return "", err
 			}
-			if !found {
-				return "", inofs.ErrNotFound
+			if lookupErr != nil {
+				return "", lookupErr
 			}
 		}
 		return "remote-persistent", nil

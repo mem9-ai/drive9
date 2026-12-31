@@ -162,6 +162,10 @@ inWorkspace:
 					attr.Size = size
 					attr.Blocks = inofs.CalcBlocks(size)
 					w.noteTreeSize(rel, n.ObjectSHA, size)
+				} else if reject := inofs.RouteQueryFrom(ctx); reject != nil && kind == inofs.KindRegular {
+					// A placeholder zero would be cached as an empty ignore file.
+					reject(inofs.ErrAgain)
+					return inofs.Attr{}, inofs.ErrAgain
 				}
 			}
 			return attr, nil
