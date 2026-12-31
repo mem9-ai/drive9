@@ -140,7 +140,7 @@ func checkBindingStatus(t *testing.T, point string, want *fsBindingOutput) {
 		Binding *fsBindingOutput `json:"fs_binding"`
 		Error   string           `json:"fs_binding_error"`
 	}
-	if err != nil || json.Unmarshal([]byte(out), &status) != nil {
+	if err != nil || json.Unmarshal([]byte(out), &status) != nil || strings.Contains(out, `"paths":`) {
 		t.Fatalf("status: %q, %v", out, err)
 	}
 	if want == nil {
@@ -173,7 +173,7 @@ func TestMountStatusBindingText(t *testing.T) {
 			out, err := captureStdoutE(t, func() error { return runMountStatus([]string{f.mountPt}) })
 			// The fixture serves the control socket without a kernel mount.
 			requireExitCode(t, err, 1)
-			if !strings.Contains(out, tc.want) || !strings.Contains(out, "healthy: false") {
+			if strings.Contains(out, "local_only") || !strings.Contains(out, tc.want) || !strings.Contains(out, "healthy: false") {
 				t.Fatalf("status = %q, want %q and mount health", out, tc.want)
 			}
 		})
@@ -351,4 +351,73 @@ func TestFSBindingCLIErrorKindsAndLegacyControl(t *testing.T) {
 		requireNoExitCode(t, err)
 		checkBindingStatus(t, f.mountPt, nil)
 	})
+}
+
+func TestMountStatusPathPolicy(t *testing.T) {
+	var f *fsBindingControlFixture
+	f = newFSBindingControlFixture(t, func(req mountcontrol.DrainRequest) string {
+		if len(req.Paths) != 3 || req.Paths[0] != "/missing/node_modules" || req.Paths[1] != "/target" || req.Paths[2] != req.Paths[0] {
+			t.Errorf("batch = %q", req.Paths)
+		}
+		body := fsBindingStatusJSON(t, f.mountPt, &mountcontrol.FSBinding{Path: "/.deps", FSID: "A"}, "", "")
+		return strings.TrimSuffix(body, "}") + `,"path_policies":[{"path":"/missing/node_modules","local_only":true},{"path":"/target","local_only":false},{"path":"/missing/node_modules","local_only":true}]}`
+	})
+	args := []string{"--json", "--path", "/missing/node_modules", "--path", "/target", "--path", "/missing/node_modules", f.mountPt}
+	out, err := captureStdoutE(t, func() error { return MountCmd(append([]string{"status"}, args...)) })
+	var got struct {
+		Mount   string          `json:"mount_point"`
+		Healthy *bool           `json:"healthy"`
+		Binding fsBindingOutput `json:"fs_binding"`
+		Paths   []struct {
+			Path  string
+			Local *bool `json:"local_only"`
+		} `json:"paths"`
+	}
+	wantBinding := fsBindingOutput{Bound: true, ReadOnly: true, Path: "/.deps", FSID: "A"}
+	if err != nil || json.Unmarshal([]byte(out), &got) != nil || got.Mount != f.mountPt ||
+		got.Healthy == nil || got.Binding != wantBinding || len(got.Paths) != 3 {
+		t.Fatalf("status: %s %v", out, err)
+	}
+	for i, p := range got.Paths {
+		if p.Path != args[2*i+2] || p.Local == nil || *p.Local != (i != 1) {
+			t.Fatalf("path %d: %s", i, out)
+		}
+	}
+	if requests := f.snapshotRequests(); len(requests) != 1 || requests[0].Op != "fs-bindings" || requests[0].FSBinding != nil {
+		t.Fatalf("requests: %+v", requests)
+	}
+	out, err = captureStdoutE(t, func() error { return runMountStatus(args[1:]) })
+	requireExitCode(t, err, 1) // This fixture has a socket but no live mount.
+	if strings.Count(out, `path: "/missing/node_modules" local_only=true`) != 2 || !strings.Contains(out, `path: "/target" local_only=false`) || !strings.Contains(out, "healthy: false") {
+		t.Fatal(out)
+	}
+}
+
+func TestMountStatusSinglePathAndLegacyWorker(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		var f *fsBindingControlFixture
+		f = newFSBindingControlFixture(t, func(req mountcontrol.DrainRequest) string {
+			body := fsBindingStatusJSON(t, f.mountPt, nil, "", "")
+			if legacy {
+				return body
+			}
+			return strings.TrimSuffix(body, "}") + `,"path_policies":[{"path":"/.venv","local_only":true}]}`
+		})
+		out, err := captureStdoutE(t, func() error { return runMountStatus([]string{"--json", "--path", "/.venv", f.mountPt}) })
+		var got struct {
+			Binding *fsBindingOutput          `json:"fs_binding"`
+			Error   string                    `json:"fs_binding_error"`
+			Paths   []mountcontrol.PathPolicy `json:"paths"`
+		}
+		if json.Unmarshal([]byte(out), &got) != nil {
+			t.Fatal(out)
+		}
+		if legacy {
+			if err == nil || got.Error == "" || got.Binding != nil || strings.Contains(out, `"paths":`) {
+				t.Fatalf("legacy status %s %v", out, err)
+			}
+		} else if err != nil || got.Binding == nil || got.Binding.Bound || len(got.Paths) != 1 || got.Paths[0].Path != "/.venv" || got.Paths[0].LocalOnly == nil || !*got.Paths[0].LocalOnly {
+			t.Fatalf("unbound status %s %v", out, err)
+		}
+	}
 }

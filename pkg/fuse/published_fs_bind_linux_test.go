@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -1450,5 +1451,74 @@ func TestInodePublishedFSInterruptStatus(t *testing.T) {
 		if got := a.GetAttr(tc.cancel, &gofuse.GetAttrIn{InHeader: file}, &gofuse.AttrOut{}); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// Optional paired Guest check. Each order uses a fresh mount and local overlay.
+func TestInodePublishedFSBindKernelWorkspace(t *testing.T) {
+	guest, cli := os.Getenv("DRIVE9_TEST_GUEST_BINARY"), os.Getenv("DRIVE9_TEST_CLI")
+	if guest == "" {
+		t.Skip("requires the AgentCore Guest test binary")
+	}
+	if !filepath.IsAbs(guest) || !filepath.IsAbs(cli) {
+		t.Fatal("provide absolute Guest and CLI paths")
+	}
+	requirePublishedKernelFuse(t)
+	for _, exclusive := range []bool{true, false} {
+		t.Run(fmt.Sprintf("exclusive=%t/guest", exclusive), func(t *testing.T) {
+			// The dropped UID needs to reach the mount, but not the private control directory.
+			parent, err := os.MkdirTemp("/tmp", "d9ws")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(parent) })
+			if err = os.Chmod(parent, 0711); err != nil {
+				t.Fatal(err)
+			}
+			stack := newPublishedKernelStack(t, func(short string, cfg *MountConfig) {
+				cfg.MountPoint = filepath.Join(parent, "workspace")
+				if err := os.Mkdir(cfg.MountPoint, 0755); err != nil {
+					t.Fatal(err)
+				}
+				cfg.Profile = "coding-agent"
+				cfg.LocalRoot = filepath.Join(short, "local")
+				cfg.LocalizeFreeRatio = -1
+				cfg.AllowOther = true
+				cfg.Exclusive = exclusive
+				cfg.DefaultOwner = &Owner{UID: 1000, GID: 1000}
+			})
+			if !exclusive {
+				stack.mock.base.waitSSE(t)
+			}
+			if err = stack.requestBind("/.deps", "drive_a"); err != nil {
+				t.Fatal(err)
+			}
+			cl := client.New(stack.cfg.Server, stack.cfg.APIKey)
+			ids := map[string]string{".": "root"}
+			for _, dir := range []string{"project", "project/app", "project/app/web", "project/api"} {
+				res, err := cl.V2MetaMkdir(t.Context(), client.V2MetaMkdirRequest{ParentID: ids[filepath.Dir(dir)], Name: filepath.Base(dir)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids[dir] = res.Attr.NodeID
+			}
+			before := stack.mock.base.remoteMutations.Load()
+			cmd := exec.CommandContext(t.Context(), guest, "-test.run=^TestAgentCoreMountedWorkspace$", "-test.v")
+			cmd.Env = append(os.Environ(), "DRIVE9_TEST_WORKSPACE="+stack.mp, "DRIVE9_TEST_DEPS_ID=drive_a", "DRIVE9_TEST_CLI="+cli)
+			out, err := cmd.CombinedOutput()
+			if err != nil || !bytes.Contains(out, []byte("--- PASS: TestAgentCoreMountedWorkspace")) {
+				t.Errorf("Guest failed or skipped: %v %s", err, out)
+			}
+			if stack.mock.base.remoteMutations.Load() != before || stack.mock.mutations.Load() != 0 || slicesContainsString(stack.mock.base.requestsSnapshot(), "/v2/meta/symlink") {
+				t.Error("unexpected remote deployment write")
+			}
+			for _, id := range ids {
+				for _, name := range []string{"node_modules", ".venv"} {
+					if _, err := cl.V2MetaLookup(t.Context(), client.V2MetaLookupRequest{ParentID: id, Name: name}); !client.IsV2MetaNotFound(err) {
+						t.Errorf("Main %s/%s: %v", id, name, err)
+					}
+				}
+			}
+		})
 	}
 }

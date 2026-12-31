@@ -891,14 +891,16 @@ func drive9VisualHelpCommands() []visualHelpCommand {
 		},
 		{
 			Name:    "mount status",
-			Args:    "[--json] <mountpoint>",
+			Args:    "[--json] [--path PATH ...] <mountpoint>",
 			Summary: "show mount health, process state, view and Published FS binding",
 			Flags: []visualHelpFlag{
 				{Name: "--json", Desc: "emit machine-readable status JSON"},
+				{Name: "--path PATH", Desc: "check unconditional local policy from the mount root (repeatable)"},
 			},
 			Examples: []visualHelpExample{
 				{Command: "drive9 mount status ./mnt", Desc: "human status: healthy, pids, restarts"},
 				{Command: "drive9 mount status --json ./mnt", Desc: "JSON for scripts and platforms"},
+				{Command: "drive9 mount status --json --path /node_modules --path /target ./mnt", Desc: "check two paths without looking them up"},
 			},
 		},
 		{

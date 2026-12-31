@@ -226,6 +226,32 @@ func (s *mountViewSwitch) probePublishedBinding(ctx context.Context, router *ino
 	return nil
 }
 
+func (s *mountViewSwitch) pathPolicies(ctx context.Context, req mountcontrol.DrainRequest) (*mountcontrol.FSBinding, []mountcontrol.PathPolicy, error) {
+	if err := req.ValidatePolicyPaths(); err != nil {
+		return nil, nil, newFSBindingControlError("conflict", "%v", err)
+	}
+	if s.toolScopeKey == "" {
+		return nil, nil, newFSBindingControlError("unsupported", "mount state scope is unavailable")
+	}
+	// Capture binding and immutable policy together. Matching needs neither inode pins nor admission.
+	s.mu.Lock()
+	v2, _, _, path, id, bound, err := s.captureMainBindingLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	results := make([]mountcontrol.PathPolicy, len(req.Paths))
+	for i, p := range req.Paths {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		published := bound && bindingContains(path, p)
+		local := !published && v2.localize.UnconditionallyLocal(p)
+		results[i] = mountcontrol.PathPolicy{Path: p, LocalOnly: &local}
+	}
+	return bindingFromState(path, id, bound), results, nil
+}
+
 func (s *mountViewSwitch) fsBindings(ctx context.Context, update *mountcontrol.FSBindingUpdate) (*mountcontrol.FSBinding, error) {
 	if s == nil {
 		return nil, newFSBindingControlError("unsupported", "mount view is unavailable")

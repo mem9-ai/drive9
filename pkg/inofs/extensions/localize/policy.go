@@ -130,6 +130,16 @@ func (p *Policy) MightMatchLocal(viewPath string) bool {
 	return false
 }
 
+// UnconditionallyLocal checks the mounted overlay's static rules without resolving any names.
+func (l *FS) UnconditionallyLocal(viewPath string) bool {
+	if l == nil || l.overlay == nil || reservedViewPath(viewPath) {
+		return false
+	}
+	// A verified miss excludes all gitignore-dependent matches.
+	miss := func(string, bool) (bool, bool) { return false, true }
+	return l.policy.Classify(viewPath, miss, false) == LayerLocalOnly
+}
+
 // Classify routes one path. Remote-only patterns win first, then unconditional
 // local patterns, then gitignore-gated local patterns.
 func (p *Policy) Classify(viewPath string, gitIgnore GitIgnoreOracle, dirHint bool) Layer {

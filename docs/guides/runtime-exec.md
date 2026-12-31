@@ -26,8 +26,8 @@ The server must have remote exec enabled. Otherwise the command reports
 - **Who it runs as in a sandbox.** A normal user, `agent`, with `HOME=/home/agent`, so git,
   pip, npm, and go work as usual. It can edit any workspace file but cannot
   become root.
-- **What persists.** Files under `/workspace` are in Drive9 when the command
-  exits. Everything else in the sandbox is disposable.
+- **What persists.** Remote Main writes persist in Drive9. Local overlay files
+  and links under `/workspace` are disposable.
 - **Sandbox lifetime.** AgentCore and Daytona currently start a new session
   for each command. Pass `--deps` on every command that needs those tools.
   For providers that support reuse, `--fresh` requests a new sandbox.
@@ -111,6 +111,15 @@ dependencies. In a Layer mount, `-w /repo` explicitly selects the remote
 workspace and skips local uploads. Use an owner key for the consuming drive.
 The workspace root sets the initial directory. It does not restrict access
 to that subtree.
+
+Workspace MANIFEST links require a Guest, CLI and worker that support
+[unconditional local policy queries](published-fs.md#check-unconditional-local-policy).
+The Guest checks the read-only binding at `/.deps` and requires an explicit
+`local_only: true` for every workspace link. For example,
+`node/lib/node_modules|symlink-last|/workspace` checks `/node_modules`
+regardless of the command directory. The Guest separately checks existing
+parents without following symlinks, write restrictions and conflicts.
+HOME-only manifests skip the policy query.
 
 Both SDKs report a `RuntimeStartError` for a missing Published FS
 (`PUBLISHED_FS_NOT_FOUND`), a confirmed `PUBLISHED_FS_UNAVAILABLE` refusal,

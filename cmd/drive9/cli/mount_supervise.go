@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mem9-ai/drive9/pkg/mountcontrol"
 	"github.com/mem9-ai/drive9/pkg/mountstate"
 	"github.com/mem9-ai/drive9/pkg/mountsupervisor"
 )
@@ -177,29 +178,44 @@ func runMountSuperviseWith(args []string, run func(mountsupervisor.Config) error
 
 func runMountStatus(args []string) error {
 	fs := flag.NewFlagSet("mount status", flag.ContinueOnError)
+	var paths []string
+	fs.Func("path", "check unconditional local policy for a path from the mount root (repeatable)", func(p string) error {
+		paths = append(paths, p)
+		return nil
+	})
 	asJSON := fs.Bool("json", false, "emit JSON")
 	fs.SetOutput(os.Stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: drive9 mount status [--json] <mountpoint>")
+		return fmt.Errorf("usage: drive9 mount status [--json] [--path PATH ...] <mountpoint>")
 	}
 	mp := fs.Arg(0)
 	snap := mountsupervisor.CollectStatus(mp)
 	view, viewErr := readMountStatusView(mp)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	resp, bindingErr := requestFSBindings(ctx, mp, nil)
+	resp, bindingErr := requestFSBindings(ctx, mp, nil, paths...)
+	var results []mountcontrol.PathPolicy
 	var binding *fsBindingOutput
 	if bindingErr == nil {
+		if len(paths) > 0 {
+			results = resp.Policies
+		}
 		binding = &fsBindingOutput{}
 		if b := resp.FSBinding; b != nil {
 			binding = &fsBindingOutput{Bound: true, Path: b.Path, FSID: b.FSID, ReadOnly: true}
 		}
 	}
 	if *asJSON {
-		return writeMountStatusJSON(os.Stdout, snap, view, viewErr, binding, bindingErr)
+		if err := writeMountStatusJSON(os.Stdout, snap, view, viewErr, binding, bindingErr, results); err != nil {
+			return err
+		}
+		if len(paths) > 0 {
+			return bindingErr
+		}
+		return nil
 	}
 	if err := writeMountStatusView(os.Stdout, view, viewErr); err != nil {
 		return err
@@ -211,6 +227,9 @@ func runMountStatus(args []string) error {
 		fmt.Printf("fs_binding: %s at %s (read-only)\n", binding.FSID, binding.Path)
 	default:
 		fmt.Println("fs_binding: not bound")
+	}
+	for _, item := range results {
+		fmt.Printf("path: %q local_only=%t\n", item.Path, *item.LocalOnly)
 	}
 	fmt.Printf("mountpoint: %s\n", snap.MountPoint)
 	fmt.Printf("state: %s\n", snap.State)
@@ -238,6 +257,9 @@ func runMountStatus(args []string) error {
 	}
 	if snap.LogPath != "" {
 		fmt.Printf("log: %s\n", snap.LogPath)
+	}
+	if len(paths) > 0 && bindingErr != nil {
+		return bindingErr
 	}
 	if !snap.Healthy {
 		return cliExitError{code: 1, msg: "mount is not healthy"}
