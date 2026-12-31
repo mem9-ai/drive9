@@ -278,7 +278,7 @@ func (m *MemFS) createRegularLocked(parent uint64, name string, mode uint32, fla
 	return node.attr, nil
 }
 
-func (m *MemFS) Open(_ context.Context, ino uint64, flags uint32) (File, error) {
+func (m *MemFS) Open(ctx context.Context, ino uint64, flags uint32) (File, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -296,6 +296,9 @@ func (m *MemFS) Open(_ context.Context, ino uint64, flags uint32) (File, error) 
 		node.attr.Mtime = now
 		node.attr.Ctime = now
 		node.attr.Revision++
+		if receipt := OpenAttrReceiptFrom(ctx); receipt != nil {
+			receipt.RecordAttr(node.attr)
+		}
 	}
 	return NewStatelessFile(m, ino, flags), nil
 }

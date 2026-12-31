@@ -759,11 +759,12 @@ type contentMutSnap struct {
 }
 
 type contentMutToken struct {
-	buf         *inodeBuf
-	gen         uint64
-	bufFlushGen uint64
-	flushGen    uint64
-	overlapped  bool
+	buf                *inodeBuf
+	gen                uint64
+	bufFlushGen        uint64
+	unknownFlushRevGen uint64
+	flushGen           uint64
+	overlapped         bool
 }
 
 func (w *FS) hasActiveContentMutLocked(realIno uint64) bool {
@@ -821,27 +822,34 @@ func (w *FS) beginContentMutLocked(realIno uint64) contentMutToken {
 	w.inFlightContentMut[realIno]++
 	w.recordContentMutLocked(realIno)
 	buf := w.inodes[realIno]
-	var gen, bufFlushGen uint64
+	var gen, bufFlushGen, unknownFlushRevGen uint64
 	if buf != nil {
 		gen = buf.contentMutGen
 		bufFlushGen = buf.flushGen
+		unknownFlushRevGen = buf.unknownFlushRevGen
 	}
 	return contentMutToken{
-		buf:         buf,
-		gen:         gen,
-		bufFlushGen: bufFlushGen,
-		flushGen:    w.flushCommitGen,
-		overlapped:  overlapped,
+		buf:                buf,
+		gen:                gen,
+		bufFlushGen:        bufFlushGen,
+		unknownFlushRevGen: unknownFlushRevGen,
+		flushGen:           w.flushCommitGen,
+		overlapped:         overlapped,
 	}
 }
 
 func (w *FS) endContentMutLocked(realIno uint64, tok contentMutToken) bool {
+	clean, _ := w.endContentMutStatusLocked(realIno, tok)
+	return clean
+}
+
+func (w *FS) endContentMutStatusLocked(realIno uint64, tok contentMutToken) (clean bool, noOtherContentMut bool) {
 	if realIno == 0 {
 		if w.inFlightRecoverMut > 0 {
 			w.inFlightRecoverMut--
 		}
 		w.recordContentMutLocked(0)
-		return false
+		return false, false
 	}
 	if c := w.inFlightContentMut[realIno]; c <= 1 {
 		delete(w.inFlightContentMut, realIno)
@@ -849,12 +857,15 @@ func (w *FS) endContentMutLocked(realIno uint64, tok contentMutToken) bool {
 		w.inFlightContentMut[realIno] = c - 1
 	}
 	buf := w.inodes[realIno]
-	clean := !tok.overlapped &&
-		!w.hasActiveContentMutLocked(realIno) &&
-		(buf == nil || (tok.buf == buf && buf.contentMutGen == tok.gen && buf.flushGen == tok.bufFlushGen)) &&
+	noOtherActive := !tok.overlapped && !w.hasActiveContentMutLocked(realIno)
+	sameBufNoMut := buf != nil && tok.buf == buf && buf.contentMutGen == tok.gen
+	newBufNoMut := buf != nil && tok.buf == nil && buf.contentMutGen == 0 && !w.inodeFlushedSinceLocked(realIno, tok.flushGen)
+	noOtherContentMut = noOtherActive && (buf == nil || sameBufNoMut || newBufNoMut)
+	clean = noOtherActive &&
+		(buf == nil || (sameBufNoMut && buf.flushGen == tok.bufFlushGen)) &&
 		(tok.buf != nil || !w.inodeFlushedSinceLocked(realIno, tok.flushGen))
 	w.recordContentMutLocked(realIno)
-	return clean
+	return clean, noOtherContentMut
 }
 
 // abortContentMutLocked releases an in-flight content mutation token when the
@@ -2973,12 +2984,16 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 	isTrunc := int(flags)&os.O_TRUNC != 0 && inofs.IsWriteFlags(flags)
 	w.inFlightOpens[resolved]++
 	var (
-		mutTok     directMutToken
-		contentTok contentMutToken
+		mutTok          directMutToken
+		contentTok      contentMutToken
+		openAttrReceipt *inofs.OpenAttrReceipt
 	)
+	openCtx := ctx
 	if isTrunc {
 		mutTok = w.beginDirectMutLocked(resolved)
 		contentTok = w.beginContentMutLocked(resolved)
+		openAttrReceipt = inofs.NewOpenAttrReceipt()
+		openCtx = inofs.WithOpenAttrReceipt(ctx, openAttrReceipt)
 	}
 	w.mu.Unlock()
 	directMutActive := isTrunc
@@ -2996,7 +3011,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		w.mu.Unlock()
 	}()
 
-	innerFile, err := w.Inner.Open(ctx, resolved, flags)
+	innerFile, err := w.Inner.Open(openCtx, resolved, flags)
 	if err != nil {
 		if isTrunc {
 			w.mu.Lock()
@@ -3012,8 +3027,15 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 		return nil, err
 	}
 	if isTrunc {
+		truncAttr, hasTruncAttr := openAttrReceipt.Attr()
+		validTruncAttr := hasTruncAttr && truncAttr.Ino == resolved && truncAttr.Revision > 0
+		if validTruncAttr {
+			if outerReceipt := inofs.OpenAttrReceiptFrom(ctx); outerReceipt != nil {
+				outerReceipt.RecordAttr(truncAttr)
+			}
+		}
 		var (
-			hadBuf                 bool
+			needFallbackGetAttr    bool
 			truncBuf               *inodeBuf
 			snapBufFlushGen        uint64
 			snapUnknownFlushRevGen uint64
@@ -3021,8 +3043,10 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			revContentSnap         contentMutSnap
 		)
 		w.mu.Lock()
+		directMutActive = false
+		w.endDirectMutLocked(resolved, mutTok, nil)
+		_, noOtherContentMut := w.endContentMutStatusLocked(resolved, contentTok)
 		if buf, ok := w.inodes[resolved]; ok {
-			hadBuf = true
 			truncBuf = buf
 			buf.intervals.clear()
 			buf.inFlight.clear()
@@ -3035,49 +3059,81 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 			buf.pendingSize = 0
 			buf.markDirtyLocked()
 			buf.intervalGen++
-			clearBufBaseAttrLocked(buf)
 			buf.lastDirtyAt = now
 			buf.lastWriteAt = now
 			buf.recordDataModTimeLocked(now)
 			buf.streamReady = false
 			w.syncBufAccountingLocked(buf)
+
+			if validTruncAttr {
+				unknownFlush := (contentTok.buf == buf && buf.unknownFlushRevGen != contentTok.unknownFlushRevGen) ||
+					(contentTok.buf == nil && buf.unknownFlushRevGen != 0)
+				flushNewer := contentTok.buf == buf && buf.flushGen != contentTok.bufFlushGen && buf.maxFlushRev > truncAttr.Revision
+				if noOtherContentMut && !unknownFlush {
+					if flushNewer {
+						if buf.hasMaxFlushAttr && buf.maxFlushAttr.Revision > truncAttr.Revision {
+							updateBufBaseRevisionLocked(buf, buf.maxFlushAttr)
+							buf.stageOpID = newStageOpID()
+							if buf.stagedOnDisk {
+								buf.stagedDirtyGen = 0
+							}
+						} else {
+							invalidateBufBaseAttrLocked(buf)
+						}
+					} else {
+						updateBufBaseRevisionLocked(buf, truncAttr)
+						buf.stageOpID = newStageOpID()
+						if buf.stagedOnDisk {
+							buf.stagedDirtyGen = 0
+						}
+					}
+				} else {
+					invalidateBufBaseAttrLocked(buf)
+				}
+			} else if !w.cfg.Exclusive {
+				// On a shared mount, if the backend did not return an attributable
+				// post-truncate revision from Open(O_TRUNC), a follow-up GetAttr
+				// could observe a newer peer write and pair it with this truncate
+				// floor. Fail closed instead of adopting an unattributed revision.
+				invalidateBufBaseAttrLocked(buf)
+			} else {
+				clearBufBaseAttrLocked(buf)
+				needFallbackGetAttr = w.needsBaseRevision()
+			}
 		}
-		directMutActive = false
-		w.endDirectMutLocked(resolved, mutTok, nil)
-		w.endContentMutLocked(resolved, contentTok)
 		w.recordInodeFlushCommitLocked(resolved)
-		fillSnap = w.snapshotOpenAttrFillLocked(resolved)
-		if truncBuf != nil {
+		if needFallbackGetAttr {
+			fillSnap = w.snapshotOpenAttrFillLocked(resolved)
 			snapBufFlushGen = truncBuf.flushGen
 			snapUnknownFlushRevGen = truncBuf.unknownFlushRevGen
 			revContentSnap = w.snapshotContentMutLocked(resolved, truncBuf)
 		}
 		w.mu.Unlock()
-		if hadBuf && w.needsBaseRevision() {
-			truncAttr, gerr := w.Inner.GetAttr(ctx, resolved)
+		if needFallbackGetAttr {
+			fallbackAttr, gerr := w.Inner.GetAttr(ctx, resolved)
 			w.mu.Lock()
 			attrFresh := gerr == nil &&
-				truncAttr.Ino == resolved &&
+				fallbackAttr.Ino == resolved &&
 				!w.inodeFlushedSinceLocked(resolved, fillSnap.flushGen) &&
 				!w.directMutIntervenedLocked(resolved, directMutSnap{gen: fillSnap.directGen, active: fillSnap.activeMut})
 			if buf, ok := w.inodes[resolved]; ok && buf == truncBuf {
 				contentIntervened := w.contentMutIntervenedLocked(resolved, buf, revContentSnap)
 				unknownFlush := buf.unknownFlushRevGen != snapUnknownFlushRevGen
-				flushNewer := buf.flushGen != snapBufFlushGen && buf.maxFlushRev > truncAttr.Revision
+				flushNewer := buf.flushGen != snapBufFlushGen && buf.maxFlushRev > fallbackAttr.Revision
 				if gerr != nil {
 					if !contentIntervened || !buf.hasBaseRevision {
 						invalidateBufBaseAttrLocked(buf)
 						buf.baseRevErr = gerr
 					}
-				} else if truncAttr.Ino == resolved && !contentIntervened && !unknownFlush {
-					if flushNewer && buf.hasMaxFlushAttr && buf.maxFlushAttr.Revision > truncAttr.Revision {
+				} else if fallbackAttr.Ino == resolved && !contentIntervened && !unknownFlush {
+					if flushNewer && buf.hasMaxFlushAttr && buf.maxFlushAttr.Revision > fallbackAttr.Revision {
 						updateBufBaseRevisionLocked(buf, buf.maxFlushAttr)
 						buf.stageOpID = newStageOpID()
 						if buf.stagedOnDisk {
 							buf.stagedDirtyGen = 0
 						}
-					} else if !flushNewer && truncAttr.Revision > 0 {
-						updateBufBaseRevisionLocked(buf, truncAttr)
+					} else if !flushNewer && fallbackAttr.Revision > 0 {
+						updateBufBaseRevisionLocked(buf, fallbackAttr)
 						buf.stageOpID = newStageOpID()
 						if buf.stagedOnDisk {
 							buf.stagedDirtyGen = 0
@@ -3090,7 +3146,7 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 				}
 			}
 			if attrFresh {
-				w.setOpenAttrLocked(resolved, truncAttr)
+				w.setOpenAttrLocked(resolved, fallbackAttr)
 			}
 			w.mu.Unlock()
 		}

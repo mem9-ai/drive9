@@ -6269,3 +6269,56 @@ func TestRemoteFreshMountPreservesExplicitRootMode0000(t *testing.T) {
 		t.Fatalf("omitted mode default = %04o, want 0755", omittedAttr.Mode)
 	}
 }
+
+func TestRemoteOpenTruncateRecordsOpenAttrReceipt(t *testing.T) {
+	ctx := context.Background()
+	srv := newMockV2Server(t)
+	rfs := newTestRemoteFS(t, srv, Config{Exclusive: false})
+
+	attr0, fh, err := rfs.Create(ctx, inofs.RootIno, "trunc-receipt.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE|os.O_EXCL))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := fh.WriteAt(ctx, 0, []byte("initial-payload")); err != nil {
+		_ = fh.Release(ctx)
+		t.Fatalf("WriteAt: %v", err)
+	}
+	_ = fh.Release(ctx)
+
+	beforeAttr, err := rfs.GetAttr(ctx, attr0.Ino)
+	if err != nil {
+		t.Fatalf("GetAttr before trunc: %v", err)
+	}
+
+	// Non-truncating Open does not record a truncate receipt.
+	plainReceipt := inofs.NewOpenAttrReceipt()
+	plainFH, err := rfs.Open(inofs.WithOpenAttrReceipt(ctx, plainReceipt), attr0.Ino, uint32(os.O_RDWR))
+	if err != nil {
+		t.Fatalf("Open(O_RDWR): %v", err)
+	}
+	_ = plainFH.Release(ctx)
+	if _, ok := plainReceipt.Attr(); ok {
+		t.Fatalf("non-truncating Open unexpectedly populated OpenAttrReceipt")
+	}
+
+	// Open(O_TRUNC) records the exact post-truncate Attr returned by V2MetaSetAttr.
+	truncReceipt := inofs.NewOpenAttrReceipt()
+	truncFH, err := rfs.Open(inofs.WithOpenAttrReceipt(ctx, truncReceipt), attr0.Ino, uint32(os.O_RDWR|os.O_TRUNC))
+	if err != nil {
+		t.Fatalf("Open(O_TRUNC): %v", err)
+	}
+	_ = truncFH.Release(ctx)
+
+	gotAttr, ok := truncReceipt.Attr()
+	if !ok {
+		t.Fatalf("Open(O_TRUNC) did not populate OpenAttrReceipt")
+	}
+	afterAttr, err := rfs.GetAttr(ctx, attr0.Ino)
+	if err != nil {
+		t.Fatalf("GetAttr after trunc: %v", err)
+	}
+	if gotAttr.Ino != attr0.Ino || gotAttr.Size != 0 || gotAttr.Revision <= beforeAttr.Revision || gotAttr.Revision != afterAttr.Revision {
+		t.Fatalf("OpenAttrReceipt = %+v, want Ino=%d Size=0 Revision=%d (>%d)",
+			gotAttr, attr0.Ino, afterAttr.Revision, beforeAttr.Revision)
+	}
+}

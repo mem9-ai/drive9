@@ -1013,9 +1013,13 @@ func (f *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 	}
 	if writable && int(flags)&os.O_TRUNC != 0 && meta.kind == inofs.KindRegular {
 		var zero int64
-		if _, err := f.SetAttr(ctx, ino, inofs.SetAttrRequest{Size: &zero}); err != nil {
+		attr, err := f.SetAttr(ctx, ino, inofs.SetAttrRequest{Size: &zero})
+		if err != nil {
 			f.UnpinIno(ino)
 			return nil, err
+		}
+		if receipt := inofs.OpenAttrReceiptFrom(ctx); receipt != nil {
+			receipt.RecordAttr(attr)
 		}
 	}
 	return &remoteFile{

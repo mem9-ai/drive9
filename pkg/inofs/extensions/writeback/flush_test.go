@@ -46,6 +46,7 @@ type toctouHookFS struct {
 	onWriteAt        func(ctx context.Context, ino uint64, off int64, data []byte, base func() (int, error)) (int, error)
 	onWriteSegments  func(ctx context.Context, ino uint64, segs []inofs.WriteSegment, expectedSize *int64, base func() (inofs.Attr, error)) (inofs.Attr, error)
 	onBeforeReadAt   func(ctx context.Context, ino uint64, off int64, dstLen int)
+	onOpen           func(ctx context.Context, ino uint64, flags uint32, base func(context.Context) (inofs.File, error)) (inofs.File, error)
 	onAfterCreate    func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr)
 	onAfterCreateErr func(ctx context.Context, parent uint64, name string, flags uint32, attr inofs.Attr) error
 	pinOnReadLookup  atomic.Bool
@@ -248,6 +249,19 @@ func (h *toctouHookFS) WriteAt(ctx context.Context, ino uint64, off int64, data 
 		return fn(ctx, ino, off, data, base)
 	}
 	return base()
+}
+
+func (h *toctouHookFS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, error) {
+	h.mu.Lock()
+	fn := h.onOpen
+	h.mu.Unlock()
+	base := func(c context.Context) (inofs.File, error) {
+		return h.mem.Open(c, ino, flags)
+	}
+	if fn != nil {
+		return fn(ctx, ino, flags, base)
+	}
+	return base(ctx)
 }
 
 func (h *toctouHookFS) Create(ctx context.Context, parent uint64, name string, mode uint32, flags uint32) (inofs.Attr, inofs.File, error) {
@@ -5541,7 +5555,603 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 		}
 	})
 
-	t.Run("shared_mount_equal_rev_flush_and_otrunc_stat_preserves_wal_base_and_detects_peer_conflict", func(t *testing.T) {
+	t.Run("shared_mount_open_otrunc_uses_truncate_receipt_and_detects_peer_write", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			viaCache        bool
+			writeLocalAfter bool
+		}{
+			{name: "truncate_only", viaCache: false, writeLocalAfter: false},
+			{name: "truncate_plus_local_write", viaCache: false, writeLocalAfter: true},
+			{name: "via_cache_layer_truncate_plus_local_write", viaCache: true, writeLocalAfter: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				hook := newToctouHookFS()
+				var inner inofs.Filesystem = hook
+				if tc.viaCache {
+					inner = cache.New(hook, cache.Config{Exclusive: false})
+				}
+				cacheDir := t.TempDir()
+				wb, err := New(inner, Config{
+					Policy:              PolicyWriteBack,
+					SyncMode:            SyncInteractive,
+					Exclusive:           false,
+					FlushInterval:       time.Hour,
+					FlushDebounce:       time.Hour,
+					StreamingChunkBytes: -1,
+					CacheDir:            cacheDir,
+					WriteCacheFreeRatio: -1,
+				})
+				if err != nil {
+					t.Fatalf("new wb: %v", err)
+				}
+				t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+				attrA, fA, err := wb.Create(ctx, inofs.RootIno, "open-trunc-peer.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+				if err != nil {
+					t.Fatalf("create: %v", err)
+				}
+				t.Cleanup(func() { _ = fA.Release(ctx) })
+				if _, err := fA.WriteAt(ctx, 0, []byte("seed-data")); err != nil {
+					t.Fatalf("seed write: %v", err)
+				}
+				if err := wb.Drain(ctx); err != nil {
+					t.Fatalf("seed drain: %v", err)
+				}
+				realA := resolveBackendIno(wb, attrA.Ino)
+
+				// Keep an existing dirty buffer on realA (at rev R).
+				if _, err := fA.WriteAt(ctx, 0, []byte("buffered-local")); err != nil {
+					t.Fatalf("buffer write: %v", err)
+				}
+
+				// Hook Open(O_TRUNC): let MemFS truncate at R+1 and populate OpenAttrReceipt,
+				// then IMMEDIATELY let a peer write PEER-R+2 at R+2 before Open returns.
+				peerPayload := []byte("PEER-R+2-DATA")
+				var truncRev, peerRev int64
+				hook.mu.Lock()
+				getAttrBefore := hook.getAttrCalls[realA]
+				hook.onOpen = func(octx context.Context, ino uint64, flags uint32, base func(context.Context) (inofs.File, error)) (inofs.File, error) {
+					f, oerr := base(octx)
+					if oerr == nil && ino == realA && int(flags)&os.O_TRUNC != 0 {
+						tAttr, gerr := hook.mem.GetAttr(octx, realA)
+						if gerr != nil {
+							return nil, gerr
+						}
+						truncRev = tAttr.Revision
+						if _, werr := hook.mem.WriteAt(octx, realA, 0, peerPayload); werr != nil {
+							return nil, werr
+						}
+						pAttr, gerr := hook.mem.GetAttr(octx, realA)
+						if gerr != nil {
+							return nil, gerr
+						}
+						peerRev = pAttr.Revision
+					}
+					return f, oerr
+				}
+				hook.mu.Unlock()
+
+				tf, err := wb.Open(ctx, attrA.Ino, uint32(os.O_RDWR|os.O_TRUNC))
+				hook.mu.Lock()
+				hook.onOpen = nil
+				getAttrAfter := hook.getAttrCalls[realA]
+				hook.mu.Unlock()
+				if err != nil {
+					t.Fatalf("Open(O_TRUNC): %v", err)
+				}
+				t.Cleanup(func() { _ = tf.Release(ctx) })
+
+				if getAttrAfter != getAttrBefore {
+					t.Fatalf("Open(O_TRUNC) issued %d follow-up GetAttr RPCs, want 0 when OpenAttrReceipt is populated",
+						getAttrAfter-getAttrBefore)
+				}
+				if truncRev <= 0 || peerRev <= truncRev {
+					t.Fatalf("revisions = (trunc=%d, peer=%d), want 0 < trunc < peer", truncRev, peerRev)
+				}
+
+				wb.mu.Lock()
+				curBuf := wb.inodes[realA]
+				gotHas := curBuf != nil && curBuf.hasBaseRevision
+				gotRev := int64(0)
+				if curBuf != nil {
+					gotRev = curBuf.baseRevision
+				}
+				wb.mu.Unlock()
+				if !gotHas || gotRev != truncRev {
+					t.Fatalf("buf baseRevision after Open(O_TRUNC) = (%v, %d), want (true, truncRev=%d) (peerRev=%d)",
+						gotHas, gotRev, truncRev, peerRev)
+				}
+
+				if tc.writeLocalAfter {
+					if _, err := tf.WriteAt(ctx, 0, []byte("xy")); err != nil {
+						t.Fatalf("post-trunc write: %v", err)
+					}
+				}
+
+				if err := tf.Fsync(ctx, false); err != nil {
+					t.Fatalf("interactive Fsync: %v", err)
+				}
+				wb.mu.Lock()
+				stageFile := ""
+				if cur := wb.inodes[realA]; cur != nil {
+					stageFile = cur.stageFile
+				}
+				wb.mu.Unlock()
+				rd, err := wb.stage.verifyAndOpen(stageFile)
+				if err != nil {
+					t.Fatalf("verifyAndOpen: %v", err)
+				}
+				rd.close()
+				if !rd.meta.hasBaseRevision() || rd.meta.BaseRevision != truncRev {
+					t.Fatalf("WAL BaseRevision = %d (has=%v), want truncRev %d (peerRev=%d)",
+						rd.meta.BaseRevision, rd.meta.hasBaseRevision(), truncRev, peerRev)
+				}
+
+				wb2, err := New(hook.mem, Config{
+					Policy:              PolicyWriteBack,
+					SyncMode:            SyncInteractive,
+					Exclusive:           false,
+					FlushInterval:       time.Hour,
+					FlushDebounce:       time.Hour,
+					StreamingChunkBytes: -1,
+					CacheDir:            cacheDir,
+					WriteCacheFreeRatio: -1,
+				})
+				if err != nil {
+					t.Fatalf("new wb2: %v", err)
+				}
+				t.Cleanup(func() { _ = wb2.Stop(ctx) })
+				recErr := wb2.Recover(ctx)
+				if !errors.Is(recErr, ErrRecoveryConflict) || !errors.Is(recErr, inofs.ErrConflictRevision) {
+					t.Fatalf("Recover err = %v, want ErrRecoveryConflict wrapping ErrConflictRevision", recErr)
+				}
+				got := make([]byte, len(peerPayload))
+				n, rerr := hook.mem.ReadAt(ctx, realA, 0, got)
+				if rerr != nil || n != len(peerPayload) || !bytes.Equal(got, peerPayload) {
+					t.Fatalf("backend payload after conflict = (%q, %d, %v), want peer %q preserved (not truncated)",
+						got[:n], n, rerr, peerPayload)
+				}
+			})
+		}
+
+		t.Run("without_receipt_fails_closed_on_peer_write", func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			cacheDir := t.TempDir()
+			wb, err := New(hook, Config{
+				Policy:              PolicyWriteBack,
+				SyncMode:            SyncInteractive,
+				Exclusive:           false,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				StreamingChunkBytes: -1,
+				CacheDir:            cacheDir,
+				WriteCacheFreeRatio: -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			attrA, fA, err := wb.Create(ctx, inofs.RootIno, "open-trunc-noreceipt.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			t.Cleanup(func() { _ = fA.Release(ctx) })
+			if _, err := fA.WriteAt(ctx, 0, []byte("seed")); err != nil {
+				t.Fatalf("seed write: %v", err)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("seed drain: %v", err)
+			}
+			realA := resolveBackendIno(wb, attrA.Ino)
+
+			if _, err := fA.WriteAt(ctx, 0, []byte("buffered-local")); err != nil {
+				t.Fatalf("buffer write: %v", err)
+			}
+
+			peerPayload := []byte("PEER-NO-RECEIPT")
+			hook.mu.Lock()
+			getAttrBefore := hook.getAttrCalls[realA]
+			hook.onOpen = func(_ context.Context, ino uint64, flags uint32, base func(context.Context) (inofs.File, error)) (inofs.File, error) {
+				// Strip OpenAttrReceipt to simulate a custom backend that does not report truncate Attr.
+				f, oerr := base(context.Background())
+				if oerr == nil && ino == realA && int(flags)&os.O_TRUNC != 0 {
+					if _, werr := hook.mem.WriteAt(context.Background(), realA, 0, peerPayload); werr != nil {
+						return nil, werr
+					}
+				}
+				return f, oerr
+			}
+			hook.mu.Unlock()
+
+			tf, err := wb.Open(ctx, attrA.Ino, uint32(os.O_RDWR|os.O_TRUNC))
+			hook.mu.Lock()
+			hook.onOpen = nil
+			getAttrAfter := hook.getAttrCalls[realA]
+			hook.mu.Unlock()
+			if err != nil {
+				t.Fatalf("Open(O_TRUNC): %v", err)
+			}
+			t.Cleanup(func() { _ = tf.Release(ctx) })
+
+			if getAttrAfter != getAttrBefore {
+				t.Fatalf("shared-mount Open(O_TRUNC) without receipt called GetAttr %d times, want 0 (fail closed)",
+					getAttrAfter-getAttrBefore)
+			}
+			if _, err := tf.WriteAt(ctx, 0, []byte("xy")); err != nil {
+				t.Fatalf("post-trunc write: %v", err)
+			}
+			if err := tf.Fsync(ctx, false); !errors.Is(err, inofs.ErrStale) {
+				t.Fatalf("interactive Fsync = %v, want ErrStale (fail closed)", err)
+			}
+			if wb.StagedCount() != 0 {
+				t.Fatalf("staged count = %d, want 0", wb.StagedCount())
+			}
+			got := make([]byte, len(peerPayload))
+			n, rerr := hook.mem.ReadAt(ctx, realA, 0, got)
+			if rerr != nil || n != len(peerPayload) || !bytes.Equal(got, peerPayload) {
+				t.Fatalf("backend payload = (%q, %d, %v), want peer %q preserved",
+					got[:n], n, rerr, peerPayload)
+			}
+		})
+
+		t.Run("clean_inode_concurrent_write_at_peer_rev_uses_trunc_rev", func(t *testing.T) {
+			ctx := context.Background()
+			hook := newToctouHookFS()
+			cacheDir := t.TempDir()
+			wb, err := New(hook, Config{
+				Policy:              PolicyWriteBack,
+				SyncMode:            SyncInteractive,
+				Exclusive:           false,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				StreamingChunkBytes: -1,
+				CacheDir:            cacheDir,
+				WriteCacheFreeRatio: -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb: %v", err)
+			}
+			t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+			attrA, fA, err := wb.Create(ctx, inofs.RootIno, "clean-open-race.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+			if err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			t.Cleanup(func() { _ = fA.Release(ctx) })
+			if _, err := fA.WriteAt(ctx, 0, []byte("seed")); err != nil {
+				t.Fatalf("seed write: %v", err)
+			}
+			if err := wb.Drain(ctx); err != nil {
+				t.Fatalf("seed drain: %v", err)
+			}
+			realA := resolveBackendIno(wb, attrA.Ino)
+
+			peerPayload := []byte("PEER-CLEAN-RACE")
+			truncDone := make(chan struct{})
+			resumeOpen := make(chan struct{})
+			var tdOnce, roOnce sync.Once
+			unblock := func() { roOnce.Do(func() { close(resumeOpen) }) }
+			t.Cleanup(unblock)
+			var truncRev int64
+			hook.mu.Lock()
+			hook.onOpen = func(octx context.Context, ino uint64, flags uint32, base func(context.Context) (inofs.File, error)) (inofs.File, error) {
+				f, oerr := base(octx)
+				if oerr == nil && ino == realA && int(flags)&os.O_TRUNC != 0 {
+					tdOnce.Do(func() {
+						tAttr, _ := hook.mem.GetAttr(octx, realA)
+						truncRev = tAttr.Revision
+						_, _ = hook.mem.WriteAt(octx, realA, 0, peerPayload)
+						close(truncDone)
+						<-resumeOpen
+					})
+				}
+				return f, oerr
+			}
+			hook.mu.Unlock()
+
+			openRes := make(chan struct {
+				f   inofs.File
+				err error
+			}, 1)
+			go func() {
+				f, oerr := wb.Open(ctx, attrA.Ino, uint32(os.O_RDWR|os.O_TRUNC))
+				openRes <- struct {
+					f   inofs.File
+					err error
+				}{f, oerr}
+			}()
+			<-truncDone
+			hook.mu.Lock()
+			hook.onOpen = nil
+			hook.mu.Unlock()
+
+			// Concurrent WriteAt on clean inode creates buf capturing peer's R+2 while Open(O_TRUNC) is paused.
+			if _, err := fA.WriteAt(ctx, 0, []byte("concurrent")); err != nil {
+				unblock()
+				t.Fatalf("concurrent WriteAt: %v", err)
+			}
+			unblock()
+			res := <-openRes
+			if res.err != nil {
+				t.Fatalf("Open(O_TRUNC): %v", res.err)
+			}
+			t.Cleanup(func() { _ = res.f.Release(ctx) })
+
+			// Open(O_TRUNC) wiped buf and set truncateFloor=0; baseRevision must be truncRev (R+1), NOT peer's R+2.
+			if err := res.f.Fsync(ctx, false); err != nil {
+				t.Fatalf("interactive Fsync: %v", err)
+			}
+			wb.mu.Lock()
+			stageFile := ""
+			if cur := wb.inodes[realA]; cur != nil {
+				stageFile = cur.stageFile
+			}
+			wb.mu.Unlock()
+			rd, err := wb.stage.verifyAndOpen(stageFile)
+			if err != nil {
+				t.Fatalf("verifyAndOpen: %v", err)
+			}
+			rd.close()
+			if !rd.meta.hasBaseRevision() || rd.meta.BaseRevision != truncRev {
+				t.Fatalf("WAL BaseRevision = %d (has=%v), want truncRev %d",
+					rd.meta.BaseRevision, rd.meta.hasBaseRevision(), truncRev)
+			}
+
+			wb2, err := New(hook.mem, Config{
+				Policy:              PolicyWriteBack,
+				SyncMode:            SyncInteractive,
+				Exclusive:           false,
+				FlushInterval:       time.Hour,
+				FlushDebounce:       time.Hour,
+				StreamingChunkBytes: -1,
+				CacheDir:            cacheDir,
+				WriteCacheFreeRatio: -1,
+			})
+			if err != nil {
+				t.Fatalf("new wb2: %v", err)
+			}
+			t.Cleanup(func() { _ = wb2.Stop(ctx) })
+			recErr := wb2.Recover(ctx)
+			if !errors.Is(recErr, ErrRecoveryConflict) || !errors.Is(recErr, inofs.ErrConflictRevision) {
+				t.Fatalf("Recover err = %v, want ErrRecoveryConflict wrapping ErrConflictRevision", recErr)
+			}
+			got := make([]byte, len(peerPayload))
+			n, rerr := hook.mem.ReadAt(ctx, realA, 0, got)
+			if rerr != nil || n != len(peerPayload) || !bytes.Equal(got, peerPayload) {
+				t.Fatalf("backend payload = (%q, %d, %v), want peer %q preserved",
+					got[:n], n, rerr, peerPayload)
+			}
+		})
+	})
+
+	t.Run("shared_mount_paused_flush_after_open_otrunc_receipt_preserves_flush_rev", func(t *testing.T) {
+		for _, mode := range []struct {
+			name      string
+			streaming bool
+		}{
+			{name: "flush_locked_buf", streaming: false},
+			{name: "stream_flush_batch", streaming: true},
+		} {
+			for _, finishFlushBeforeOpenLock := range []bool{true, false} {
+				orderName := "flush_reply_after_open"
+				if finishFlushBeforeOpenLock {
+					orderName = "flush_reply_before_open_lock"
+				}
+				t.Run(mode.name+"/"+orderName, func(t *testing.T) {
+					ctx := context.Background()
+					hook := newToctouHookFS()
+					cacheDir := t.TempDir()
+					const chunk = 4096
+					streamChunk := int64(-1)
+					if mode.streaming {
+						streamChunk = chunk
+					}
+					wb, err := New(hook, Config{
+						Policy:                 PolicyWriteBack,
+						SyncMode:               SyncInteractive,
+						Exclusive:              false,
+						FlushInterval:          time.Hour,
+						FlushDebounce:          time.Hour,
+						StreamingChunkBytes:    streamChunk,
+						StreamingMaxBatchBytes: chunk,
+						CacheDir:               cacheDir,
+						WriteCacheFreeRatio:    -1,
+					})
+					if err != nil {
+						t.Fatalf("new wb: %v", err)
+					}
+					t.Cleanup(func() { _ = wb.Stop(ctx) })
+
+					attrA, fA, err := wb.Create(ctx, inofs.RootIno, "paused-flush-receipt.bin", 0o644, uint32(os.O_RDWR|os.O_CREATE))
+					if err != nil {
+						t.Fatalf("create: %v", err)
+					}
+					t.Cleanup(func() { _ = fA.Release(ctx) })
+					if _, err := fA.WriteAt(ctx, 0, []byte("seed")); err != nil {
+						t.Fatalf("seed write: %v", err)
+					}
+					if err := wb.Drain(ctx); err != nil {
+						t.Fatalf("seed drain: %v", err)
+					}
+					realA := resolveBackendIno(wb, attrA.Ino)
+
+					if mode.streaming {
+						if _, err := fA.WriteAt(ctx, 0, bytes.Repeat([]byte{'E'}, chunk)); err != nil {
+							t.Fatalf("write W1 stream: %v", err)
+						}
+					} else {
+						if _, err := fA.WriteAt(ctx, 0, []byte("W1-paused")); err != nil {
+							t.Fatalf("write W1: %v", err)
+						}
+					}
+					beforeCommit := make(chan struct{})
+					allowCommit := make(chan struct{})
+					afterCommit := make(chan struct{})
+					allowReply := make(chan struct{})
+					var bOnce, aOnce, acOnce, arOnce sync.Once
+					unblockAll := func() {
+						acOnce.Do(func() { close(allowCommit) })
+						arOnce.Do(func() { close(allowReply) })
+					}
+					t.Cleanup(unblockAll)
+
+					var lateFlushRev atomic.Int64
+					hook.mu.Lock()
+					hook.onWriteSegments = func(_ context.Context, ino uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
+						if ino == realA {
+							bOnce.Do(func() {
+								close(beforeCommit)
+								<-allowCommit
+							})
+						}
+						a, werr := base()
+						if ino == realA && werr == nil {
+							aOnce.Do(func() {
+								lateFlushRev.Store(a.Revision)
+								close(afterCommit)
+								<-allowReply
+							})
+						}
+						return a, werr
+					}
+					hook.mu.Unlock()
+
+					wb.mu.Lock()
+					bufA := wb.inodes[realA]
+					wb.mu.Unlock()
+					flushDone := make(chan error, 1)
+					go func() {
+						if mode.streaming {
+							if lerr := bufA.flushMu.lock(ctx, 5*time.Second); lerr != nil {
+								flushDone <- lerr
+								return
+							}
+							defer bufA.flushMu.unlock()
+							wb.streamFlushBatch(ctx, realA, bufA, chunk)
+							flushDone <- nil
+						} else {
+							flushDone <- wb.flushInode(ctx, attrA.Ino)
+						}
+					}()
+					<-beforeCommit
+
+					if finishFlushBeforeOpenLock {
+						// Keep buf alive across flush completion by buffering another write.
+						if _, err := fA.WriteAt(ctx, 0, []byte("keep-buf")); err != nil {
+							unblockAll()
+							t.Fatalf("keep-buf write: %v", err)
+						}
+					}
+
+					// Let Open(O_TRUNC) commit R+1 (receipt=R+1), then let paused flush commit R+2.
+					var openOnce sync.Once
+					var earlyFlushErr error
+					hook.mu.Lock()
+					hook.onOpen = func(octx context.Context, ino uint64, flags uint32, base func(context.Context) (inofs.File, error)) (inofs.File, error) {
+						f, oerr := base(octx)
+						if oerr == nil && ino == realA && int(flags)&os.O_TRUNC != 0 {
+							openOnce.Do(func() {
+								acOnce.Do(func() { close(allowCommit) })
+								<-afterCommit
+								if finishFlushBeforeOpenLock {
+									arOnce.Do(func() { close(allowReply) })
+									earlyFlushErr = <-flushDone
+								}
+							})
+						}
+						return f, oerr
+					}
+					hook.mu.Unlock()
+
+					tf, err := wb.Open(ctx, attrA.Ino, uint32(os.O_RDWR|os.O_TRUNC))
+					hook.mu.Lock()
+					hook.onOpen = nil
+					hook.onWriteSegments = nil
+					hook.mu.Unlock()
+					if err != nil {
+						unblockAll()
+						t.Fatalf("Open(O_TRUNC): %v", err)
+					}
+					if earlyFlushErr != nil {
+						_ = tf.Release(ctx)
+						unblockAll()
+						t.Fatalf("early flush: %v", earlyFlushErr)
+					}
+					t.Cleanup(func() { _ = tf.Release(ctx) })
+
+					if _, err := tf.WriteAt(ctx, 0, []byte("LOCAL-POST")); err != nil {
+						unblockAll()
+						t.Fatalf("post-trunc write: %v", err)
+					}
+					peerPayload := []byte("PEER-R+3-EDIT")
+					if _, err := hook.mem.WriteAt(ctx, realA, 0, peerPayload); err != nil {
+						unblockAll()
+						t.Fatalf("peer write: %v", err)
+					}
+					if !finishFlushBeforeOpenLock {
+						arOnce.Do(func() { close(allowReply) })
+						if err := <-flushDone; err != nil {
+							t.Fatalf("delayed flush: %v", err)
+						}
+					}
+
+					wantRev := lateFlushRev.Load()
+					if wantRev <= 0 {
+						t.Fatalf("lateFlushRev not recorded")
+					}
+					if err := tf.Fsync(ctx, false); err != nil {
+						t.Fatalf("interactive Fsync: %v", err)
+					}
+					wb.mu.Lock()
+					stageFile := ""
+					if cur := wb.inodes[realA]; cur != nil {
+						stageFile = cur.stageFile
+					}
+					wb.mu.Unlock()
+					rd, err := wb.stage.verifyAndOpen(stageFile)
+					if err != nil {
+						t.Fatalf("verifyAndOpen: %v", err)
+					}
+					rd.close()
+					if !rd.meta.hasBaseRevision() || rd.meta.BaseRevision != wantRev {
+						t.Fatalf("WAL BaseRevision = %d (has=%v), want lateFlushRev %d",
+							rd.meta.BaseRevision, rd.meta.hasBaseRevision(), wantRev)
+					}
+
+					wb2, err := New(hook.mem, Config{
+						Policy:              PolicyWriteBack,
+						SyncMode:            SyncInteractive,
+						Exclusive:           false,
+						FlushInterval:       time.Hour,
+						FlushDebounce:       time.Hour,
+						StreamingChunkBytes: -1,
+						CacheDir:            cacheDir,
+						WriteCacheFreeRatio: -1,
+					})
+					if err != nil {
+						t.Fatalf("new wb2: %v", err)
+					}
+					t.Cleanup(func() { _ = wb2.Stop(ctx) })
+					recErr := wb2.Recover(ctx)
+					if !errors.Is(recErr, ErrRecoveryConflict) || !errors.Is(recErr, inofs.ErrConflictRevision) {
+						t.Fatalf("Recover err = %v, want ErrRecoveryConflict wrapping ErrConflictRevision", recErr)
+					}
+					got := make([]byte, len(peerPayload))
+					n, rerr := hook.mem.ReadAt(ctx, realA, 0, got)
+					if rerr != nil || n != len(peerPayload) || !bytes.Equal(got, peerPayload) {
+						t.Fatalf("backend payload = (%q, %d, %v), want peer %q preserved",
+							got[:n], n, rerr, peerPayload)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("exclusive_mount_equal_rev_flush_and_otrunc_fallback_stat_preserves_wal_base", func(t *testing.T) {
 		for _, mode := range []struct {
 			name      string
 			streaming bool
@@ -5561,7 +6171,7 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 				wb, err := New(hook, Config{
 					Policy:                 PolicyWriteBack,
 					SyncMode:               SyncInteractive,
-					Exclusive:              false,
+					Exclusive:              true,
 					FlushInterval:          time.Hour,
 					FlushDebounce:          time.Hour,
 					StreamingChunkBytes:    streamChunk,
@@ -5609,7 +6219,7 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 				}
 				t.Cleanup(unblockAll)
 
-				var lateFlushRev int64
+				var lateFlushRev atomic.Int64
 				hook.mu.Lock()
 				hook.onWriteSegments = func(_ context.Context, ino uint64, _ []inofs.WriteSegment, _ *int64, base func() (inofs.Attr, error)) (inofs.Attr, error) {
 					if ino == realA {
@@ -5621,7 +6231,7 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 					a, werr := base()
 					if ino == realA && werr == nil {
 						aOnce.Do(func() {
-							lateFlushRev = a.Revision
+							lateFlushRev.Store(a.Revision)
 							close(afterCommit)
 							<-allowReply
 						})
@@ -5649,11 +6259,14 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 				}()
 				<-beforeCommit
 
-				// 2. Hook Open(O_TRUNC)'s follow-up GetAttr so the paused flush commits
-				//    rev N+2 AFTER Open(O_TRUNC) committed rev N+1 and BEFORE GetAttr runs.
-				//    Open(O_TRUNC) then captures buf.baseRevision == N+2 (equal to lateFlushRev).
+				// 2. Strip OpenAttrReceipt so exclusive-mode Open(O_TRUNC) exercises the
+				//    fallback GetAttr path; let paused flush commit rev N+2 AFTER Open(O_TRUNC)
+				//    committed rev N+1 and BEFORE GetAttr runs so GetAttr observes rev N+2 == lateFlushRev.
 				var gaOnce sync.Once
 				hook.mu.Lock()
+				hook.onOpen = func(_ context.Context, _ uint64, _ uint32, base func(context.Context) (inofs.File, error)) (inofs.File, error) {
+					return base(context.Background())
+				}
 				hook.onGetAttr = func(_ context.Context, ino uint64, _ int, base func() (inofs.Attr, error)) (inofs.Attr, error) {
 					if ino == realA {
 						gaOnce.Do(func() {
@@ -5667,6 +6280,7 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 
 				tf, err := wb.Open(ctx, attrA.Ino, uint32(os.O_RDWR|os.O_TRUNC))
 				hook.mu.Lock()
+				hook.onOpen = nil
 				hook.onGetAttr = nil
 				hook.onWriteSegments = nil
 				hook.mu.Unlock()
@@ -5677,6 +6291,7 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 				t.Cleanup(func() { _ = tf.Release(ctx) })
 
 				// Verify Open(O_TRUNC) captured exact revision N+2 == lateFlushRev.
+				wantRev := lateFlushRev.Load()
 				wb.mu.Lock()
 				capHas := wb.inodes[realA] != nil && wb.inodes[realA].hasBaseRevision
 				capRev := int64(0)
@@ -5684,33 +6299,16 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 					capRev = wb.inodes[realA].baseRevision
 				}
 				wb.mu.Unlock()
-				if !capHas || capRev != lateFlushRev || lateFlushRev == 0 {
+				if !capHas || capRev != wantRev || wantRev == 0 {
 					unblockAll()
-					t.Fatalf("Open(O_TRUNC) captured base = (%v, %d), want (true, %d)", capHas, capRev, lateFlushRev)
+					t.Fatalf("Open(O_TRUNC) captured base = (%v, %d), want (true, %d)", capHas, capRev, wantRev)
 				}
 
-				// 3. Buffer new local write against rev N+2, then let peer write at rev N+3.
+				// 3. Buffer new local write against rev N+2, then release delayed flush reply (rev N+2 == N+2).
 				if _, err := tf.WriteAt(ctx, 0, []byte("LOCAL-EQ")); err != nil {
 					unblockAll()
 					t.Fatalf("post-trunc write: %v", err)
 				}
-				peerPayload := []byte("PEER-EQ-N+3")
-				if _, err := hook.mem.WriteAt(ctx, realA, 0, peerPayload); err != nil {
-					unblockAll()
-					t.Fatalf("peer write: %v", err)
-				}
-				peerAttr, err := hook.mem.GetAttr(ctx, realA)
-				if err != nil {
-					unblockAll()
-					t.Fatalf("peer GetAttr: %v", err)
-				}
-				if peerAttr.Revision <= lateFlushRev {
-					unblockAll()
-					t.Fatalf("peerAttr.Revision = %d, want > lateFlushRev %d", peerAttr.Revision, lateFlushRev)
-				}
-
-				// 4. Release delayed flush reply (rev N+2 == buf.baseRevision N+2).
-				//    The equal revision must preserve buf.baseRevision == N+2 rather than clearing it.
 				arOnce.Do(func() { close(allowReply) })
 				if err := <-flushDone; err != nil {
 					t.Fatalf("delayed equal-rev flush: %v", err)
@@ -5723,13 +6321,12 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 					gotRev = wb.inodes[realA].baseRevision
 				}
 				wb.mu.Unlock()
-				if !gotHas || gotRev != lateFlushRev {
+				if !gotHas || gotRev != wantRev {
 					t.Fatalf("buf baseRevision after equal-rev flush reply = (%v, %d), want (true, %d)",
-						gotHas, gotRev, lateFlushRev)
+						gotHas, gotRev, wantRev)
 				}
 
-				// 5. Interactive Fsync must stage BaseRevision == N+2 (NOT peer's N+3),
-				//    and crash recovery must detect conflict and preserve PEER-EQ-N+3.
+				// 4. Interactive Fsync must stage BaseRevision == N+2 and recover cleanly.
 				if err := tf.Fsync(ctx, false); err != nil {
 					t.Fatalf("interactive Fsync: %v", err)
 				}
@@ -5744,15 +6341,15 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 					t.Fatalf("verifyAndOpen: %v", err)
 				}
 				rd.close()
-				if !rd.meta.hasBaseRevision() || rd.meta.BaseRevision != lateFlushRev {
-					t.Fatalf("WAL BaseRevision = %d (has=%v), want lateFlushRev %d (peerRev=%d)",
-						rd.meta.BaseRevision, rd.meta.hasBaseRevision(), lateFlushRev, peerAttr.Revision)
+				if !rd.meta.hasBaseRevision() || rd.meta.BaseRevision != wantRev {
+					t.Fatalf("WAL BaseRevision = %d (has=%v), want lateFlushRev %d",
+						rd.meta.BaseRevision, rd.meta.hasBaseRevision(), wantRev)
 				}
 
 				wb2, err := New(hook.mem, Config{
 					Policy:              PolicyWriteBack,
 					SyncMode:            SyncInteractive,
-					Exclusive:           false,
+					Exclusive:           true,
 					FlushInterval:       time.Hour,
 					FlushDebounce:       time.Hour,
 					StreamingChunkBytes: -1,
@@ -5763,18 +6360,13 @@ func TestExclusiveOpenAttrCacheEliminatesGetAttrStormAndInvalidates(t *testing.T
 					t.Fatalf("new wb2: %v", err)
 				}
 				t.Cleanup(func() { _ = wb2.Stop(ctx) })
-				recErr := wb2.Recover(ctx)
-				if !errors.Is(recErr, ErrRecoveryConflict) || !errors.Is(recErr, inofs.ErrConflictRevision) {
-					t.Fatalf("Recover err = %v, want ErrRecoveryConflict wrapping ErrConflictRevision", recErr)
+				if err := wb2.Recover(ctx); err != nil {
+					t.Fatalf("Recover after equal-rev fallback stat failed: %v", err)
 				}
-				if wb2.StagedCount() != 1 {
-					t.Fatalf("WAL should stay preserved on conflict, staged=%d", wb2.StagedCount())
-				}
-				got := make([]byte, len(peerPayload))
+				got := make([]byte, len("LOCAL-EQ"))
 				n, rerr := hook.mem.ReadAt(ctx, realA, 0, got)
-				if rerr != nil || n != len(peerPayload) || !bytes.Equal(got, peerPayload) {
-					t.Fatalf("backend payload after conflict = (%q, %d, %v), want peer %q preserved",
-						got[:n], n, rerr, peerPayload)
+				if rerr != nil || n != len("LOCAL-EQ") || string(got) != "LOCAL-EQ" {
+					t.Fatalf("recovered payload = (%q, %d, %v), want LOCAL-EQ", got[:n], n, rerr)
 				}
 			})
 		}
