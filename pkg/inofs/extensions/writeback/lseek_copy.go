@@ -236,26 +236,19 @@ func (w *FS) CopyFileRange(
 		}
 	}
 	sameInode := resSrc == resDst
+	w.mu.Unlock()
+
 	if srcClean && dstClean {
-		mutTok := w.beginDirectMutLocked(resDst)
-		contentTok := w.beginContentMutLocked(resDst)
-		w.mu.Unlock()
+		w.beginOpenAttrMut(resDst)
+		defer w.endOpenAttrMut(resDst)
 		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
-		w.mu.Lock()
-		w.endDirectMutLocked(resDst, mutTok, nil)
 		if n > 0 || err != nil {
-			w.endContentMutLocked(resDst, contentTok)
-			if buf := w.inodes[resDst]; buf != nil {
-				invalidateBufBaseAttrLocked(buf)
-			}
+			w.mu.Lock()
 			w.recordInodeFlushCommitLocked(resDst)
-		} else {
-			w.abortContentMutLocked(resDst)
+			w.mu.Unlock()
 		}
-		w.mu.Unlock()
 		return n, err
 	}
-	w.mu.Unlock()
 
 	if w.cfg.StreamingChunkBytes > 0 && effectiveLen >= w.cfg.StreamingChunkBytes {
 		if err := w.flushInodeWithTimeout(ctx, srcIno, w.cfg.commitWaitTimeout()); err != nil {
@@ -269,22 +262,15 @@ func (w *FS) CopyFileRange(
 		w.mu.Lock()
 		resSrc = w.resolveInoLocked(srcIno)
 		resDst = w.resolveInoLocked(dstIno)
-		mutTok := w.beginDirectMutLocked(resDst)
-		contentTok := w.beginContentMutLocked(resDst)
 		w.mu.Unlock()
+		w.beginOpenAttrMut(resDst)
+		defer w.endOpenAttrMut(resDst)
 		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
-		w.mu.Lock()
-		w.endDirectMutLocked(resDst, mutTok, nil)
 		if n > 0 || err != nil {
-			w.endContentMutLocked(resDst, contentTok)
-			if buf := w.inodes[resDst]; buf != nil {
-				invalidateBufBaseAttrLocked(buf)
-			}
+			w.mu.Lock()
 			w.recordInodeFlushCommitLocked(resDst)
-		} else {
-			w.abortContentMutLocked(resDst)
+			w.mu.Unlock()
 		}
-		w.mu.Unlock()
 		return n, err
 	}
 

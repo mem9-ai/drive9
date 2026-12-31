@@ -1328,6 +1328,8 @@ func (w *FS) Recover(ctx context.Context) error {
 	}
 	w.recoverRunMu.Lock()
 	defer w.recoverRunMu.Unlock()
+	w.beginOpenAttrMut(0)
+	defer w.endOpenAttrMut(0)
 
 	walFiles, tmpRemoved, err := w.stage.scanForRecovery()
 	if err != nil {
@@ -1339,17 +1341,6 @@ func (w *FS) Recover(ctx context.Context) error {
 		w.setRecoverStats(stats)
 		return nil
 	}
-
-	w.mu.Lock()
-	mutTok := w.beginDirectMutLocked(0)
-	contentTok := w.beginContentMutLocked(0)
-	w.mu.Unlock()
-	defer func() {
-		w.mu.Lock()
-		w.endDirectMutLocked(0, mutTok, nil)
-		w.endContentMutLocked(0, contentTok)
-		w.mu.Unlock()
-	}()
 
 	resolver, hasResolver := inofs.As[inofs.NodeIDResolver](w.Inner)
 	if !hasResolver {

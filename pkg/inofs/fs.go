@@ -218,66 +218,6 @@ func LookupPinFrom(ctx context.Context) *LookupPinReceipt {
 	return r
 }
 
-// OpenAttrReceipt is carried via WithOpenAttrReceipt so a backend performing
-// Open(O_TRUNC) can report the exact post-truncate Attr (including its
-// server-assigned Revision) directly to upper layers (such as writeback)
-// without a racy follow-up GetAttr RPC.
-type OpenAttrReceipt struct {
-	mu   sync.Mutex
-	attr Attr
-	set  bool
-}
-
-// NewOpenAttrReceipt constructs an empty receipt for one Open call.
-func NewOpenAttrReceipt() *OpenAttrReceipt {
-	return &OpenAttrReceipt{}
-}
-
-// RecordAttr records the authoritative post-open/post-truncate Attr observed by
-// the backend for the open operation.
-func (r *OpenAttrReceipt) RecordAttr(attr Attr) {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	r.attr = attr
-	r.set = true
-	r.mu.Unlock()
-}
-
-// Attr returns the recorded Attr and true if the backend reported one.
-func (r *OpenAttrReceipt) Attr() (Attr, bool) {
-	if r == nil {
-		return Attr{}, false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.attr, r.set
-}
-
-type openAttrReceiptCtxKey struct{}
-
-// WithOpenAttrReceipt derives a context carrying receipt for Open(O_TRUNC)
-// revision handoff.
-func WithOpenAttrReceipt(ctx context.Context, receipt *OpenAttrReceipt) context.Context {
-	if receipt == nil {
-		return ctx
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, openAttrReceiptCtxKey{}, receipt)
-}
-
-// OpenAttrReceiptFrom extracts any OpenAttrReceipt attached to ctx.
-func OpenAttrReceiptFrom(ctx context.Context) *OpenAttrReceipt {
-	if ctx == nil {
-		return nil
-	}
-	r, _ := ctx.Value(openAttrReceiptCtxKey{}).(*OpenAttrReceipt)
-	return r
-}
-
 // WriteCASOptions attaches optional server-enforced compare-and-swap,
 // idempotency, and timestamp controls to a context passed through Filesystem
 // write paths (WriteSegments, WriteAt, SetAttr) without bypassing middleware
