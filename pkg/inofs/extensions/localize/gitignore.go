@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
+	"syscall"
 
 	"github.com/mem9-ai/drive9/pkg/inofs"
 	"github.com/mem9-ai/drive9/pkg/pathutil"
@@ -146,6 +148,9 @@ func (l *FS) loadIgnoreRules(ctx context.Context, root, dir string) *ignoreRules
 		sources = append(sources, d+":"+body)
 		bodies = append(bodies, body)
 	}
+	if ctx.Err() != nil && inofs.RouteQueryFrom(ctx) != nil {
+		return nil
+	}
 	fp := fmt.Sprintf("%s|%v", root, sources)
 
 	l.ignoreMu.Lock()
@@ -179,62 +184,85 @@ func (l *FS) repoRoot(ctx context.Context, dir string) (string, bool) {
 	if ok {
 		return root, root != ""
 	}
-	cur := dir
-	for {
-		marker := l.hasGitMarker(ctx, cur)
+	cacheable := true
+	for cur := dir; ; cur = pathutil.DirOf(cur) {
+		marker, err := l.hasGitMarker(ctx, cur)
+		if err != nil {
+			cacheable = false
+			if reject := inofs.RouteQueryFrom(ctx); reject != nil {
+				reject(err)
+			}
+		}
 		if ctx.Err() != nil && inofs.RouteQueryFrom(ctx) != nil {
 			return "", false
 		}
 		if marker {
-			l.ignoreMu.Lock()
-			if len(l.repoRoots) >= maxRepoRootCache {
-				clear(l.repoRoots)
-			}
-			l.repoRoots[dir] = cur
-			l.ignoreMu.Unlock()
-			return cur, true
+			root = cur
+			break
 		}
 		if cur == "/" || cur == "" {
 			break
 		}
-		cur = pathutil.DirOf(cur)
 	}
-	l.ignoreMu.Lock()
-	if len(l.repoRoots) >= maxRepoRootCache {
-		clear(l.repoRoots)
+	if cacheable {
+		l.ignoreMu.Lock()
+		if len(l.repoRoots) >= maxRepoRootCache {
+			clear(l.repoRoots)
+		}
+		l.repoRoots[dir] = root
+		l.ignoreMu.Unlock()
 	}
-	l.repoRoots[dir] = ""
-	l.ignoreMu.Unlock()
-	return "", false
+	return root, root != ""
 }
 
-func (l *FS) hasGitMarker(ctx context.Context, dir string) bool {
-	if l.Inner != nil {
-		if dirIno, ok := l.resolveRemoteDir(ctx, dir); ok {
-			if _, err := l.Inner.Lookup(ctx, dirIno, ".git"); err == nil {
-				return true
-			}
-		}
+// A missing component or a non-directory ancestor confirms absence.
+func ignoreLookupError(err error) error {
+	if errors.Is(err, inofs.ErrNotFound) || errors.Is(err, inofs.ErrNotDir) ||
+		errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return nil
+	}
+	return err
+}
+
+func (l *FS) lookupIgnoreEntry(ctx context.Context, dir, name string) (inofs.Attr, error) {
+	ino, err := l.lookupRemoteDir(ctx, dir)
+	if err != nil {
+		return inofs.Attr{}, err
+	}
+	return l.Inner.Lookup(ctx, ino, name)
+}
+
+func (l *FS) hasGitMarker(ctx context.Context, dir string) (bool, error) {
+	_, err := l.lookupIgnoreEntry(ctx, dir, ".git")
+	if err == nil {
+		return true, nil
 	}
 	if l.overlay != nil {
-		if _, err := l.overlay.Lstat(joinDir(dir, ".git")); err == nil {
-			return true
+		if _, localErr := l.overlay.Lstat(joinDir(dir, ".git")); localErr == nil {
+			return true, nil
+		} else if cause := ignoreLookupError(localErr); cause != nil {
+			return false, cause
 		}
 	}
-	return false
+	return false, ignoreLookupError(err)
 }
 
 // resolveRemoteDir resolves a canonical directory viewPath to its remote
 // directory inode using dirCache and walking missing segments via Inner.Lookup.
 func (l *FS) resolveRemoteDir(ctx context.Context, dirPath string) (uint64, bool) {
+	ino, err := l.lookupRemoteDir(ctx, dirPath)
+	return ino, err == nil
+}
+
+func (l *FS) lookupRemoteDir(ctx context.Context, dirPath string) (uint64, error) {
 	if l.Inner == nil {
-		return 0, false
+		return 0, inofs.ErrNotFound
 	}
 	if dirPath == "" || dirPath == "/" {
-		return inofs.RootIno, true
+		return inofs.RootIno, nil
 	}
 	if ino, ok := l.dirs.inoOf(dirPath); ok {
-		return ino, true
+		return ino, nil
 	}
 	// Walk upward until we hit a cached remote ancestor (at worst "/").
 	var tail []string
@@ -252,14 +280,17 @@ func (l *FS) resolveRemoteDir(ctx context.Context, dirPath string) (uint64, bool
 	for i := len(tail) - 1; i >= 0; i-- {
 		seg := tail[i]
 		attr, err := l.Inner.Lookup(ctx, curIno, seg)
-		if err != nil || attr.Kind != inofs.KindDir {
-			return 0, false
+		if err != nil {
+			return 0, err
+		}
+		if attr.Kind != inofs.KindDir {
+			return 0, inofs.ErrNotDir
 		}
 		cur = joinDir(cur, seg)
 		curIno = attr.Ino
 		l.dirs.record(curIno, cur)
 	}
-	return curIno, true
+	return curIno, nil
 }
 
 func (l *FS) readIgnoreFile(ctx context.Context, viewPath string, allowOverlayFallback bool) (string, bool) {
@@ -270,19 +301,29 @@ func (l *FS) readIgnoreFile(ctx context.Context, viewPath string, allowOverlayFa
 		return cached.body, cached.exists
 	}
 
-	body, exists := l.fetchInnerIgnoreFile(ctx, viewPath)
+	body, exists, err := l.fetchInnerIgnoreFile(ctx, viewPath)
 	if ctx.Err() != nil && inofs.RouteQueryFrom(ctx) != nil {
 		return "", false
 	}
 	if !exists && allowOverlayFallback && l.overlay != nil {
-		if abs, err := l.overlay.abs(viewPath); err == nil {
-			if data, rerr := os.ReadFile(abs); rerr == nil {
-				if len(data) > maxIgnoreFileBytes {
-					data = data[:maxIgnoreFileBytes]
-				}
-				body, exists = string(data), true
+		abs, localErr := l.overlay.abs(viewPath)
+		if localErr == nil {
+			var data []byte
+			data, localErr = os.ReadFile(abs)
+			if localErr == nil {
+				body, exists = string(data[:min(len(data), maxIgnoreFileBytes)]), true
 			}
 		}
+		if err == nil {
+			err = ignoreLookupError(localErr)
+		}
+	}
+	// Ordinary operations keep their best-effort result, but retries must read again.
+	if err != nil {
+		if reject := inofs.RouteQueryFrom(ctx); reject != nil {
+			reject(err)
+		}
+		return body, exists
 	}
 
 	l.ignoreMu.Lock()
@@ -294,22 +335,15 @@ func (l *FS) readIgnoreFile(ctx context.Context, viewPath string, allowOverlayFa
 	return body, exists
 }
 
-func (l *FS) fetchInnerIgnoreFile(ctx context.Context, viewPath string) (string, bool) {
-	if l.Inner == nil {
-		return "", false
-	}
+func (l *FS) fetchInnerIgnoreFile(ctx context.Context, viewPath string) (string, bool, error) {
 	parent, base := pathutil.SplitParent(viewPath)
-	dirIno, ok := l.resolveRemoteDir(ctx, parent)
-	if !ok {
-		return "", false
-	}
-	attr, err := l.Inner.Lookup(ctx, dirIno, base)
+	attr, err := l.lookupIgnoreEntry(ctx, parent, base)
 	if err != nil || attr.Kind != inofs.KindRegular {
-		return "", false
+		return "", false, ignoreLookupError(err)
 	}
 	l.trackIgnoreFileIno(attr.Ino, viewPath)
 	if attr.Size <= 0 {
-		return "", true
+		return "", true, nil
 	}
 	limit := attr.Size
 	if limit > maxIgnoreFileBytes {
@@ -322,17 +356,17 @@ func (l *FS) fetchInnerIgnoreFile(ctx context.Context, viewPath string) (string,
 		if n > 0 {
 			off += int64(n)
 		}
-		if rerr != nil {
-			if errors.Is(rerr, inofs.ErrNotFound) {
-				return "", false
-			}
-			break
+		if errors.Is(rerr, inofs.ErrNotFound) {
+			return "", false, rerr
 		}
-		if n == 0 {
-			break
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return string(buf[:off]), true, rerr
+		}
+		if off < limit && (n == 0 || rerr != nil) {
+			return string(buf[:off]), true, io.ErrUnexpectedEOF
 		}
 	}
-	return string(buf[:off]), true
+	return string(buf), true, nil
 }
 
 /* Gitignore Cache Tracking and Invalidation */
