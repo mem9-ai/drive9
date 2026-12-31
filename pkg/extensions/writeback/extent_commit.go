@@ -81,7 +81,7 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	// already uses extent layout — classic 0-byte PUT is rejected on extent files.
 	if entry.Kind == staging.PendingOverwrite && entry.Size <= 0 && expectedRevision > 0 && cq.client != nil {
 		st, statErr := cq.client.StatCtx(ctx, apiPath)
-		if overwriteTargetChanged(cq.overwriteModeResource(entry), st, statErr) {
+		if id, err := cq.overwriteModeResource(entry); err != nil || overwriteTargetChanged(id, st, statErr) {
 			return 0, true, client.ErrResourceMismatch
 		}
 		if statErr == nil && st != nil && st.ContentLayout == client.ContentLayoutExtent {
@@ -123,8 +123,8 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	} else {
 		st, statErr = cq.client.StatCtx(ctx, apiPath)
 	}
-	expectedRes := cq.overwriteModeResource(entry)
-	if overwriteTargetChanged(expectedRes, st, statErr) {
+	expectedRes, err := cq.overwriteModeResource(entry)
+	if err != nil || overwriteTargetChanged(expectedRes, st, statErr) {
 		return 0, true, client.ErrResourceMismatch
 	}
 	replacedEmpty := false

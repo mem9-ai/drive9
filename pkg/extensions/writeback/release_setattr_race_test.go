@@ -464,6 +464,43 @@ func newChmodStageStack(t *testing.T, b http.Handler, track pendingGenSource, di
 	return ch, wb, resume
 }
 
+// PutWithBaseRevAndMode omits base_resource_id, just as the pre-upgrade
+// writer did. An unwired pending index writes .meta instead of the WAL.
+func stageLegacyOverwrite(t *testing.T, wb *Writeback, path string, metaFile, hasMode bool) {
+	t.Helper()
+	data := []byte("mine")
+	size := int64(len(data))
+	var mode uint32
+	if hasMode {
+		mode = 0o600
+	}
+	if wb.wbCache != nil {
+		if err := wb.wbCache.PutWithBaseRevAndMode(path, data, size, staging.PendingOverwrite, 1, mode, hasMode); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	st := wb.opts.Staging
+	if err := st.Shadow.WriteFull(path, data, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Shadow.Sync(path); err != nil {
+		t.Fatal(err)
+	}
+	idx := st.Pending
+	if metaFile {
+		var err error
+		idx, err = staging.NewPendingIndex(st.Pending.Dir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(idx.Close)
+	}
+	if _, err := idx.PutWithBaseRevAndMode(path, size, staging.PendingOverwrite, 1, mode, hasMode); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestChmodOverwriteRecoveryRejectsReplacement(t *testing.T) {
 	const path = "/chmod-restart"
 	for _, tc := range []struct {
@@ -471,7 +508,14 @@ func TestChmodOverwriteRecoveryRejectsReplacement(t *testing.T) {
 		track      pendingGenSource
 		updateMode bool
 		fsync      bool
+		legacy     bool
+		metaFile   bool
 	}{
+		{name: "queue/pre-upgrade-meta", track: pendingGenQueue, legacy: true, metaFile: true},
+		{name: "queue/pre-upgrade-wal", track: pendingGenQueue, legacy: true},
+		{name: "cache/pre-upgrade", track: pendingGenCache, legacy: true},
+		{name: "queue/pre-upgrade-late-mode", track: pendingGenQueue, legacy: true, updateMode: true},
+		{name: "cache/pre-upgrade-late-mode", track: pendingGenCache, legacy: true, updateMode: true},
 		{name: "queue/flush", track: pendingGenQueue},
 		{name: "queue/fsync", track: pendingGenQueue, fsync: true},
 		{name: "queue/update-mode", track: pendingGenQueue, updateMode: true},
@@ -483,11 +527,16 @@ func TestChmodOverwriteRecoveryRejectsReplacement(t *testing.T) {
 			backend := testbackend.NewBackend()
 			backend.Seed(path, []byte("old"))
 			oldID := backend.ObjectID(path)
+			modeOnDisk := !tc.legacy || !tc.updateMode
 
 			// Subtest cleanup stops the workers and closes the ledger before
 			// restart. Cancel only the in-memory work, leaving the WAL intact.
 			if !t.Run("stage", func(t *testing.T) {
 				ch, wb, _ := newChmodStageStack(t, backend, tc.track, dir)
+				if tc.legacy {
+					stageLegacyOverwrite(t, wb, path, tc.metaFile, modeOnDisk)
+					return
+				}
 				t.Cleanup(func() {
 					for _, cancel := range wb.queue.cancelPathEntries(path) {
 						cancel()
@@ -550,31 +599,81 @@ func TestChmodOverwriteRecoveryRejectsReplacement(t *testing.T) {
 				}
 				backend.ServeHTTP(w, r)
 			})
-			_, wb, resume := newChmodStageStack(t, handler, tc.track, dir)
+			ch, wb, resume := newChmodStageStack(t, handler, tc.track, dir)
 			wb.opts.Client.SetSmallFileThresholdForTests(client.DefaultSmallFileThreshold)
 			if tc.track == pendingGenQueue {
 				if err := wb.opts.Staging.Recover(); err != nil {
 					t.Fatal(err)
 				}
 			}
-			m, track := wb.pendingMetaTrack(path)
-			if track != tc.track || m == nil || m.Kind != staging.PendingOverwrite || m.BaseRev != 1 ||
-				m.BaseResourceID != oldID || m.ResourceID != "" || !m.HasMode || m.Mode != 0o600 {
-				t.Fatalf("recovered track %d meta = %+v, want overwrite of %q at revision 1 with mode 0600", track, m, oldID)
+			wantID, wantPUTs := oldID, 1
+			if tc.legacy {
+				wantID, wantPUTs = "", 0
 			}
-			resume()
-			if tc.track == pendingGenQueue {
-				wb.queue.RecoverPending()
-			} else {
-				wb.uploader.RecoverPending()
+			m, track := wb.pendingMetaTrack(path)
+			if track != tc.track || !m.Recovered() || m.Kind != staging.PendingOverwrite || m.BaseRev != 1 ||
+				m.BaseResourceID != wantID || m.ResourceID != "" || m.HasMode != modeOnDisk || m.HasMode && m.Mode != 0o600 {
+				t.Fatalf("unexpected recovered metadata: %+v (track %d)", m, track)
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
+			if tc.track == pendingGenQueue {
+				wb.queue.RecoverPending()
+				if !modeOnDisk {
+					// The worker cannot take its path lock until resume.
+					if err := wb.opts.Staging.Pending.UpdateMode(path, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					// A caller rebuilding the entry from the older snapshot
+					// must also honor the matching index record.
+					entry := &CommitEntry{Path: path, Kind: m.Kind, Size: m.Size, BaseRev: m.BaseRev, PendingIndexGen: m.PutGen()}
+					if wb.queue.batchWriteEligible(entry) {
+						t.Error("recovered chmod was eligible for batch write")
+					}
+					if _, err := wb.queue.uploadEntry(ctx, entry); !errors.Is(err, client.ErrResourceMismatch) {
+						t.Errorf("upload with stale entry = %v, want resource mismatch", err)
+					}
+				} else if tc.legacy && wb.queue.HasPath(path) {
+					t.Error("queued an overwrite without its original resource ID")
+				}
+			} else if !modeOnDisk {
+				if err := wb.wbCache.UpdateMode(path, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := wb.uploader.uploadData(ctx, m, []byte("mine"), 1, &client.CreateFileResult{}); !errors.Is(err, client.ErrResourceMismatch) {
+					t.Errorf("upload with stale metadata = %v, want resource mismatch", err)
+				}
+				wb.uploader.Submit(path)
+			} else {
+				wb.uploader.RecoverPending()
+			}
+			resume()
 			if err := wb.Drain(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if reqs := backend.Requests(); reqs["PUT /v1/fs"+path] != 1 || reqs["POST /v2/meta/setattr"] != 0 {
-				t.Errorf("expected one PUT and no chmod, got %v", reqs)
+			if tc.legacy {
+				if tc.track == pendingGenCache {
+					if err := wb.uploader.UploadSync(ctx, path); !errors.Is(err, client.ErrResourceMismatch) {
+						t.Errorf("UploadSync = %v, want resource mismatch", err)
+					}
+					if got, ok := wb.wbCache.Get(path); !ok || string(got) != "mine" {
+						t.Errorf("preserved cache = %q, ok = %v", got, ok)
+					}
+				} else if got, err := wb.opts.Staging.Shadow.ReadAll(path); err != nil || string(got) != "mine" {
+					t.Errorf("preserved shadow = %q, err = %v", got, err)
+				}
+				for _, op := range []*fs.Op{
+					{Kind: fs.OpCreate, Path: path, Flags: syscall.O_WRONLY | syscall.O_APPEND},
+					{Kind: fs.OpSetAttr, Path: path, Size: -1, Mode: 0o700, HasMode: true},
+					{Kind: fs.OpRename, Path: path, Path2: "/moved"},
+				} {
+					if _, err := ch.Dispatch(ctx, op); !errors.Is(err, client.ErrResourceMismatch) {
+						t.Errorf("%v = %v, want resource mismatch", op.Kind, err)
+					}
+				}
+			}
+			if reqs := backend.Requests(); reqs["PUT /v1/fs"+path] != wantPUTs || reqs["POST /v2/meta/setattr"] != 0 {
+				t.Errorf("expected %d PUTs and no chmod, got %v", wantPUTs, reqs)
 			}
 			if n, ok := backend.Node(path); !ok || n.ResourceID != peerID || n.Rev != 1 || string(n.Data) != "peer" || n.Mode != 0o644 {
 				t.Errorf("replacement changed on recovery: %+v", n)
@@ -586,7 +685,8 @@ func TestChmodOverwriteRecoveryRejectsReplacement(t *testing.T) {
 					t.Errorf("terminal failure = %v, want resource mismatch", err)
 				}
 			}
-			if m, ok := wb.pendingMeta(path); !ok || m.Kind != wantKind || m.BaseResourceID != oldID || m.ResourceID != "" {
+			if m, _ := wb.pendingMeta(path); !m.Recovered() || m.Kind != wantKind || m.BaseResourceID != wantID ||
+				m.ResourceID != "" || !m.HasMode || m.Mode != 0o600 {
 				t.Errorf("lost or retargeted recovered overwrite: %+v", m)
 			}
 		})

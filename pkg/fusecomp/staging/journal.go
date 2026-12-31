@@ -251,12 +251,10 @@ func ReplayJournalIntoPending(j *Journal, idx *PendingIndex, shadows *ShadowStor
 		if e.BaseRev == 0 {
 			kind = PendingNew
 		}
-		var err error
-		if e.ShadowSpill {
-			_, err = idx.PutShadowSpill(path, e.Length, kind, e.BaseRev)
-		} else {
-			_, err = idx.PutWithBaseRev(path, e.Length, kind, e.BaseRev)
-		}
+		_, err := idx.putInternal(WriteBackMeta{
+			Path: path, Size: e.Length, Kind: kind, BaseRev: e.BaseRev,
+			ShadowSpill: e.ShadowSpill, recovered: true,
+		})
 		if err != nil {
 			return fmt.Errorf("journal replay resurrect %s: %w", path, err)
 		}

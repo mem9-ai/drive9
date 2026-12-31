@@ -183,7 +183,7 @@ func (idx *PendingIndex) RecoverFromDisk() error {
 		if err != nil {
 			continue
 		}
-		var meta WriteBackMeta
+		meta := WriteBackMeta{recovered: true}
 		if err := json.Unmarshal(raw, &meta); err != nil {
 			// Corrupt meta — remove it.
 			eclipsed = append(eclipsed, filepath.Join(idx.dir, name))
@@ -313,6 +313,7 @@ func (idx *PendingIndex) PutShadowSpillWithModeAndLineage(remotePath string, siz
 // PutLiveSnapshot publishes a writer's shadow and its overwrite preconditions
 // in one pending record. Only the snapshot lineage is process-local.
 func (idx *PendingIndex) PutLiveSnapshot(meta WriteBackMeta) (uint64, error) {
+	meta.recovered = false
 	meta.lineageTrusted = true
 	return idx.putInternal(meta)
 }
@@ -1865,7 +1866,7 @@ func (idx *PendingIndex) putInternal(meta WriteBackMeta) (uint64, error) {
 // until compaction drops it behind the path's commit marker, so re-publishing
 // the .meta file would be redundant.
 func (idx *PendingIndex) publishRecoveredMeta(metaBytes []byte) error {
-	var meta WriteBackMeta
+	meta := WriteBackMeta{recovered: true}
 	if err := json.Unmarshal(metaBytes, &meta); err != nil {
 		return fmt.Errorf("recovered meta unmarshal: %w", err)
 	}

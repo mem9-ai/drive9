@@ -1725,6 +1725,12 @@ func (cq *CommitQueue) snapshotLocked() CommitQueueSnapshot {
 // recoveredEntry classifies and fences a recovered publication identically
 // for startup and late shutdown recovery. Unusable bytes become conflicts.
 func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
+	return cq.pendingEntry(path, true)
+}
+
+// Rename and unlink rollback also rebuild entries from the index. A live
+// payload on a legacy server can still be retried without a resource ID.
+func (cq *CommitQueue) pendingEntry(path string, recovering bool) *CommitEntry {
 	meta, ok := cq.index.GetMeta(path)
 	if !ok || meta.LayerClean {
 		return nil
@@ -1752,7 +1758,7 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 		PayloadBaseRev:    meta.BaseRev,
 		PayloadBaseRevSet: true,
 		PendingIndexGen:   meta.PutGen(),
-		recovered:         true,
+		recovered:         recovering || meta.Recovered(),
 	}
 	if meta.Kind == staging.PendingChmod {
 		// The shadow is only needed for generation-scoped cleanup. Never
@@ -1780,6 +1786,11 @@ func (cq *CommitQueue) recoveredEntry(path string) *CommitEntry {
 		return nil
 	}
 	shadowGen := cq.index.RecoverShadowSource(path, meta.PutGen(), cq.shadows)
+	if entry.recovered && meta.Kind == staging.PendingOverwrite && meta.HasMode && meta.BaseResourceID == "" {
+		// A positive revision alone cannot identify the pre-crash inode.
+		cq.onCommitTerminalFailure(entry, client.ErrResourceMismatch)
+		return nil
+	}
 	if meta.Kind == staging.PendingOverwrite && meta.BaseRev <= 0 {
 		safeLogPrintf("commit queue: skip legacy pending overwrite without base revision for %s", path)
 		return nil
@@ -2017,7 +2028,7 @@ func (cq *CommitQueue) finishCancelPathLocked(path string, preserveLocal bool, a
 	// retryable without a restart, and report the unlink as failed — the
 	// caller must not acknowledge a deletion a restart would undo.
 	if cq.index != nil && cq.shadows.Has(path) {
-		if entry := cq.recoveredEntry(path); entry != nil {
+		if entry := cq.pendingEntry(path, false); entry != nil {
 			if enqErr := cq.Enqueue(entry); enqErr != nil {
 				safeLogPrintf("commit queue: re-driving %s after the failed unlink rollback failed: %v", path, enqErr)
 			}
@@ -2543,20 +2554,38 @@ func (cq *CommitQueue) canAddToBatch(entry *CommitEntry, seenPaths map[string]st
 	return totalBytes+entry.Size <= cfg.maxBytes
 }
 
-// UpdateMode may attach a chmod after enqueue without changing the payload.
-func (cq *CommitQueue) overwriteModeResource(entry *CommitEntry) string {
+// UpdateMode can attach a chmod to the same payload after enqueue. Live
+// writes to older servers can lack an ID, but replay cannot safely infer
+// the original inode from a new stat or the upload reply.
+func resolveOverwriteModeResource(baseID string, hasMode, recovered bool, cur *staging.WriteBackMeta) (string, error) {
+	if cur != nil {
+		baseID = cmp.Or(baseID, cur.BaseResourceID)
+		hasMode = hasMode || cur.HasMode
+		recovered = recovered || cur.Recovered()
+	}
+	if !hasMode {
+		return "", nil
+	}
+	if recovered && baseID == "" {
+		return "", client.ErrResourceMismatch
+	}
+	return baseID, nil
+}
+
+func (cq *CommitQueue) overwriteModeResource(entry *CommitEntry) (string, error) {
 	if entry == nil || entry.Kind != staging.PendingOverwrite {
-		return ""
+		return "", nil
 	}
 	if entry.HasMode && entry.BaseResourceID != "" {
-		return entry.BaseResourceID
+		return entry.BaseResourceID, nil
 	}
+	var cur *staging.WriteBackMeta
 	if cq.index != nil && entry.putGen() != 0 {
-		if m, ok := cq.index.GetMeta(entry.Path); ok && m.PutGen() == entry.putGen() && (entry.HasMode || m.HasMode) {
-			return cmp.Or(entry.BaseResourceID, m.BaseResourceID)
+		if m, ok := cq.index.GetMeta(entry.Path); ok && m.PutGen() == entry.putGen() {
+			cur = m
 		}
 	}
-	return ""
+	return resolveOverwriteModeResource(entry.BaseResourceID, entry.HasMode, entry.recovered, cur)
 }
 
 func (cq *CommitQueue) batchWriteEligible(entry *CommitEntry) bool {
@@ -2564,7 +2593,7 @@ func (cq *CommitQueue) batchWriteEligible(entry *CommitEntry) bool {
 		return false
 	}
 	// Batch items cannot bind the upload to an inode.
-	if entry.createID != "" || entry.created.Revision > 0 || cq.overwriteModeResource(entry) != "" {
+	if id, err := cq.overwriteModeResource(entry); err != nil || id != "" || entry.createID != "" || entry.created.Revision > 0 {
 		return false
 	}
 	if cq.closeSync && !cq.client.CachedBatchWriteModeSupported() && needsModeCreate(entry.Kind, entry.BaseRev, entry.HasMode, entry.Mode) {
@@ -2683,7 +2712,12 @@ func (cq *CommitQueue) commitBatch(entries []*CommitEntry) {
 		obsEpoch := cq.currentClassicEpoch()
 		for _, entry := range entries {
 			// UpdateMode can run while the batch waits for its path locks.
-			if cq.overwriteModeResource(entry) != "" {
+			var id string
+			id, err = cq.overwriteModeResource(entry)
+			if err != nil {
+				break
+			}
+			if id != "" {
 				err = fmt.Errorf("batch write cannot bind %s to its inode", entry.Path)
 				break
 			}
@@ -2821,6 +2855,13 @@ func (cq *CommitQueue) fallbackBatchEntries(entries []*CommitEntry) {
 func (cq *CommitQueue) validateEntryPayloadFreshCtx(ctx context.Context, entry *CommitEntry) error {
 	if entry == nil {
 		return nil
+	}
+	// Single uploads and both conflict resolvers validate before probing
+	// the remote. Never use a replacement's stat as proof of identity.
+	if entry.Kind == staging.PendingOverwrite && entry.BaseResourceID == "" {
+		if _, err := cq.overwriteModeResource(entry); err != nil {
+			return err
+		}
 	}
 	payloadBaseRev := entry.payloadBaseRevision()
 	watermark := cq.effectiveDurableWatermark(entry)
@@ -3139,7 +3180,11 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		expectedRevision = entry.created.Revision
 	}
 
-	expectedRes := cmp.Or(entry.created.ResourceID, cq.overwriteModeResource(entry))
+	expectedRes, err := cq.overwriteModeResource(entry)
+	if err != nil {
+		return 0, err
+	}
+	expectedRes = cmp.Or(entry.created.ResourceID, expectedRes)
 	ctx = client.WithExpectedResource(ctx, expectedRes)
 	// Seed the sink from the reservation. Older completion replies may
 	// omit the ID, including when an extent session falls back to classic.
@@ -3337,26 +3382,28 @@ func (cq *CommitQueue) finishCommit(entry *CommitEntry, committedRev int64, appl
 	}
 	for {
 		mode, hasMode := entry.Mode, entry.HasMode
-		baseID := entry.BaseResourceID
+		var meta *staging.WriteBackMeta
 		var appliedMetaGen uint64
 		if cq.index != nil {
-			meta, ok := cq.index.GetMeta(entry.Path)
+			meta, _ = cq.index.GetMeta(entry.Path)
 			if entry.putGen() != 0 {
-				if !ok || meta.PutGen() != entry.putGen() {
+				if meta.PutGen() != entry.putGen() {
 					// A replacement owns the path, including its journal and shadow.
 					cq.removeFromQueue(entry)
 					return nil
 				}
 				appliedMetaGen = meta.Generation
 			}
-			if ok && meta.HasMode {
+			if meta != nil && meta.HasMode {
 				mode, hasMode = meta.Mode, true
-				baseID = cmp.Or(baseID, meta.BaseResourceID)
 			}
 		}
 
-		if hasMode && entry.Kind == staging.PendingOverwrite && baseID != "" && entry.LandedResourceID != baseID {
-			return client.ErrResourceMismatch
+		if hasMode && entry.Kind == staging.PendingOverwrite {
+			id, err := resolveOverwriteModeResource(entry.BaseResourceID, hasMode, entry.recovered, meta)
+			if err != nil || id != "" && entry.LandedResourceID != id {
+				return client.ErrResourceMismatch
+			}
 		}
 		if hasMode && (appliedMode == nil || mode != *appliedMode) {
 			if err := applyPostUploadMode(context.Background(), cq.client, cq.perf, cq.remotePath(entry.Path), entry.LandedResourceID, mode, policy); err != nil {
@@ -3467,7 +3514,7 @@ func (cq *CommitQueue) statForConflict(ctx context.Context, entry *CommitEntry, 
 	start := time.Now()
 	st, err := cq.client.StatCtx(ctx, apiPath)
 	cq.perf.recordRemoteOp(perfRemoteStat, err, time.Since(start), 0)
-	if overwriteTargetChanged(cq.overwriteModeResource(entry), st, err) {
+	if id, resourceErr := cq.overwriteModeResource(entry); resourceErr != nil || overwriteTargetChanged(id, st, err) {
 		return nil, client.ErrResourceMismatch
 	}
 	return st, err
@@ -3638,8 +3685,8 @@ func (cq *CommitQueue) tryAutoResolveConflict(entryCtx context.Context, entry *C
 		safeLogPrintf("commit queue: auto-resolve aborted for %s before LWW upload (canceled)", entry.Path)
 		return
 	}
-	expectedRes := cq.overwriteModeResource(entry)
-	if expectedRes != "" && stat.ResourceID != expectedRes {
+	expectedRes, err := cq.overwriteModeResource(entry)
+	if err != nil || expectedRes != "" && stat.ResourceID != expectedRes {
 		cq.finishResolveFailure(entryCtx, entry, client.ErrResourceMismatch)
 		return
 	}
@@ -4659,8 +4706,8 @@ func (cq *CommitQueue) reclaimEmptyOccupant(ctx context.Context, entry *CommitEn
 		return 0, false, nil
 	}
 	st, err := cq.client.StatCtx(ctx, apiPath)
-	expectedRes := cq.overwriteModeResource(entry)
-	if overwriteTargetChanged(expectedRes, st, err) {
+	expectedRes, resourceErr := cq.overwriteModeResource(entry)
+	if resourceErr != nil || overwriteTargetChanged(expectedRes, st, err) {
 		return 0, false, client.ErrResourceMismatch
 	}
 	if err != nil {

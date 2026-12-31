@@ -1766,7 +1766,7 @@ func (w *Writeback) PrepareOpenUnlink(ctx context.Context, p, survivor string) (
 		}
 		st := w.opts.Staging
 		if m, mok := st.Pending.GetMeta(targetPath); mok && m != nil && m.Kind != staging.PendingConflict && st.Shadow != nil && st.Shadow.Has(targetPath) && !w.queue.HasUncanceledPath(targetPath) {
-			if entry := w.queue.recoveredEntry(targetPath); entry != nil {
+			if entry := w.queue.pendingEntry(targetPath, false); entry != nil {
 				entry.PayloadBaseRev, entry.PayloadBaseRevSet = 0, false
 				if enqErr := w.queue.Enqueue(entry); enqErr != nil {
 					if errors.Is(enqErr, errLayerRolledBack) || isAborted() {
@@ -2078,7 +2078,7 @@ func (w *Writeback) PrepareOpenUnlink(ctx context.Context, p, survivor string) (
 						if isAborted() {
 							_, _ = st.Pending.MarkConflictIfGeneration(survivor, newPendingGen)
 						} else if w.queue != nil {
-							if entry := w.queue.recoveredEntry(survivor); entry != nil {
+							if entry := w.queue.pendingEntry(survivor, false); entry != nil {
 								entry.PayloadBaseRev, entry.PayloadBaseRevSet = 0, false
 								if enqErr := w.queue.Enqueue(entry); enqErr != nil {
 									if errors.Is(enqErr, errLayerRolledBack) || isAborted() {
@@ -2896,6 +2896,11 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 					return fs.Result{}, syscall.EISDIR
 				}
 			}
+		}
+		// A writable reopen (especially append) can restage the recovered
+		// bytes and mode as a fresh Put, losing their recovery provenance.
+		if op.MutatesFile() && w.recoveredModeConflict(op.Path, false) {
+			return fs.Result{}, client.ErrResourceMismatch
 		}
 		// When an active unlanded creation (PendingNew / live bufferingHandle)
 		// owns op.Path and has not yet been flushed to wbCache (or carries
@@ -3887,6 +3892,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		return res, err
 
 	case fs.OpRename:
+		if w.recoveredModeConflict(op.Path, false) {
+			return fs.Result{}, client.ErrResourceMismatch
+		}
 		if op.Path2 != "/" && strings.HasSuffix(op.Path2, "/") {
 			canonDir2, cerr := pathutil.CanonicalizeDir(op.Path2)
 			if cerr != nil {
@@ -4359,6 +4367,9 @@ func (w *Writeback) dispatch(ctx context.Context, op *fs.Op, next fs.Next) (fs.R
 		return res, nil
 
 	case fs.OpSetAttr:
+		if (op.HasMode || op.Size >= 0) && w.recoveredModeConflict(op.Path, op.HasMode) {
+			return fs.Result{}, client.ErrResourceMismatch
+		}
 		if op.HasMode && op.HasSize {
 			// A combined request (FATTR_FH | FATTR_MODE | FATTR_SIZE)
 			// carries both fields: the mode branch's early returns dropped
@@ -6630,11 +6641,11 @@ func (w *Writeback) retargetQueuedImageLocked(oldPath, newPath string, fence ren
 		return 0, fmt.Errorf("writeback: committing the live-image transfer %s -> %s: committed=%v err=%v", oldPath, newPath, committed, cerr)
 	}
 	// Re-drive the landing at the new name from the moved state.
-	entry := w.queue.recoveredEntry(newPath)
+	entry := w.queue.pendingEntry(newPath, false)
 	if entry == nil {
 		return 0, fmt.Errorf("writeback: staged image of %s could not be re-driven at %s", oldPath, newPath)
 	}
-	// The moved image keeps its LIVE staging semantics: recoveredEntry stamps
+	// The moved image keeps its LIVE staging semantics: pendingEntry stamps
 	// the restart-conservative payload-base fence (PayloadBaseRevSet), whose
 	// LWW refusal would terminally fail this entry where its original queue
 	// shape auto-resolved — a metadata-only rename must not change the
@@ -7940,6 +7951,18 @@ func (h *bufferingHandle) attrModeLocked() (uint32, bool) {
 		}
 	}
 	return h.pendingMode, h.hasPendingMode
+}
+
+// A recovered overwrite without an inode cannot safely carry a chmod,
+// including one added after restart. The queue preserves it as a conflict
+// while the cache leaves the overwrite in place. Keep both readable.
+func (w *Writeback) recoveredModeConflict(path string, addingMode bool) bool {
+	m, _ := w.pendingMeta(path)
+	if !m.Recovered() || m.LayerClean || !m.HasMode && !addingMode {
+		return false
+	}
+	return m.Kind == staging.PendingOverwrite && m.BaseResourceID == "" ||
+		m.Kind == staging.PendingConflict && m.HasMode && m.BaseRev > 0 && m.InodeID() == ""
 }
 
 // pendingMeta returns the staged image's metadata from either pending

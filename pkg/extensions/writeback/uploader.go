@@ -686,6 +686,10 @@ func (u *WriteBackUploader) RecoverPendingFilter(skip func(localPath string) boo
 		if skip != nil && skip(path) {
 			continue
 		}
+		if meta.Kind == staging.PendingOverwrite && meta.HasMode && meta.BaseResourceID == "" {
+			safeLogPrintf("writeback: preserving legacy overwrite with pending chmod for %s (missing original resource ID)", path)
+			continue
+		}
 		if meta.Kind == staging.PendingOverwrite && meta.BaseRev <= 0 {
 			skippedLegacyOverwrites++
 			safeLogPrintf("writeback: skipping legacy overwrite without base revision for %s", path)
@@ -889,17 +893,21 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	return committedRev, meta, nil
 }
 
-func (u *WriteBackUploader) overwriteModeResource(meta *staging.WriteBackMeta) string {
+func (u *WriteBackUploader) overwriteModeResource(meta *staging.WriteBackMeta) (string, error) {
 	if meta.Kind != staging.PendingOverwrite {
-		return ""
+		return "", nil
+	}
+	if meta.MissingOverwriteResource() {
+		return "", client.ErrResourceMismatch
 	}
 	if meta.HasMode && meta.BaseResourceID != "" {
-		return meta.BaseResourceID
+		return meta.BaseResourceID, nil
 	}
-	if cur, ok := u.cache.GetMeta(meta.Path); ok && cur.PutGen() == meta.PutGen() && (meta.HasMode || cur.HasMode) {
-		return cmp.Or(meta.BaseResourceID, cur.BaseResourceID)
+	cur, _ := u.cache.GetMeta(meta.Path)
+	if cur.PutGen() != meta.PutGen() {
+		cur = nil
 	}
-	return ""
+	return resolveOverwriteModeResource(meta.BaseResourceID, meta.HasMode, meta.Recovered(), cur)
 }
 
 func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision int64, created *client.CreateFileResult) (int64, error) {
@@ -918,7 +926,11 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 		}
 		expectedRevision = created.Revision
 	}
-	expectedRes := cmp.Or(created.ResourceID, u.overwriteModeResource(meta))
+	expectedRes, err := u.overwriteModeResource(meta)
+	if err != nil {
+		return 0, err
+	}
+	expectedRes = cmp.Or(created.ResourceID, expectedRes)
 	ctx = client.WithExpectedResource(ctx, expectedRes)
 	meta.ResourceID = created.ResourceID
 	ctx = client.WithCompletedResourceSink(ctx, &meta.ResourceID)
@@ -980,6 +992,9 @@ func expectedRevisionForWriteBack(meta *staging.WriteBackMeta) (int64, error) {
 	}
 	if meta.Kind == staging.PendingNew {
 		return 0, nil
+	}
+	if meta.MissingOverwriteResource() {
+		return -1, client.ErrResourceMismatch
 	}
 	if meta.BaseRev <= 0 {
 		return -1, errWriteBackBaseRevisionRequired
@@ -1247,7 +1262,7 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 		expectedRev, err := expectedRevisionForWriteBack(meta)
 		size := int64(len(data))
 		inlineOK := size == 0 || (threshold > 0 && size < threshold) || (threshold == 0 && size <= 48<<10)
-		needsSingle := u.overwriteModeResource(meta) != "" ||
+		needsSingle := meta.Kind == staging.PendingOverwrite && meta.HasMode && meta.BaseResourceID != "" ||
 			u.closeSync && !modeSupported && needsModeCreate(meta.Kind, expectedRev, meta.HasMode, meta.Mode)
 		if err != nil || meta.HasCreate() || needsSingle || !inlineOK || (meta.Kind != staging.PendingNew && meta.Kind != staging.PendingOverwrite) || totalBytes+size > maxBytes {
 			rel()
@@ -1308,9 +1323,16 @@ func (u *WriteBackUploader) tryUploadBatch(firstPath string) bool {
 	uploadStart := time.Now()
 	var results []client.BatchWriteResult
 	var err error
+	// UpdateMode can change a candidate while the batch waits to dispatch.
+	for _, c := range cands {
+		if id, resourceErr := u.overwriteModeResource(c.meta); resourceErr != nil || id != "" {
+			err = client.ErrResourceMismatch
+			break
+		}
+	}
 	if u.isSelfFenced() {
 		err = errLayerRolledBack
-	} else {
+	} else if err == nil {
 		results, err = u.client.BatchWriteCtx(ctx, remoteItems)
 	}
 	cancel()

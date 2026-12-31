@@ -209,6 +209,8 @@ type WriteBackMeta struct {
 	// Older journals can contain a remotely committed read-cache entry.
 	// Exclude it from uploads until a new local edit replaces it.
 	LayerClean bool `json:"layer_clean,omitempty"`
+	// Process-local provenance follows the payload across edits and renames.
+	recovered bool
 	// lineageTrusted is deliberately process-local and never serialized.
 	// Recovering a mutable path-keyed payload cannot prove that the bytes and
 	// JSON metadata were replaced atomically across a crash.
@@ -225,8 +227,25 @@ type WriteBackMeta struct {
 	originalPutGen uint64
 }
 
+// Recovered reports whether this payload came from disk or WAL replay.
+func (m *WriteBackMeta) Recovered() bool { return m != nil && m.recovered }
+
+// MissingOverwriteResource reports a deferred chmod whose original inode
+// cannot be identified after restart. A replacement can reuse the revision.
+func (m *WriteBackMeta) MissingOverwriteResource() bool {
+	return m.Recovered() && m.Kind == PendingOverwrite && m.HasMode && m.BaseResourceID == ""
+}
+
 func (m *WriteBackMeta) overwriteTargetChanged(resourceID string) bool {
-	return m.Kind == PendingOverwrite && m.BaseResourceID != "" && m.BaseResourceID != resourceID
+	if m.Kind != PendingOverwrite {
+		return false
+	}
+	if m.BaseResourceID == "" {
+		// A data-only upload can race UpdateMode. Its reply cannot
+		// establish which inode was edited before the restart.
+		return m.recovered
+	}
+	return m.BaseResourceID != resourceID
 }
 
 // InodeID returns the best known remote resource identity for this staged
@@ -346,7 +365,7 @@ func NewWriteBackCache(dir string) (*WriteBackCache, error) {
 		if err != nil {
 			continue
 		}
-		var meta WriteBackMeta
+		meta := WriteBackMeta{recovered: true}
 		if err := json.Unmarshal(raw, &meta); err != nil {
 			c.pruneScannedEntry(name)
 			continue
@@ -1099,7 +1118,7 @@ func (c *WriteBackCache) RebasePendingNew(remotePath string, baseRev int64, reso
 		return nil
 	}
 	rebase := meta.Kind == PendingNew && meta.BaseRev == 0 && baseRev > 0
-	bind := resourceID != "" && (rebase || meta.Kind != PendingNew && meta.InodeID() == "")
+	bind := resourceID != "" && (rebase || !meta.recovered && meta.Kind != PendingNew && meta.InodeID() == "")
 	advance := cacheGeneration != 0 && baseRev > 0 && baseRev > meta.BaseRev &&
 		(cmp.Or(meta.CacheLineageGen, meta.Generation) == cacheGeneration || slices.Contains(meta.CacheAncestorGens, cacheGeneration))
 	if !rebase && !bind && !advance {
@@ -1518,7 +1537,7 @@ func (c *WriteBackCache) ListPending() []PendingEntry {
 			if err != nil {
 				continue
 			}
-			var meta WriteBackMeta
+			meta := WriteBackMeta{recovered: true}
 			if err := json.Unmarshal(raw, &meta); err != nil {
 				c.pruneScannedEntry(name)
 				continue
@@ -1604,7 +1623,7 @@ func (c *WriteBackCache) ListPendingMetas() []WriteBackMeta {
 			if err != nil {
 				continue
 			}
-			var meta WriteBackMeta
+			meta := WriteBackMeta{recovered: true}
 			if err := json.Unmarshal(raw, &meta); err != nil {
 				c.pruneScannedEntry(name)
 				continue
