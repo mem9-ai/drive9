@@ -1440,25 +1440,38 @@ func invalidateBufBaseAttrLocked(buf *inodeBuf) {
 //     follow-up GetAttr already observed this flush's committed revision (==).
 //     Preserve buf.baseRevision so any subsequent peer edit is still detected
 //     during WAL crash recovery.
-//   - committedAttr.Revision > buf.baseRevision (outside startup Recover) proves
-//     this commit landed AFTER buf.baseRevision on the backend, so advancing
-//     buf.baseRevision to this commit's own revision preserves trusted WAL
-//     provenance across overlapping no-op direct ops (such as EOF CopyFileRange
-//     or no-op Fallocate) while still fencing against any later peer edit. If
-//     an overlapping direct content mutation actually mutates the inode or fails
-//     ambiguously, its completion path calls invalidateBufBaseAttrLocked(buf) to
-//     fail closed.
+//   - committedAttr.Revision > buf.baseRevision (outside startup Recover):
+//       * On exclusive mounts (no remote peers), or when no actual content
+//         mutation bumped buf.contentMutGen (i.e. only an in-flight direct op
+//         token such as a no-op EOF CopyFileRange or no-op Fallocate overlapped
+//         the flush), advance buf.baseRevision to committedAttr.Revision so
+//         later peer edits are still fenced while preserving single-client and
+//         overlapping no-op recovery. (If an active direct op actually mutates
+//         the inode or fails, its completion path calls
+//         invalidateBufBaseAttrLocked(buf) to fail closed.)
+//       * On shared mounts when a content mutation actually intervened
+//         (contentMutGenChanged == true, e.g. Open(O_TRUNC)), an ordinary
+//         non-CAS flush committing after the truncate can land on top of an
+//         intervening peer write (e.g. a disjoint tail). Do NOT absorb that
+//         revision into a buffer carrying a truncate floor—fail closed instead.
 //   - Otherwise (missing revision, unverified/invalidated buf base, or startup
 //     Recover in flight), invalidate buf's base revision so WAL staging fails
 //     closed rather than adopting an unattributed remote revision.
 //
 // Returns true when buf's base revision/size state was updated or invalidated.
-func (w *FS) reconcileStaleFlushBaseAttrLocked(buf *inodeBuf, committedAttr inofs.Attr, hasCommittedAttr bool) bool {
+func (w *FS) reconcileStaleFlushBaseAttrLocked(
+	buf *inodeBuf,
+	committedAttr inofs.Attr,
+	hasCommittedAttr bool,
+	contentMutGenChanged bool,
+) bool {
 	if buf.hasBaseRevision && buf.baseRevision > 0 && hasCommittedAttr && committedAttr.Revision > 0 {
 		if committedAttr.Revision <= buf.baseRevision {
 			return false
 		}
-		if committedAttr.Revision > buf.baseRevision && w.inFlightRecoverMut == 0 {
+		if committedAttr.Revision > buf.baseRevision &&
+			w.inFlightRecoverMut == 0 &&
+			(w.cfg.Exclusive || !contentMutGenChanged) {
 			updateBufCommittedAttrLocked(buf, committedAttr)
 			return true
 		}
@@ -2540,8 +2553,10 @@ func (w *FS) SetAttr(ctx context.Context, ino uint64, req inofs.SetAttrRequest) 
 		if buf := w.inodes[resolved]; buf != nil {
 			if contentClean && attr.Revision > 0 {
 				updateBufCommittedAttrLocked(buf, attr)
+			} else if !w.cfg.Exclusive && buf.hasBaseRevision && attr.Revision > 0 && attr.Revision < buf.baseRevision {
+				invalidateBufBaseAttrLocked(buf)
 			} else {
-				w.reconcileStaleFlushBaseAttrLocked(buf, attr, attr.Revision > 0)
+				w.reconcileStaleFlushBaseAttrLocked(buf, attr, attr.Revision > 0, false)
 			}
 		}
 		w.recordInodeFlushCommitLocked(resolved)
@@ -2806,8 +2821,10 @@ func (w *FS) Create(ctx context.Context, parent uint64, name string, mode uint32
 				if buf := w.inodes[realIno]; buf != nil {
 					if contentClean && attr.Revision > 0 {
 						updateBufCommittedAttrLocked(buf, attr)
+					} else if !w.cfg.Exclusive && buf.hasBaseRevision && attr.Revision > 0 && attr.Revision < buf.baseRevision {
+						invalidateBufBaseAttrLocked(buf)
 					} else {
-						w.reconcileStaleFlushBaseAttrLocked(buf, attr, attr.Revision > 0)
+						w.reconcileStaleFlushBaseAttrLocked(buf, attr, attr.Revision > 0, false)
 					}
 				}
 				w.recordInodeFlushCommitLocked(realIno)
@@ -3071,13 +3088,17 @@ func (w *FS) Open(ctx context.Context, ino uint64, flags uint32) (inofs.File, er
 				flushNewer := contentTok.buf == buf && buf.flushGen != contentTok.bufFlushGen && buf.maxFlushRev > truncAttr.Revision
 				if noOtherContentMut && !unknownFlush {
 					if flushNewer {
-						if buf.hasMaxFlushAttr && buf.maxFlushAttr.Revision > truncAttr.Revision {
+						if w.cfg.Exclusive && buf.hasMaxFlushAttr && buf.maxFlushAttr.Revision > truncAttr.Revision {
 							updateBufBaseRevisionLocked(buf, buf.maxFlushAttr)
 							buf.stageOpID = newStageOpID()
 							if buf.stagedOnDisk {
 								buf.stagedDirtyGen = 0
 							}
 						} else {
+							// On a shared mount, a non-CAS flush committing after
+							// Open(O_TRUNC) may have landed on top of an intervening
+							// peer edit (e.g. a disjoint tail). Do not adopt its
+							// revision alongside this zero truncate floor—fail closed.
 							invalidateBufBaseAttrLocked(buf)
 						}
 					} else {

@@ -682,7 +682,7 @@ func (w *FS) commitTempBatch(
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
 				if staleContentReply {
-					w.reconcileStaleFlushBaseAttrLocked(buf, attr, attr.Revision > 0)
+					w.reconcileStaleFlushBaseAttrLocked(buf, attr, attr.Revision > 0, buf.contentMutGen != prep.contentMutSnap.gen)
 				} else {
 					updateBufCommittedAttrLocked(buf, attr)
 				}
@@ -1142,7 +1142,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		if staleContentReply {
 			if remoteDataCommitted {
 				if hasContentCommittedAttr || anyContentCommit {
-					baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, contentCommittedAttr, hasContentCommittedAttr)
+					baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, contentCommittedAttr, hasContentCommittedAttr, buf.contentMutGen != flushContentSnap.gen)
 				}
 			} else {
 				invalidateBufBaseAttrLocked(buf)
@@ -1221,7 +1221,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		baseChanged := false
 		if staleContentReply {
 			if hasContentCommittedAttr || anyContentCommit {
-				baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, contentCommittedAttr, hasContentCommittedAttr)
+				baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, contentCommittedAttr, hasContentCommittedAttr, buf.contentMutGen != flushContentSnap.gen)
 			}
 		} else if hasContentCommittedAttr {
 			updateBufCommittedAttrLocked(buf, contentCommittedAttr)

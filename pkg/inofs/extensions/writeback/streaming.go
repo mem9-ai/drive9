@@ -404,7 +404,7 @@ func (w *FS) streamFlushBatch(
 		)
 		baseChanged := false
 		if staleTruncContentReply {
-			baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, tAttr, tAttr.Revision > 0)
+			baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, tAttr, tAttr.Revision > 0, buf.contentMutGen != truncContentSnap.gen)
 		} else {
 			updateBufCommittedAttrLocked(buf, tAttr)
 			baseChanged = tAttr.Revision > 0
@@ -658,7 +658,7 @@ func (w *FS) streamFlushBatch(
 	} else {
 		baseChanged := false
 		if staleContentReply {
-			baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, committedAttr, hasCommittedAttr)
+			baseChanged = w.reconcileStaleFlushBaseAttrLocked(buf, committedAttr, hasCommittedAttr, buf.contentMutGen != streamContentSnap.gen)
 		} else if hasCommittedAttr {
 			updateBufCommittedAttrLocked(buf, committedAttr)
 			baseChanged = true
