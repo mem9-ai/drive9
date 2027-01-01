@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
 
@@ -65,13 +67,45 @@ func loadPersistedFSBinding(ctx context.Context, scope string, cfg MountConfig) 
 	if binding == nil {
 		return nil, nil
 	}
-	if err := requirePublishedOwnerCredential(ctx, cfg); err != nil {
-		return nil, err
+	update := &mountcontrol.FSBindingUpdate{Path: binding.Path, FSID: binding.FSID}
+	if err := verifyBindingCredential(ctx, cfg, update); err != nil {
+		const detail = "verify persisted published fs binding"
+		if fsBindingErrorKind(err) == "transient" {
+			return nil, ExitStartupTransientErr(detail, err)
+		}
+		return nil, ExitStartupPermanentErr(detail, err)
 	}
 	return &publishedBindingInput{Path: binding.Path, FSID: binding.FSID}, nil
 }
 
-func verifyBindingOwner(ctx context.Context, cfg MountConfig) error {
+// Git sandboxes cannot list owner tokens. The prefix selects a proof protocol,
+// never an authorization result. Bind still probes the actual v2 target.
+func verifyBindingCredential(ctx context.Context, cfg MountConfig, update *mountcontrol.FSBindingUpdate) error {
+	if cfg.Token == "" && strings.HasPrefix(cfg.APIKey, "d9gitmnt_") {
+		if update.Path != "/.deps" || mountstate.ValidatePublishedFSID(update.FSID) != nil {
+			return newFSBindingControlError("permanent", "Git dependencies require a valid FS at /.deps")
+		}
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, strings.TrimRight(cfg.Server, "/")+"/v1/published-fs/"+update.FSID+"/v1/fs/", nil)
+		if err != nil {
+			return newFSBindingControlError("permanent", "invalid Git dependency endpoint")
+		}
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+		resp, err := http.DefaultTransport.RoundTrip(req)
+		if err != nil {
+			return newFSBindingControlError("transient", "Git dependency check failed")
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			return newFSBindingControlError("transient", "Git dependency unavailable")
+		}
+		if resp.StatusCode != http.StatusOK || client.ValidateV2MetaPublishedHeader(resp.Header.Values(client.V2MetaPublishedFSIDHeader), update.FSID) != nil {
+			return newFSBindingControlError("permanent", "Git dependency not authorized")
+		}
+		return nil
+	}
+
 	result := checkPublishedCredential(ctx, cfg)
 	if result.scope == publishedScopeOwner {
 		return nil
@@ -283,7 +317,7 @@ func (s *mountViewSwitch) fsBindings(ctx context.Context, update *mountcontrol.F
 				return nil, newFSBindingControlError("conflict", "mount already has a published fs binding at %q; unbind it first", livePath)
 			}
 			s.mu.Unlock()
-			if err := verifyBindingOwner(ctx, s.cfg); err != nil {
+			if err := verifyBindingCredential(ctx, s.cfg, update); err != nil {
 				return nil, err
 			}
 			if err := s.probePublishedBinding(ctx, v2.publishedFS, update.FSID); err != nil {
@@ -299,7 +333,7 @@ func (s *mountViewSwitch) fsBindings(ctx context.Context, update *mountcontrol.F
 		}
 
 		s.mu.Unlock()
-		if err := verifyBindingOwner(ctx, s.cfg); err != nil {
+		if err := verifyBindingCredential(ctx, s.cfg, update); err != nil {
 			return nil, err
 		}
 		target, err := v2.publishedFS.NewTarget(inofspublished.TargetSpec{FSID: update.FSID})

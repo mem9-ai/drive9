@@ -67,6 +67,10 @@ func (m *publishedControlMock) setMainCapsError(status int, code string) {
 func (m *publishedControlMock) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	m.requests.Add(1)
 	switch {
+	case r.Method == http.MethodHead && r.URL.Path == "/v1/published-fs/git-tools/v1/fs/" && r.Header.Get("Authorization") == "Bearer d9gitmnt_fixture":
+		w.Header().Set(client.V2MetaPublishedFSIDHeader, "git-tools")
+		w.WriteHeader(http.StatusOK)
+		return
 	case r.URL.Path == "/v1/tokens" && r.Method == http.MethodGet:
 		code := int(m.tokensCode.Load())
 		if code == 0 {

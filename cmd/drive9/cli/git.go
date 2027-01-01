@@ -46,6 +46,10 @@ func Git(args []string) error {
 		return fmt.Errorf("usage: drive9 git <command> [arguments]")
 	}
 	switch args[0] {
+	case "setup":
+		return gitSetup(args[1:])
+	case "credential":
+		return gitCredential(args[1:])
 	case "clone":
 		return gitClone(args[1:])
 	case "hydrate":
@@ -65,6 +69,7 @@ func gitUsage() {
 	fmt.Fprintf(os.Stderr, `usage: drive9 git <command> [arguments]
 
 commands:
+  setup [--json]       configure HTTPS Git access for the current workspace
   clone --fast [--blobless] [--hydrate=background|sync|off] <repo-url> <mounted-path>
                        create a local .git and register the HEAD tree
   worktree add --fast [-b <branch>] [--detach] [--blobless] [--hydrate=auto|background|sync|off] <base-repo-path> <worktree-path> [<commit-ish>]
