@@ -4260,7 +4260,7 @@ fn create_mode_v1_applies_mode_and_replays_create_id() {
     let (st, _, _) = http(
         &addr,
         req("PUT", "/v1/fs/strict.txt", Some(&auth), &[], b"edited"),
-        &[],
+        b"edited",
     );
     assert_eq!(st, 200);
 
