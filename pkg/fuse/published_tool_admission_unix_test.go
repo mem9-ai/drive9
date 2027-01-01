@@ -329,7 +329,7 @@ func TestPublishedToolCreateReplyAfterAncestorMove(t *testing.T) {
 	started, finish := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(finish) })
 	v := toolWorkspace(t, b, map[string]string{}, nil, func(w http.ResponseWriter, r *http.Request) bool {
-		if r.URL.Path == "/v1/fs/src/lib/new" && r.URL.Query().Has("create") {
+		if r.URL.Path == "/v1/fs/src/lib/new" && (r.URL.Query().Has("create") || r.URL.Query().Has("create_mode")) {
 			b.ServeHTTP(w, r)
 			close(started)
 			<-finish

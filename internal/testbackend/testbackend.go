@@ -1101,6 +1101,72 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.writeCompletion(w, rev, resourceID)
 
 	case r.Method == http.MethodDelete:
+		kind := q.Get("kind")
+		if (kind == "file-if-match" || kind == "file-if-match-revision") && q.Has("recursive") {
+			b.writeErr(w, http.StatusBadRequest, "invalid delete selector")
+			return
+		}
+		if kind == "file-if-match" || kind == "file-if-match-revision" {
+			resVals := r.Header.Values("X-Dat9-Expected-Resource")
+			if len(resVals) != 1 || strings.TrimSpace(resVals[0]) == "" || strings.Contains(resVals[0], ",") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":"one X-Dat9-Expected-Resource header is required","code":"invalid_expected_resource"}`)
+				return
+			}
+			expRes := strings.TrimSpace(resVals[0])
+			var expRev int64
+			if kind == "file-if-match-revision" {
+				revVals := r.Header.Values("X-Dat9-Expected-Revision")
+				if len(revVals) != 1 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":"one positive X-Dat9-Expected-Revision header is required","code":"invalid_expected_revision"}`)
+					return
+				}
+				parsedRev, err := strconv.ParseInt(strings.TrimSpace(revVals[0]), 10, 64)
+				if err != nil || parsedRev <= 0 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":"one positive X-Dat9-Expected-Revision header is required","code":"invalid_expected_revision"}`)
+					return
+				}
+				expRev = parsedRev
+			}
+			b.mu.Lock()
+			if b.failDelete[p] > 0 {
+				b.failDelete[p]--
+				b.mu.Unlock()
+				b.writeErr(w, http.StatusServiceUnavailable, "delete unavailable")
+				return
+			}
+			n := b.files[p]
+			if n == nil {
+				b.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":"path not found","code":"PATH_NOT_FOUND"}`)
+				return
+			}
+			if n.IsDir || b.objectIDLocked(n) != expRes {
+				b.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, `{"error":"path names a different resource","code":"RESOURCE_MISMATCH"}`)
+				return
+			}
+			if kind == "file-if-match-revision" && n.Rev != expRev {
+				b.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, `{"error":"revision conflict","code":"REVISION_CONFLICT"}`)
+				return
+			}
+			delete(b.files, p)
+			b.mu.Unlock()
+			b.writeJSON(w, map[string]string{"status": "ok"})
+			return
+		}
 		expRev, _ := strconv.ParseInt(r.Header.Get("X-Dat9-Expected-Revision"), 10, 64)
 		b.mu.Lock()
 		if b.failDelete[p] > 0 {
@@ -1115,14 +1181,9 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			b.writeErr(w, http.StatusNotFound, "not found")
 			return
 		}
-		if q.Get("kind") == "file" && n.IsDir {
+		if kind == "file" && n.IsDir {
 			b.mu.Unlock()
 			b.writeErr(w, http.StatusNotFound, "not found")
-			return
-		}
-		if expRes := r.Header.Get("X-Dat9-Expected-Resource"); expRes != "" && b.objectIDLocked(n) != expRes {
-			b.mu.Unlock()
-			b.writeErr(w, http.StatusPreconditionFailed, "resource mismatch")
 			return
 		}
 		if expRev > 0 && n.Rev != expRev {
@@ -1134,7 +1195,14 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 
-	case q.Has("create"):
+	case q.Has("create") && q.Has("create_mode"):
+		b.writeErr(w, http.StatusBadRequest, "ambiguous POST action")
+
+	case q.Has("create") || q.Has("create_mode"):
+		if q.Has("create_mode") && !q.Has("mode") {
+			b.writeErr(w, http.StatusBadRequest, "mode query parameter is required for create_mode")
+			return
+		}
 		mode := uint32(0o644)
 		m, modeErr := strconv.ParseUint(q.Get("mode"), 10, 12)
 		if modeErr == nil {

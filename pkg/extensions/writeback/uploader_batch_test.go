@@ -62,7 +62,7 @@ func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
-		case r.Method == http.MethodPost && r.URL.Query().Has("create"):
+		case r.Method == http.MethodPost && (r.URL.Query().Has("create") || r.URL.Query().Has("create_mode")):
 			// A singleton left outside the batch reserves its mode before PUT.
 			path := strings.TrimPrefix(r.URL.Path, "/v1/fs")
 			mode, err := strconv.ParseUint(r.URL.Query().Get("mode"), 10, 32)

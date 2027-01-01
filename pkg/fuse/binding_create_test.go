@@ -59,7 +59,7 @@ func TestPublishedBindingRejectsNonexclusiveCreateBeforeOpen(t *testing.T) {
 					return
 				}
 			case http.MethodPost, http.MethodPut, http.MethodPatch:
-				if r.Method != http.MethodPost || !r.URL.Query().Has("create") {
+				if r.Method != http.MethodPost || (!r.URL.Query().Has("create") && !r.URL.Query().Has("create_mode")) {
 					boundUploads.Add(1)
 				}
 				w.Header().Set("Content-Type", "application/json")

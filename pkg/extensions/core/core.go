@@ -1466,9 +1466,14 @@ func (c *Core) checkCreateModeSupport(ctx context.Context, requested *uint32) er
 	return nil
 }
 
+func isCreateModeRejected(err error) bool {
+	var se *client.StatusError
+	return errors.As(err, &se) && (se.StatusCode == http.StatusBadRequest || se.StatusCode == http.StatusNotFound || se.StatusCode == http.StatusMethodNotAllowed)
+}
+
 func (c *Core) rollbackCreatedFile(ctx context.Context, rp string, created client.CreateFileResult) {
-	if created.Revision > 0 && created.ResourceID != "" {
-		_ = c.cl.DeleteFileConditionalCtx(context.WithoutCancel(ctx), rp, created.Revision, created.ResourceID)
+	if created.Revision > 0 && created.ResourceID != "" && c.cl.ViewBinding().LayerID == "" {
+		_ = c.cl.DeleteFileIfMatchRevisionCtx(context.WithoutCancel(ctx), rp, created.Revision, created.ResourceID)
 	}
 }
 
@@ -1518,6 +1523,9 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 	}
 	created, err := c.createWithMode(ctx, rp, requested)
 	if err != nil {
+		if requested != nil && isCreateModeRejected(err) {
+			return nil, syscall.EOPNOTSUPP
+		}
 		if !errors.Is(err, client.ErrConflict) {
 			return nil, c.mapErr(err)
 		}
@@ -1549,6 +1557,9 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 				created, err = c.createWithMode(ctx, rp, requested)
 				if err == nil {
 					break
+				}
+				if requested != nil && isCreateModeRejected(err) {
+					return nil, syscall.EOPNOTSUPP
 				}
 				if !errors.Is(err, client.ErrConflict) {
 					return nil, c.mapErr(err)
@@ -1748,6 +1759,9 @@ func (c *Core) mknodRegular(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	}
 	created, createErr := c.createWithMode(ctx, rp, requested)
 	if createErr != nil {
+		if requested != nil && isCreateModeRejected(createErr) {
+			return fs.Result{}, syscall.EOPNOTSUPP
+		}
 		return fs.Result{}, c.mapErr(createErr)
 	}
 	if err := c.confirmCreateMode(ctx, rp, created, requested); err != nil {

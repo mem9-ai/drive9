@@ -69,12 +69,15 @@ type fakeV2 struct {
 	afterComplete func(path string)
 	// createEcho makes the create response echo the created object's
 	// identity (as a server implementing the echo contract does).
-	createEcho          bool
-	nativeCreate        bool
-	advertiseCreateMode bool
-	noSetAttr           bool
-	denyChmod           bool
-	failChmodStatus     int
+	createEcho             bool
+	nativeCreate           bool
+	advertiseCreateMode    bool
+	rejectCreateModeStatus int
+	noSetAttr              bool
+	denyChmod              bool
+	denyDelete             bool
+	matchRevDeletes        int
+	failChmodStatus        int
 	createModes         map[string]uint32
 	// A lost POST can be replayed only against the original inode.
 	loseCreateReply bool
@@ -439,12 +442,18 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(client.ExtentWritePlan{UploadID: "u1", NewSize: body.NewSize, Blocks: blocks})
 		case http.MethodPost:
-			if _, isCreate := r.URL.Query()["create"]; isCreate {
+			_, isCreate := r.URL.Query()["create"]
+			_, isCreateMode := r.URL.Query()["create_mode"]
+			if isCreate || isCreateMode {
 				if f.beforeCreate != nil {
 					f.beforeCreate()
 				}
 				f.mu.Lock()
 				defer f.mu.Unlock()
+				if isCreateMode && f.rejectCreateModeStatus != 0 {
+					http.Error(w, `{"error":"unknown POST action"}`, f.rejectCreateModeStatus)
+					return
+				}
 				key := r.Header.Get("X-Dat9-Create-Id")
 				f.createKeys = append(f.createKeys, key)
 				if _, exists := f.extent[path]; exists || f.hasClassic(path) || f.dirs[path] {
@@ -584,7 +593,58 @@ func newFakeV2(t *testing.T) *fakeV2 {
 			_ = json.NewEncoder(w).Encode(map[string]int64{"revision": rev, "size_bytes": int64(len(body))})
 		case http.MethodDelete:
 			f.mu.Lock()
-			if r.URL.Query().Get("kind") == "file" && f.dirs[path] {
+			if f.denyDelete {
+				f.mu.Unlock()
+				http.Error(w, `{"error":"delete denied"}`, http.StatusForbidden)
+				return
+			}
+			kind := r.URL.Query().Get("kind")
+			if kind == "file-if-match-revision" {
+				f.matchRevDeletes++
+				expRes := r.Header.Get("X-Dat9-Expected-Resource")
+				expRev := r.Header.Get("X-Dat9-Expected-Revision")
+				if expRes == "" || expRev == "" {
+					f.mu.Unlock()
+					http.Error(w, `{"error":"missing precondition","code":"invalid_expected_resource"}`, http.StatusBadRequest)
+					return
+				}
+				_, isExt := f.extent[path]
+				hasFile := isExt || f.hasClassic(path)
+				if !hasFile && !f.dirs[path] {
+					f.mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"error":"path not found","code":"PATH_NOT_FOUND"}`)
+					return
+				}
+				if f.dirs[path] || f.ids[path] != expRes {
+					f.mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_, _ = io.WriteString(w, `{"error":"resource mismatch","code":"RESOURCE_MISMATCH"}`)
+					return
+				}
+				curRev := fmt.Sprint(f.rev(path))
+				if f.extent[path] != "" {
+					curRev = "3"
+				}
+				if curRev != expRev {
+					f.mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_, _ = io.WriteString(w, `{"error":"revision conflict","code":"REVISION_CONFLICT"}`)
+					return
+				}
+				f.deletes = append(f.deletes, path)
+				delete(f.extent, path)
+				delete(f.classic, path)
+				delete(f.ids, path)
+				f.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+				return
+			}
+			if kind == "file" && f.dirs[path] {
 				f.mu.Unlock()
 				http.Error(w, "is a directory", http.StatusBadRequest)
 				return
@@ -5178,16 +5238,21 @@ func TestEmptyExtentCreateModePreflight(t *testing.T) {
 func TestEmptyExtentCreateAppliesPrivateMode(t *testing.T) {
 	for _, mode := range []uint32{0o600, 0} {
 		for _, tc := range []struct {
-			name, data string
-			native     bool
-			wantDenied bool
-			legacy     bool
+			name, data     string
+			native         bool
+			wantDenied     bool
+			legacy         bool
+			rollbackStatus int
+			modifyBeforeSA bool
 		}{
-			{"empty", "", true, false, false},
-			{"written", "data", true, false, false},
-			{"legacy-without-create-mode", "data", true, false, true},
-			{"chmod-denied-rollback", "data", true, true, false},
-			{"single-layout", "data", false, false, false},
+			{"empty", "", true, false, false, 0, false},
+			{"written", "data", true, false, false, 0, false},
+			{"legacy-without-create-mode", "data", true, false, true, 0, false},
+			{"chmod-denied-rollback", "data", true, true, false, 0, false},
+			{"chmod-denied-modified-preserved", "data", true, true, false, 0, true},
+			{"rollback-write-only-400", "data", true, false, false, http.StatusBadRequest, false},
+			{"rollback-write-only-403", "data", true, false, false, http.StatusForbidden, false},
+			{"single-layout", "data", false, false, false, 0, false},
 		} {
 			t.Run(fmt.Sprintf("%04o/%s", mode, tc.name), func(t *testing.T) {
 				f := newFakeV2(t)
@@ -5197,11 +5262,21 @@ func TestEmptyExtentCreateAppliesPrivateMode(t *testing.T) {
 					// Advertises completion_identity_v1 without create_mode_v1.
 				case tc.wantDenied:
 					f.advertiseCreateMode = true
+					if tc.modifyBeforeSA {
+						f.afterCreate = func(path string) {
+							f.createRev = 2
+							f.extent[path] = "modified"
+						}
+					}
+				case tc.rollbackStatus != 0:
+					f.advertiseCreateMode = true
+					f.rejectCreateModeStatus = tc.rollbackStatus
+					f.denyDelete = true
 				default:
 					f.createModes = make(map[string]uint32)
 				}
 				h := newTestHandler(t, f, 0)
-				if tc.wantDenied || tc.legacy {
+				if tc.wantDenied || tc.legacy || tc.rollbackStatus != 0 {
 					// Keep the write batched and count only synchronous close attempts.
 					t.Cleanup(tTempSet(&commitBatchBytes, 1<<20))
 					h.opts.Engine.Bridge.retryRunning = true
@@ -5224,12 +5299,26 @@ func TestEmptyExtentCreateAppliesPrivateMode(t *testing.T) {
 					}
 					return
 				}
-				if tc.wantDenied {
-					// Denied unconfirmed create must roll back its empty placeholder so nothing stays visible.
-					if !client.IsV2MetaAccessDenied(err) || len(f.setattrs) == 0 || f.patches != 0 {
-						t.Fatalf("setattrs=%+v patches=%d err=%v, want ACCESS_DENIED without patches", f.setattrs, f.patches, err)
+				if tc.rollbackStatus != 0 {
+					wantErr := errors.Is(err, syscall.EOPNOTSUPP)
+					if tc.rollbackStatus == http.StatusForbidden {
+						wantErr = client.IsForbidden(err)
 					}
-					if _, exists := f.extent["/tmp"]; exists || f.ids["/tmp"] != "" {
+					if !wantErr || len(f.setattrs) != 0 || len(f.deletes) != 0 || len(f.ids) != 0 || len(f.extent) != 0 || f.patches != 0 {
+						t.Fatalf("rollback status %d: err=%v setattrs=%v deletes=%v ids=%v extent=%v patches=%d", tc.rollbackStatus, err, f.setattrs, f.deletes, f.ids, f.extent, f.patches)
+					}
+					return
+				}
+				if tc.wantDenied {
+					// Denied unconfirmed create must roll back using kind=file-if-match-revision.
+					if !client.IsV2MetaAccessDenied(err) || len(f.setattrs) == 0 || f.patches != 0 || f.matchRevDeletes != 1 {
+						t.Fatalf("setattrs=%+v patches=%d matchRevDeletes=%d err=%v", f.setattrs, f.patches, f.matchRevDeletes, err)
+					}
+					if tc.modifyBeforeSA {
+						if got := f.extent["/tmp"]; got != "modified" || f.ids["/tmp"] == "" {
+							t.Fatalf("modified file lost during rollback: extent=%v ids=%v", f.extent, f.ids)
+						}
+					} else if _, exists := f.extent["/tmp"]; exists || f.ids["/tmp"] != "" {
 						t.Fatalf("denied create left placeholder visible: extent=%v ids=%v", f.extent, f.ids)
 					}
 					return

@@ -64,7 +64,7 @@ type methodRecorder struct {
 
 func (m *methodRecorder) tag(r *http.Request) string {
 	switch {
-	case r.URL.Query().Has("create"):
+	case r.URL.Query().Has("create") || r.URL.Query().Has("create_mode"):
 		return "CREATE"
 	case r.URL.Query().Has("chmod"):
 		return "CHMOD"
@@ -234,7 +234,7 @@ func TestPortCloseSyncEmptyCreatePrefersCreateEndpoint(t *testing.T) {
 			rec := &methodRecorder{}
 			b := testbackend.NewBackend()
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Has("create") && tc.createFails {
+				if (r.URL.Query().Has("create") || r.URL.Query().Has("create_mode")) && tc.createFails {
 					http.Error(w, `{"error":"create unavailable"}`, http.StatusInternalServerError)
 					return
 				}

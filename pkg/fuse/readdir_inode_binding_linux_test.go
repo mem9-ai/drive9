@@ -87,7 +87,7 @@ func testReadDirPlusReplacedInodeKernel(t *testing.T, mode string, oldSize, newS
 			}
 			b.WriteString(`]}`)
 			_, _ = w.Write([]byte(b.String()))
-		case req.Method == http.MethodPost && req.URL.Query().Has("create"):
+		case req.Method == http.MethodPost && (req.URL.Query().Has("create") || req.URL.Query().Has("create_mode")):
 			mu.Lock()
 			if _, exists := remote[p]; !exists {
 				remote[p] = []byte{}

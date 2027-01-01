@@ -4213,6 +4213,107 @@ fn create_mode_v1_applies_mode_and_replays_create_id() {
     );
     assert_eq!(st, 400);
 
+    // Must-understand ?create_mode=1 selector requires mode and supports replay.
+    let cm_cid = "create-mode-id-0123456789abcdef";
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "POST",
+            "/v1/fs/strict.txt?create_mode=1&mode=384",
+            Some(&auth),
+            &[("X-Dat9-Create-Id", cm_cid)],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let cm: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(cm["revision"], 1);
+    assert_eq!(cm["mode"], 0o600);
+    let strict_id = cm["resource_id"].as_str().unwrap().to_string();
+
+    let (st, _, _) = http(
+        &addr,
+        req("POST", "/v1/fs/nomode?create_mode=1", Some(&auth), &[], &[]),
+        &[],
+    );
+    assert_eq!(st, 400);
+
+    // Conditional delete ?kind=file-if-match-revision checks both resource ID and revision.
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "DELETE",
+            "/v1/fs/strict.txt?kind=file-if-match-revision",
+            Some(&auth),
+            &[
+                ("X-Dat9-Expected-Resource", "wrong-id"),
+                ("X-Dat9-Expected-Revision", "1"),
+            ],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 409);
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["code"], "RESOURCE_MISMATCH");
+
+    let (st, _, _) = http(
+        &addr,
+        req("PUT", "/v1/fs/strict.txt", Some(&auth), &[], b"edited"),
+        &[],
+    );
+    assert_eq!(st, 200);
+
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "DELETE",
+            "/v1/fs/strict.txt?kind=file-if-match-revision",
+            Some(&auth),
+            &[
+                ("X-Dat9-Expected-Resource", &strict_id),
+                ("X-Dat9-Expected-Revision", "1"),
+            ],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 409);
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["code"], "REVISION_CONFLICT");
+
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "DELETE",
+            "/v1/fs/strict.txt?kind=file-if-match-revision",
+            Some(&auth),
+            &[
+                ("X-Dat9-Expected-Resource", &strict_id),
+                ("X-Dat9-Expected-Revision", "2"),
+            ],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "DELETE",
+            "/v1/fs/strict.txt?kind=file-if-match-revision",
+            Some(&auth),
+            &[
+                ("X-Dat9-Expected-Resource", &strict_id),
+                ("X-Dat9-Expected-Revision", "2"),
+            ],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 404);
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["code"], "PATH_NOT_FOUND");
+
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -733,14 +733,73 @@ async fn fs_put(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response 
 }
 
 async fn fs_delete(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response {
+    let kind_count = req.query.iter().filter(|(k, _)| k == "kind").count();
     let kind_q = req.sel("kind");
+    let is_if_match = matches!(
+        kind_q.as_deref(),
+        Some("file-if-match") | Some("file-if-match-revision")
+    );
+    let is_if_match_rev = kind_q.as_deref() == Some("file-if-match-revision");
+    if kind_count > 1 || (is_if_match && req.has("recursive")) {
+        return err_resp(400, "invalid delete selector");
+    }
     if let Some(k) = kind_q.as_deref()
         && !k.is_empty()
         && k != "file"
         && k != "dir"
+        && k != "file-if-match"
+        && k != "file-if-match-revision"
     {
-        return err_resp(400, "invalid delete kind (expected file or dir)");
+        return err_resp(400, "invalid delete kind");
     }
+    let expected_res = if is_if_match {
+        let vals: Vec<_> = req.headers.get_all("x-dat9-expected-resource").iter().collect();
+        if vals.len() != 1 {
+            return err_code_resp(
+                400,
+                "invalid_expected_resource",
+                "one X-Dat9-Expected-Resource header is required",
+            );
+        }
+        match vals[0].to_str().ok().map(str::trim) {
+            Some(v) if !v.is_empty() && !v.contains(',') => Some(v.to_string()),
+            _ => {
+                return err_code_resp(
+                    400,
+                    "invalid_expected_resource",
+                    "one X-Dat9-Expected-Resource header is required",
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let expected_rev = if is_if_match_rev {
+        let vals: Vec<_> = req.headers.get_all("x-dat9-expected-revision").iter().collect();
+        if vals.len() != 1 {
+            return err_code_resp(
+                400,
+                "invalid_expected_revision",
+                "one positive X-Dat9-Expected-Revision header is required",
+            );
+        }
+        match vals[0]
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        {
+            Some(v) if v > 0 => Some(v),
+            _ => {
+                return err_code_resp(
+                    400,
+                    "invalid_expected_revision",
+                    "one positive X-Dat9-Expected-Revision header is required",
+                );
+            }
+        }
+    } else {
+        None
+    };
     let p0 = match fs_path(&req, false) {
         Ok(p) => p,
         Err(r) => return r,
@@ -750,8 +809,17 @@ async fn fs_delete(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respon
     }
     let (p, n) = match lookup(&t, &p0) {
         Ok(v) => v,
+        Err(_) if is_if_match => return err_code_resp(404, "PATH_NOT_FOUND", "path not found"),
         Err(_) => return err_resp(404, "not found"),
     };
+    if let Some(want_res) = expected_res.as_deref() {
+        if n.is_dir() || n.wire_node_id() != want_res {
+            return err_code_resp(409, "RESOURCE_MISMATCH", "path names a different resource");
+        }
+    }
+    if expected_rev.is_some_and(|want_rev| n.revision != want_rev) {
+        return err_code_resp(409, "REVISION_CONFLICT", "revision conflict");
+    }
     let recursive = req.has("recursive") && req.sel("recursive").as_deref() != Some("0");
     if !recursive {
         if kind_q.as_deref() == Some("file") && n.is_dir() {
@@ -1044,6 +1112,7 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     const ACTIONS: &[&str] = &[
         "mkdir",
         "create",
+        "create_mode",
         "copy",
         "rename",
         "hardlink",
@@ -1096,7 +1165,7 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
                 Err(e) => store_err(e),
             }
         }
-        "create" => {
+        "create" | "create_mode" => {
             let p = match fs_path(&req, false) {
                 Ok(p) if p != "/" => p,
                 _ => return err_resp(400, "invalid file path"),
@@ -1106,6 +1175,9 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
                 return err_resp(400, "layout must be single or extent");
             }
             let has_mode = req.has("mode");
+            if present[0] == "create_mode" && !has_mode {
+                return err_resp(400, "mode query parameter is required for create_mode");
+            }
             let mode: i64 = if has_mode {
                 match req.sel("mode").as_deref().and_then(|s| s.parse::<u32>().ok()) {
                     Some(v) if v <= 0o7777 => v as i64,

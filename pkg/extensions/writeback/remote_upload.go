@@ -139,11 +139,27 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 			return client.ErrConflict
 		}
 		var se *client.StatusError
-		if errors.As(err, &se) && (se.StatusCode == http.StatusBadRequest || se.StatusCode == http.StatusNotFound || se.StatusCode == http.StatusMethodNotAllowed) {
-			// Older servers may reject the create query. Capture the empty
-			// PUT's own identity while preserving the absence precondition.
-			putCtx := client.WithCompletedResourceSink(ctx, &result.ResourceID)
-			result.Revision, err = c.WriteCtxConditionalWithRevision(putCtx, path, nil, 0)
+		if errors.As(err, &se) {
+			switch se.StatusCode {
+			case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
+				// Rolled-back or legacy handler rejected create_mode before mutation:
+				// never fall back to an empty default-mode PUT.
+				*created = client.CreateFileResult{}
+				*createID = ""
+				opErr := fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
+				if saveErr := save(); saveErr != nil {
+					return errors.Join(opErr, saveErr)
+				}
+				return opErr
+			case http.StatusForbidden:
+				// Scoped allowlist or path authorization rejected before mutation.
+				*created = client.CreateFileResult{}
+				*createID = ""
+				if saveErr := save(); saveErr != nil {
+					return errors.Join(err, saveErr)
+				}
+				return err
+			}
 		}
 		if err != nil {
 			return err
@@ -188,9 +204,10 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 			if saveErr := save(); saveErr != nil {
 				return errors.Join(err, saveErr)
 			}
-		} else if client.IsV2MetaAccessDenied(err) && created.Revision == 1 && created.ResourceID != "" {
-			// Roll back an unconfirmed empty reservation when chmod is denied.
-			if delErr := c.DeleteFileConditionalCtx(context.WithoutCancel(ctx), path, created.Revision, created.ResourceID); delErr == nil || client.IsNotFound(delErr) {
+		} else if client.IsV2MetaAccessDenied(err) && created.Revision == 1 && created.ResourceID != "" && c.ViewBinding().LayerID == "" {
+			// Roll back an unconfirmed empty reservation when chmod is denied,
+			// fenced on both resource identity and revision.
+			if delErr := c.DeleteFileIfMatchRevisionCtx(context.WithoutCancel(ctx), path, created.Revision, created.ResourceID); delErr == nil || client.IsPathNotFound(delErr) {
 				*created = client.CreateFileResult{}
 				*createID = ""
 				if saveErr := save(); saveErr != nil {

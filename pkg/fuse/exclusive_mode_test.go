@@ -91,7 +91,7 @@ func newExclusiveTestRuntime(t *testing.T, b *testbackend.Backend, batchWindow t
 			counts.lists.Add(1)
 		case r.Method == http.MethodGet:
 			counts.gets.Add(1)
-		case r.Method == http.MethodPost && r.URL.Query().Has("create"):
+		case r.Method == http.MethodPost && (r.URL.Query().Has("create") || r.URL.Query().Has("create_mode")):
 			counts.postCreates.Add(1)
 		case r.Method == http.MethodPut:
 			counts.puts.Add(1)

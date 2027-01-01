@@ -1973,6 +1973,20 @@ func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path strin
 		var err error
 		created, err = c.CreateFileWithModeCtx(client.WithCreateID(ctx, id), path, client.ContentLayoutExtent, requested)
 		if err != nil {
+			var se *client.StatusError
+			if requested != nil && errors.As(err, &se) {
+				switch se.StatusCode {
+				case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
+					b.mu.Lock()
+					delete(b.createIDs, ino)
+					b.mu.Unlock()
+					return created, fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
+				case http.StatusForbidden:
+					b.mu.Lock()
+					delete(b.createIDs, ino)
+					b.mu.Unlock()
+				}
+			}
 			return created, err
 		}
 		// A replay returns the current revision. No PATCH has been sent yet.
@@ -2002,8 +2016,8 @@ func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path strin
 		b.pendingCreateMode[ino] = retry
 		b.mu.Unlock()
 		if err := b.applyCreateMode(ctx, ino, path, retry); err != nil {
-			if created.Mode == nil && client.IsV2MetaAccessDenied(err) && created.Revision == 1 && created.ResourceID != "" {
-				if delErr := b.client().DeleteFileConditionalCtx(context.WithoutCancel(ctx), path, created.Revision, created.ResourceID); delErr == nil || client.IsNotFound(delErr) {
+			if created.Mode == nil && client.IsV2MetaAccessDenied(err) && created.Revision == 1 && created.ResourceID != "" && b.client().ViewBinding().LayerID == "" {
+				if delErr := b.client().DeleteFileIfMatchRevisionCtx(context.WithoutCancel(ctx), path, created.Revision, created.ResourceID); delErr == nil || client.IsPathNotFound(delErr) {
 					b.mu.Lock()
 					delete(b.pendingCreateMode, ino)
 					delete(b.layoutPending, ino)

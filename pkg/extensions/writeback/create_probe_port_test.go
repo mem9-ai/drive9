@@ -3811,7 +3811,7 @@ func newCreateRetryClient(t *testing.T, b *testbackend.Backend, fallback bool, f
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-		case r.URL.Query().Has("create"):
+		case r.URL.Query().Has("create") || r.URL.Query().Has("create_mode"):
 			if created.Swap(true) {
 				t.Error("repeated create against an existing reservation")
 				w.WriteHeader(http.StatusConflict)
@@ -3908,7 +3908,7 @@ func TestCommitQueueResumeEmptyReservation(t *testing.T) {
 					w.WriteHeader(http.StatusForbidden)
 					return
 				}
-				if r.URL.Query().Has("create") && tc.name == "no-id-replaced" {
+				if (r.URL.Query().Has("create") || r.URL.Query().Has("create_mode")) && tc.name == "no-id-replaced" {
 					b.Seed("/file", nil)
 					b.SetNodeMode("/file", 0o600)
 					_ = json.NewEncoder(w).Encode(map[string]any{"revision": 1, "mode": 0o600})
@@ -4017,17 +4017,20 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 		for _, scenario := range []string{
 			"legacy-owner", "legacy-scoped", "layer-without-create-mode",
 			"identity-only-main", "status-503", "unconfirmed-setattr-denied",
+			"rollback-write-only-400", "rollback-write-only-403", "rollback-write-only-405",
 		} {
 			t.Run(track+"/"+scenario, func(t *testing.T) {
 				b := testbackend.NewBackend()
 				rec := &methodRecorder{}
 				var upgraded atomic.Bool
 				unconfirmedDenied := scenario == "unconfirmed-setattr-denied"
+				rollbackWriteOnly := strings.HasPrefix(scenario, "rollback-write-only-")
+				var matchRevDeletes atomic.Int32
 				ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1/views/"+layerID)
 					ready := upgraded.Load()
 					switch {
-					case r.URL.Path == "/v1/status" && !ready && !unconfirmedDenied:
+					case r.URL.Path == "/v1/status" && !ready && !unconfirmedDenied && !rollbackWriteOnly:
 						switch scenario {
 						case "legacy-owner":
 							_, _ = io.WriteString(w, `{"status":"ok"}`)
@@ -4039,15 +4042,41 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 							_, _ = io.WriteString(w, `{"storage_capabilities":{"completion_identity_v1":true}}`)
 						}
 						return
-					case r.URL.Path == "/v2/meta/setattr" && unconfirmedDenied && !ready:
-						req := readCreateSetAttr(t, r)
-						if req.NodeID == "" || req.NodeID != b.ObjectID("/file") || req.ExpectedRevision != 1 ||
-							req.Mode == nil || *req.Mode != 0o600 {
-							t.Errorf("fallback chmod = %+v", req)
+					case r.Method == http.MethodDelete && !ready:
+						if rollbackWriteOnly {
+							http.Error(w, `{"error":"delete denied"}`, http.StatusForbidden)
+							return
+						}
+						if r.URL.Query().Get("kind") != "file-if-match-revision" {
+							t.Errorf("rollback used unsafe delete selector: %s", r.URL)
+							w.WriteHeader(http.StatusInternalServerError)
+							return
+						}
+						matchRevDeletes.Add(1)
+					case r.URL.Path == "/v2/meta/setattr" && (unconfirmedDenied || rollbackWriteOnly) && !ready:
+						if rollbackWriteOnly {
+							t.Error("rolled-back write-only mount reached setattr")
+						} else {
+							req := readCreateSetAttr(t, r)
+							if req.NodeID == "" || req.NodeID != b.ObjectID("/file") || req.ExpectedRevision != 1 ||
+								req.Mode == nil || *req.Mode != 0o600 {
+								t.Errorf("fallback chmod = %+v", req)
+							}
 						}
 						http.Error(w, `{"code":"ACCESS_DENIED"}`, http.StatusForbidden)
 						return
-					case r.URL.Query().Has("create") && !ready:
+					case r.URL.Query().Has("create_mode") && rollbackWriteOnly && !ready:
+						// Rolled-back older handler does not recognize ?create_mode=1.
+						switch scenario {
+						case "rollback-write-only-400":
+							http.Error(w, `{"error":"unknown POST action"}`, http.StatusBadRequest)
+						case "rollback-write-only-403":
+							http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+						case "rollback-write-only-405":
+							http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+						}
+						return
+					case (r.URL.Query().Has("create") || r.URL.Query().Has("create_mode")) && !ready:
 						if _, exists := b.Node("/file"); exists {
 							w.WriteHeader(http.StatusConflict)
 							return
@@ -4093,6 +4122,10 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 						if !client.IsV2MetaAccessDenied(err) {
 							t.Fatalf("attempt %d = %v, want ACCESS_DENIED", attempt, err)
 						}
+					case "rollback-write-only-403":
+						if !client.IsForbidden(err) && !errors.Is(err, syscall.EACCES) {
+							t.Fatalf("attempt %d = %v, want 403/EACCES", attempt, err)
+						}
 					default:
 						if !errors.Is(err, syscall.EOPNOTSUPP) {
 							t.Fatalf("attempt %d = %v, want EOPNOTSUPP", attempt, err)
@@ -4101,10 +4134,15 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 					wantCreates, wantSetattrs := 0, 0
 					if unconfirmedDenied {
 						wantCreates, wantSetattrs = attempt, attempt
+					} else if rollbackWriteOnly {
+						wantCreates = attempt
 					}
 					if files := b.Snapshot(); len(files) != 1 || !files["/"].IsDir || rec.count("CREATE") != wantCreates ||
 						rec.count("PUT") != 0 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != wantSetattrs {
 						t.Fatalf("attempt %d: files=%v requests=%v", attempt, files, rec.snapshot())
+					}
+					if unconfirmedDenied && int(matchRevDeletes.Load()) != attempt {
+						t.Fatalf("attempt %d: matchRevDeletes=%d, want %d", attempt, matchRevDeletes.Load(), attempt)
 					}
 				}
 				upgraded.Store(true)
@@ -4117,6 +4155,8 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 				wantCreates, wantSetattrs := 1, 0
 				if unconfirmedDenied {
 					wantCreates, wantSetattrs = 3, 2
+				} else if rollbackWriteOnly {
+					wantCreates = 3
 				}
 				if n, ok := b.Node("/file"); !ok || n.Mode != 0o600 || string(n.Data) != data ||
 					rec.count("CREATE") != wantCreates || rec.count("PUT") != 1 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != wantSetattrs {
@@ -4124,6 +4164,61 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestWritebackRollbackPreservesReplacedAndModifiedInode(t *testing.T) {
+	for _, mutation := range []string{"replaced", "modified"} {
+		t.Run(mutation, func(t *testing.T) {
+			b := testbackend.NewBackend()
+			var createdID string
+			var matchRevDeletes atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodDelete:
+					if r.URL.Query().Get("kind") != "file-if-match-revision" {
+						t.Errorf("rollback used unsafe delete selector: %s", r.URL)
+						b.Remove("/file")
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					matchRevDeletes.Add(1)
+				case r.URL.Query().Has("create") || r.URL.Query().Has("create_mode"):
+					b.Seed("/file", nil)
+					createdID = b.ObjectID("/file")
+					_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: createdID})
+					if mutation == "replaced" {
+						b.Remove("/file")
+						b.Seed("/file", []byte("foreign"))
+						b.SetNodeMode("/file", 0o644)
+					} else {
+						putReq, _ := http.NewRequest(http.MethodPut, "/v1/fs/file", strings.NewReader("modified"))
+						b.ServeHTTP(httptest.NewRecorder(), putReq)
+					}
+					return
+				case r.URL.Path == "/v2/meta/setattr":
+					http.Error(w, `{"code":"ACCESS_DENIED"}`, http.StatusForbidden)
+					return
+				}
+				b.ServeHTTP(w, r)
+			}))
+			t.Cleanup(ts.Close)
+			_, q := openCreateQueue(t, t.TempDir(), newTestClient(ts.URL))
+			q.closeSync = true
+			entry := stageQueuedCreate(t, q, []byte("private"), false)
+			err := q.CommitNow(t.Context(), entry)
+			if !client.IsV2MetaAccessDenied(err) || matchRevDeletes.Load() != 1 {
+				t.Fatalf("err=%v matchRevDeletes=%d", err, matchRevDeletes.Load())
+			}
+			n, exists := b.Node("/file")
+			if mutation == "replaced" {
+				if !exists || n.ResourceID == createdID || string(n.Data) != "foreign" {
+					t.Fatalf("replacement lost: exists=%t node=%+v createdID=%q", exists, n, createdID)
+				}
+			} else if !exists || n.ResourceID != createdID || n.Rev <= 1 || string(n.Data) != "modified" {
+				t.Fatalf("modified original lost: exists=%t node=%+v createdID=%q", exists, n, createdID)
+			}
+		})
 	}
 }
 
@@ -4152,7 +4247,7 @@ func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1/views/"+layerID)
 				switch {
-				case r.URL.Query().Has("create") && rec.count("CREATE") == 1:
+				case (r.URL.Query().Has("create") || r.URL.Query().Has("create_mode")) && rec.count("CREATE") == 1:
 					// Despite advertising create_mode_v1, omit the mode or ID
 					// on the first reply. Keep enforcing the key on replay.
 					reply := httptest.NewRecorder()
@@ -4441,7 +4536,7 @@ func testReservedUploadLostAck(t *testing.T, path string) {
 			rec := &methodRecorder{}
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
-				case r.URL.Query().Has("create"):
+				case r.URL.Query().Has("create") || r.URL.Query().Has("create_mode"):
 					_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: reservedID, Mode: new(uint32(0o600))})
 					return
 				case r.Method == http.MethodGet && r.URL.Path == "/v1/fs/file" && tc.name == "legacy-mode-changed-during-read":
@@ -4750,7 +4845,7 @@ func TestScopedCloseSyncCreateMode(t *testing.T) {
 						t.Error("ordinary create attempted chmod")
 						w.WriteHeader(http.StatusForbidden)
 						return
-					case r.URL.Query().Has("create"):
+					case r.URL.Query().Has("create") || r.URL.Query().Has("create_mode"):
 						if r.URL.Query().Get("mode") != fmt.Sprint(mode) {
 							t.Errorf("create query = %s, want mode %04o", r.URL.RawQuery, mode)
 						}
@@ -5177,7 +5272,7 @@ func TestCloseSyncLegacyCreateWithoutResourceID(t *testing.T) {
 			rec := &methodRecorder{}
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
-				case r.URL.Query().Has("create"):
+				case r.URL.Query().Has("create") || r.URL.Query().Has("create_mode"):
 					b.Seed("/file", nil)
 					b.SetNodeMode("/file", 0o600)
 					_ = json.NewEncoder(w).Encode(map[string]any{"revision": 1, "mode": 0o600})
@@ -5278,7 +5373,7 @@ func TestCloseSyncModeCreateLostAck(t *testing.T) {
 				switch {
 				case r.URL.Path == "/v1/status":
 					_, _ = w.Write([]byte(`{"inline_threshold":50000,"storage_capabilities":{"create_mode_v1":true,"completion_identity_v1":true}}`))
-				case r.URL.Query().Has("create"):
+				case r.URL.Query().Has("create") || r.URL.Query().Has("create_mode"):
 					n = testbackend.Node{Rev: 1, ResourceID: reservedID, Mode: 0o600}
 					_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: n.Rev, ResourceID: n.ResourceID, Mode: &n.Mode})
 				case r.Method == http.MethodPut:

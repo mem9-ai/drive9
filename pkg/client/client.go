@@ -297,6 +297,13 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &se) && se.StatusCode == http.StatusNotFound
 }
 
+// IsPathNotFound reports a server-confirmed absence (HTTP 404 with code
+// PATH_NOT_FOUND), as returned by kind=file-if-match and kind=file-if-match-revision.
+func IsPathNotFound(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se.StatusCode == http.StatusNotFound && se.Code == "PATH_NOT_FOUND"
+}
+
 // IsForbidden reports whether err is an HTTP 403 StatusError.
 func IsForbidden(err error) bool {
 	var se *StatusError
@@ -1118,9 +1125,14 @@ func WithCreateID(ctx context.Context, createID string) context.Context {
 }
 
 // CreateFileWithModeCtx sets an optional initial mode, including explicit zero.
-// An extent request can fall back to a single-layout placeholder on old servers.
+// When mode is non-nil, it uses the must-understand ?create_mode=1 selector so
+// older servers reject the request before creating a default-mode placeholder.
+// An extent request without mode can fall back to a single-layout placeholder on old servers.
 func (c *Client) CreateFileWithModeCtx(ctx context.Context, path string, layout ContentLayout, mode *uint32) (CreateFileResult, error) {
 	query := "?create=1"
+	if mode != nil {
+		query = "?create_mode=1"
+	}
 	if layout == ContentLayoutExtent {
 		query += "&layout=extent"
 	}
@@ -1139,7 +1151,7 @@ func (c *Client) CreateFileWithModeCtx(ctx context.Context, path string, layout 
 		return CreateFileResult{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if layout == ContentLayoutExtent && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden) {
+	if layout == ContentLayoutExtent && mode == nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden) {
 		return c.CreateFileWithModeCtx(ctx, path, ContentLayoutSingle, mode)
 	}
 	if resp.StatusCode >= 300 {
@@ -1740,6 +1752,32 @@ func (c *Client) DeleteFileConditionalCtx(ctx context.Context, path string, expe
 	if expectedResourceID != "" {
 		req.Header.Set("X-Dat9-Expected-Resource", expectedResourceID)
 	}
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		return readError(resp)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDeleteSuccessBodyBytes))
+	return nil
+}
+
+// DeleteFileIfMatchRevisionCtx atomically unlinks a Main regular file only if
+// both its resource identity and revision still match (?kind=file-if-match-revision).
+// Servers that do not recognize this selector reject it with 400 rather than
+// dropping the preconditions.
+func (c *Client) DeleteFileIfMatchRevisionCtx(ctx context.Context, path string, expectedRev int64, expectedResourceID string) error {
+	if expectedRev <= 0 || expectedResourceID == "" {
+		return fmt.Errorf("conditional delete %s: expected revision and resource ID are required", path)
+	}
+	req, err := c.newFSRequest(ctx, http.MethodDelete, path, "?kind=file-if-match-revision", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Dat9-Expected-Revision", strconv.FormatInt(expectedRev, 10))
+	req.Header.Set("X-Dat9-Expected-Resource", expectedResourceID)
 	resp, err := c.do(req)
 	if err != nil {
 		return err
