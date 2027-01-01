@@ -183,6 +183,14 @@ pub enum StoreError {
     Db(rusqlite::Error),
 }
 
+#[derive(Debug)]
+pub enum ConditionalUnlinkError {
+    PathNotFound,
+    ResourceMismatch,
+    RevisionConflict,
+    Store(StoreError),
+}
+
 fn map_sqlite_err(e: rusqlite::Error) -> StoreError {
     if let rusqlite::Error::SqliteFailure(err, _) = &e
         && matches!(
@@ -1097,6 +1105,58 @@ impl TenantDb {
         Self::delete_tree_conn(&tx, p)?;
         tx.commit().map_err(map_sqlite_err)?;
         Ok(())
+    }
+
+    /// Atomically verifies resource identity (and optional revision) and unlinks
+    /// a regular file inside a single SQLite transaction under `self.db`.
+    pub fn delete_file_if_match(
+        &self,
+        p0: &str,
+        expected_res: &str,
+        expected_rev: Option<i64>,
+    ) -> Result<(String, String, Option<String>), ConditionalUnlinkError> {
+        let conn = self.db.lock().unwrap();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| ConditionalUnlinkError::Store(map_sqlite_err(e)))?;
+        if !p0.ends_with('/') {
+            let slashed = format!("{p0}/");
+            if Self::get_node_conn(&tx, &slashed).is_ok() {
+                return Err(ConditionalUnlinkError::ResourceMismatch);
+            }
+        }
+        let n = match Self::get_node_conn(&tx, p0) {
+            Ok(n) => n,
+            Err(StoreError::NotFound) => return Err(ConditionalUnlinkError::PathNotFound),
+            Err(e) => return Err(ConditionalUnlinkError::Store(e)),
+        };
+        if n.is_dir() {
+            return Err(ConditionalUnlinkError::ResourceMismatch);
+        }
+        let effective = match n.alias_of.as_deref() {
+            Some(master) => Self::get_node_conn(&tx, master)
+                .map_err(ConditionalUnlinkError::Store)?,
+            None => n,
+        };
+        if effective.wire_node_id() != expected_res {
+            return Err(ConditionalUnlinkError::ResourceMismatch);
+        }
+        if expected_rev.is_some_and(|want_rev| effective.revision != want_rev) {
+            return Err(ConditionalUnlinkError::RevisionConflict);
+        }
+        let removed_node_id = effective.wire_node_id().to_string();
+        let parent = parent_path(p0);
+        let parent_node_id = if parent == "/" {
+            Some("root".to_string())
+        } else {
+            Self::get_node_conn(&tx, &parent)
+                .ok()
+                .map(|pn| pn.wire_node_id().to_string())
+        };
+        Self::delete_tree_conn(&tx, p0).map_err(ConditionalUnlinkError::Store)?;
+        tx.commit()
+            .map_err(|e| ConditionalUnlinkError::Store(map_sqlite_err(e)))?;
+        Ok((p0.to_string(), removed_node_id, parent_node_id))
     }
 
     pub fn rename(&self, src: &str, dst: &str) -> Result<i64, StoreError> {

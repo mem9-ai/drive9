@@ -1948,12 +1948,7 @@ func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path strin
 		return reserved.created, nil
 	}
 	id := b.createIDs[ino]
-	if id == "" {
-		var key [16]byte
-		_, _ = rand.Read(key[:])
-		id = hex.EncodeToString(key[:])
-		b.createIDs[ino] = id
-	}
+	freshKey := id == ""
 	retry, pending := b.pendingCreateMode[ino]
 	b.mu.Unlock()
 
@@ -1970,6 +1965,19 @@ func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path strin
 				return created, err
 			}
 		}
+		if freshKey {
+			var key [16]byte
+			_, _ = rand.Read(key[:])
+			id = hex.EncodeToString(key[:])
+			b.mu.Lock()
+			if existing := b.createIDs[ino]; existing != "" {
+				id = existing
+				freshKey = false
+			} else {
+				b.createIDs[ino] = id
+			}
+			b.mu.Unlock()
+		}
 		var err error
 		created, err = c.CreateFileWithModeCtx(client.WithCreateID(ctx, id), path, client.ContentLayoutExtent, requested)
 		if err != nil {
@@ -1977,14 +1985,18 @@ func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path strin
 			if requested != nil && errors.As(err, &se) {
 				switch se.StatusCode {
 				case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
-					b.mu.Lock()
-					delete(b.createIDs, ino)
-					b.mu.Unlock()
+					if freshKey {
+						b.mu.Lock()
+						delete(b.createIDs, ino)
+						b.mu.Unlock()
+					}
 					return created, fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
 				case http.StatusForbidden:
-					b.mu.Lock()
-					delete(b.createIDs, ino)
-					b.mu.Unlock()
+					if freshKey {
+						b.mu.Lock()
+						delete(b.createIDs, ino)
+						b.mu.Unlock()
+					}
 				}
 			}
 			return created, err

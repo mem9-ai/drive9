@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 
 use super::events::{EventMeta, RichEvent};
 use super::store::{
-    base_name, canonicalize, matches_etag, now_secs, read_etag, Node, StoreError, TenantDb,
-    BLOCK_PART_SIZE, MAX_UPLOAD_BYTES,
+    base_name, canonicalize, matches_etag, now_secs, read_etag, ConditionalUnlinkError, Node,
+    StoreError, TenantDb, BLOCK_PART_SIZE, MAX_UPLOAD_BYTES,
 };
 use super::{err_code_resp, err_resp, json_resp, percent_decode, AppState};
 
@@ -807,19 +807,37 @@ async fn fs_delete(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Respon
     if p0 == "/" {
         return err_resp(400, "cannot delete root directory");
     }
+    if let Some(want_res) = expected_res.as_deref() {
+        let (p, removed_node_id, parent_node_id) =
+            match t.delete_file_if_match(&p0, want_res, expected_rev) {
+                Ok(v) => v,
+                Err(ConditionalUnlinkError::PathNotFound) => {
+                    return err_code_resp(404, "PATH_NOT_FOUND", "path not found");
+                }
+                Err(ConditionalUnlinkError::ResourceMismatch) => {
+                    return err_code_resp(409, "RESOURCE_MISMATCH", "path names a different resource");
+                }
+                Err(ConditionalUnlinkError::RevisionConflict) => {
+                    return err_code_resp(409, "REVISION_CONFLICT", "revision conflict");
+                }
+                Err(ConditionalUnlinkError::Store(e)) => return store_err(e),
+            };
+        let src_name = base_name(&p);
+        state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+            path: p,
+            op: "delete".into(),
+            actor: req.actor(),
+            node_id: Some(removed_node_id),
+            parent_node_id,
+            event_meta: EventMeta::src_name(src_name),
+        });
+        super::extent::gc_sweep(state, t).await;
+        return json_resp(200, json!({ "status": "ok" }));
+    }
     let (p, n) = match lookup(&t, &p0) {
         Ok(v) => v,
-        Err(_) if is_if_match => return err_code_resp(404, "PATH_NOT_FOUND", "path not found"),
         Err(_) => return err_resp(404, "not found"),
     };
-    if let Some(want_res) = expected_res.as_deref() {
-        if n.is_dir() || n.wire_node_id() != want_res {
-            return err_code_resp(409, "RESOURCE_MISMATCH", "path names a different resource");
-        }
-    }
-    if expected_rev.is_some_and(|want_rev| n.revision != want_rev) {
-        return err_code_resp(409, "REVISION_CONFLICT", "revision conflict");
-    }
     let recursive = req.has("recursive") && req.sel("recursive").as_deref() != Some("0");
     if !recursive {
         if kind_q.as_deref() == Some("file") && n.is_dir() {

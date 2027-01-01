@@ -4317,3 +4317,76 @@ fn create_mode_v1_applies_mode_and_replays_create_id() {
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn conditional_unlink_atomic_against_intervening_write_and_replacement() {
+    let (_state, t, dir) = test_app("cond-unlink-atomic", "tcu", "drive9_cu_key");
+
+    // 1. Intervening write bumps revision from 1 to 2 while DELETE waits on the DB lock.
+    let (rev1, id1, _, _) = t
+        .create_empty_file_with_options("/write-race.txt", "single", 0o600, None)
+        .unwrap();
+    assert_eq!(rev1, 1);
+    {
+        let conn = t.db.lock().unwrap();
+        let t_bg = t.clone();
+        let id_bg = id1.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(());
+            t_bg.delete_file_if_match("/write-race.txt", &id_bg, Some(1))
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        conn.execute(
+            "UPDATE file_nodes SET revision = 2, size = 6, data = ?1 WHERE path = '/write-race.txt'",
+            rusqlite::params![b"edited".to_vec()],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(matches!(
+            handle.join().unwrap(),
+            Err(store::ConditionalUnlinkError::RevisionConflict)
+        ));
+    }
+    let after_write = t.get_node("/write-race.txt").unwrap();
+    assert_eq!(after_write.wire_node_id(), id1);
+    assert_eq!(after_write.revision, 2);
+    assert_eq!(t.file_inline("/write-race.txt"), b"edited");
+
+    // 2. Intervening replacement swaps the inode while DELETE waits on the DB lock.
+    let (_, id2, _, _) = t
+        .create_empty_file_with_options("/replace-race.txt", "single", 0o600, None)
+        .unwrap();
+    {
+        let conn = t.db.lock().unwrap();
+        let t_bg = t.clone();
+        let id_bg = id2.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(());
+            t_bg.delete_file_if_match("/replace-race.txt", &id_bg, Some(1))
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        conn.execute("DELETE FROM file_nodes WHERE path = '/replace-race.txt'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO file_nodes (path, kind, size, revision, mode, mtime_ns, btime_ns, inode, content_type, data)
+             VALUES ('/replace-race.txt', 'file', 7, 1, 420, 1, 1, 'replacement-inode', 'text/plain', ?1)",
+            rusqlite::params![b"foreign".to_vec()],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(matches!(
+            handle.join().unwrap(),
+            Err(store::ConditionalUnlinkError::ResourceMismatch)
+        ));
+    }
+    let after_replace = t.get_node("/replace-race.txt").unwrap();
+    assert_eq!(after_replace.wire_node_id(), "replacement-inode");
+    assert_eq!(after_replace.revision, 1);
+    assert_eq!(t.file_inline("/replace-race.txt"), b"foreign");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -4222,6 +4222,134 @@ func TestWritebackRollbackPreservesReplacedAndModifiedInode(t *testing.T) {
 	}
 }
 
+func TestLostCreateReplySurvivesRollbackRejectionAndReplays(t *testing.T) {
+	const data = "private-payload"
+	for _, track := range []string{"queue", "cache", "inline"} {
+		for _, rejectStatus := range []int{http.StatusBadRequest, http.StatusForbidden} {
+			t.Run(fmt.Sprintf("%s/%d", track, rejectStatus), func(t *testing.T) {
+				b := testbackend.NewBackend()
+				rec := &methodRecorder{}
+				var phase atomic.Int32 // 0: commit+lose reply, 1: rolled back, 2: recovered
+				var seenKeys []string
+				var mu sync.Mutex
+				ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodPost && r.URL.Query().Has("create_mode") {
+						mu.Lock()
+						seenKeys = append(seenKeys, r.Header.Get("X-Dat9-Create-Id"))
+						mu.Unlock()
+						switch phase.Load() {
+						case 0:
+							// Capable server commits the keyed 0600 create, then loses the reply.
+							b.ServeHTTP(httptest.NewRecorder(), r)
+							w.WriteHeader(http.StatusBadGateway)
+							return
+						case 1:
+							// Rolled-back older handler rejects ?create_mode=1 before mutation.
+							http.Error(w, `{"error":"rejected during rollback"}`, rejectStatus)
+							return
+						}
+					}
+					b.ServeHTTP(w, r)
+				})))
+				t.Cleanup(ts.Close)
+				c := newTestClient(ts.URL)
+				ctx := t.Context()
+
+				var commit func() error
+				var checkKeyPreserved func(wantKey string)
+				switch track {
+				case "queue":
+					_, q := openCreateQueue(t, t.TempDir(), c)
+					q.closeSync = true
+					entry := stageQueuedCreate(t, q, []byte(data), false)
+					commit = func() error { return q.CommitNow(ctx, entry) }
+					checkKeyPreserved = func(wantKey string) {
+						t.Helper()
+						m, ok := q.index.GetMeta("/file")
+						if !ok || m.CreateID != wantKey || entry.createID != wantKey {
+							t.Fatalf("queue lost createID: meta=%+v entry=%q want=%q", m, entry.createID, wantKey)
+						}
+					}
+				case "cache":
+					u := openCreateUploader(t, t.TempDir(), c)
+					u.closeSync = true
+					if err := u.cache.PutWithBaseRevAndMode("/file", []byte(data), int64(len(data)), staging.PendingNew, 0, 0o600, true); err != nil {
+						t.Fatal(err)
+					}
+					commit = func() error { return u.UploadSync(ctx, "/file") }
+					checkKeyPreserved = func(wantKey string) {
+						t.Helper()
+						m, ok := u.cache.GetMeta("/file")
+						if !ok || m.CreateID != wantKey {
+							t.Fatalf("cache lost createID: meta=%+v want=%q", m, wantKey)
+						}
+					}
+				case "inline":
+					h := openCloseSyncCreate(t, c, 0o600, Options{})
+					t.Cleanup(func() { _ = h.Release(context.Background()) })
+					if err := h.Write(ctx, 0, []byte(data)); err != nil {
+						t.Fatal(err)
+					}
+					bh := writebackHandleOf(h)
+					commit = func() error { return h.Flush(ctx) }
+					checkKeyPreserved = func(wantKey string) {
+						t.Helper()
+						bh.mu.Lock()
+						defer bh.mu.Unlock()
+						if bh.create == nil || bh.create.createID != wantKey {
+							t.Fatalf("inline lost createID: create=%+v want=%q", bh.create, wantKey)
+						}
+					}
+				}
+
+				// 1. Committed create with lost 502 reply keeps the key.
+				if err := commit(); err == nil {
+					t.Fatal("lost reply unexpectedly succeeded")
+				}
+				mu.Lock()
+				firstKey := seenKeys[0]
+				mu.Unlock()
+				if firstKey == "" {
+					t.Fatal("missing X-Dat9-Create-Id on first attempt")
+				}
+				createdID := b.ObjectID("/file")
+				if createdID == "" {
+					t.Fatal("expected committed reservation on server")
+				}
+				checkKeyPreserved(firstKey)
+
+				// 2. Retry hits rolled-back server (400 or 403): must NOT clear the key.
+				phase.Store(1)
+				err := commit()
+				if rejectStatus == http.StatusBadRequest {
+					if !errors.Is(err, syscall.EOPNOTSUPP) {
+						t.Fatalf("rollback 400 = %v, want EOPNOTSUPP", err)
+					}
+				} else if !client.IsForbidden(err) {
+					t.Fatalf("rollback 403 = %v, want 403", err)
+				}
+				checkKeyPreserved(firstKey)
+
+				// 3. Capable server returns: replay succeeds with the same key and publishes payload.
+				phase.Store(2)
+				if err := commit(); err != nil {
+					t.Fatalf("recovery replay failed: %v, requests=%v", err, rec.snapshot())
+				}
+				mu.Lock()
+				keys := append([]string(nil), seenKeys...)
+				mu.Unlock()
+				if len(keys) != 3 || keys[1] != firstKey || keys[2] != firstKey {
+					t.Fatalf("create keys changed across retries: %v", keys)
+				}
+				n, ok := b.Node("/file")
+				if !ok || n.ResourceID != createdID || n.Mode != 0o600 || string(n.Data) != data || rec.count("PUT") != 1 {
+					t.Fatalf("recovered file = %+v (want id=%q mode=0600 data=%q), requests=%v", n, createdID, data, rec.snapshot())
+				}
+			})
+		}
+	}
+}
+
 func TestReservedUploadRejectsReplacementBeforePathRetry(t *testing.T) {
 	const layerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
 	for _, tc := range []struct {

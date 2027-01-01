@@ -5341,3 +5341,63 @@ func TestEmptyExtentCreateAppliesPrivateMode(t *testing.T) {
 		}
 	}
 }
+
+func TestExtentLostCreateReplySurvivesRollbackRejectionAndReplays(t *testing.T) {
+	for _, mode := range []uint32{0o600, 0} {
+		for _, rejectStatus := range []int{http.StatusBadRequest, http.StatusForbidden} {
+			t.Run(fmt.Sprintf("%04o/%d", mode, rejectStatus), func(t *testing.T) {
+				f := newFakeV2(t)
+				f.nativeCreate = true
+				f.createModes = make(map[string]uint32)
+				f.loseCreateReply = true
+				b, ino := newFreshExtentBridge(t, f, mode)
+				sum := sha256Hex([]byte("data"))
+				b.StageBlockForTest(sum, []byte("data"))
+				b.AddPendingForTest(ino, 0, 0, sum, 4, 4)
+
+				// 1. Committed extent create loses its 502 reply; key remains stored on ino.
+				if err := b.FlushFile(t.Context(), ino); err == nil {
+					t.Fatal("lost create reply unexpectedly succeeded")
+				}
+				f.mu.Lock()
+				if len(f.createKeys) != 1 || f.createKeys[0] == "" || f.createdID == "" {
+					f.mu.Unlock()
+					t.Fatalf("expected committed keyed create: keys=%v id=%q", f.createKeys, f.createdID)
+				}
+				firstKey := f.createKeys[0]
+				createdID := f.createdID
+				f.rejectCreateModeStatus = rejectStatus
+				f.mu.Unlock()
+
+				// 2. Retry hits rolled-back older handler (400/403): must preserve the key.
+				err := b.FlushFile(t.Context(), ino)
+				if rejectStatus == http.StatusBadRequest {
+					if !errors.Is(err, syscall.EOPNOTSUPP) {
+						t.Fatalf("rollback 400 = %v, want EOPNOTSUPP", err)
+					}
+				} else if !client.IsForbidden(err) {
+					t.Fatalf("rollback 403 = %v, want 403", err)
+				}
+				if !b.hasCreateID(ino) {
+					t.Fatal("rollback rejection cleared pre-existing create ID")
+				}
+
+				// 3. Capable server returns: replay with the same key succeeds and commits PATCH.
+				f.mu.Lock()
+				f.rejectCreateModeStatus = 0
+				f.mu.Unlock()
+				if err := b.FlushFile(t.Context(), ino); err != nil {
+					t.Fatalf("recovery replay failed: %v", err)
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if len(f.createKeys) != 2 || f.createKeys[0] != firstKey || f.createKeys[1] != firstKey {
+					t.Fatalf("create keys = %v, want two identical keys %q", f.createKeys, firstKey)
+				}
+				if f.ids["/tmp"] != createdID || f.createModes["/tmp"] != mode || f.extent["/tmp"] != "data" {
+					t.Fatalf("recovered extent: id=%q (want %q) mode=%#o data=%q", f.ids["/tmp"], createdID, f.createModes["/tmp"], f.extent["/tmp"])
+				}
+			})
+		}
+	}
+}

@@ -120,7 +120,8 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 			}
 			return err
 		}
-		if *createID == "" {
+		freshKey := *createID == ""
+		if freshKey {
 			var id [16]byte
 			_, _ = rand.Read(id[:])
 			*createID = hex.EncodeToString(id[:])
@@ -143,20 +144,26 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 			switch se.StatusCode {
 			case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
 				// Rolled-back or legacy handler rejected create_mode before mutation:
-				// never fall back to an empty default-mode PUT.
-				*created = client.CreateFileResult{}
-				*createID = ""
+				// never fall back to an empty default-mode PUT. Preserve any pre-existing
+				// create ID from an earlier ambiguous attempt so recovery can replay it.
 				opErr := fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
-				if saveErr := save(); saveErr != nil {
-					return errors.Join(opErr, saveErr)
+				if freshKey {
+					*created = client.CreateFileResult{}
+					*createID = ""
+					if saveErr := save(); saveErr != nil {
+						return errors.Join(opErr, saveErr)
+					}
 				}
 				return opErr
 			case http.StatusForbidden:
 				// Scoped allowlist or path authorization rejected before mutation.
-				*created = client.CreateFileResult{}
-				*createID = ""
-				if saveErr := save(); saveErr != nil {
-					return errors.Join(err, saveErr)
+				// Preserve a pre-existing create ID from an earlier ambiguous reply.
+				if freshKey {
+					*created = client.CreateFileResult{}
+					*createID = ""
+					if saveErr := save(); saveErr != nil {
+						return errors.Join(err, saveErr)
+					}
 				}
 				return err
 			}
