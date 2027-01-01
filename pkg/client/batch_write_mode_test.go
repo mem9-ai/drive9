@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -131,45 +132,62 @@ func TestCheckCreateModeSupportMainFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		status      int
-		body        string
+		code        string
 		unsupported bool
 	}{
-		{"supported", 200, `{}`, false},
-		{"missing", 404, "404 page not found", true},
+		{"supported", 400, V2MetaErrCodeInvalidArgument, false},
+		{"stub", 200, "", true},
+		{"uncoded-bad-request", 400, "", false},
+		{"missing", 404, "", true},
+		{"missing-route", 404, V2MetaErrCodeNotFound, true},
 		{"method", 405, "", true},
 		{"unimplemented", 501, "", true},
-		{"view", 501, `{"code":"VIEW_NOT_IMPLEMENTED"}`, true},
-		{"named-error", 404, `{"code":"NOT_FOUND"}`, false},
+		{"view", 501, V2MetaErrCodeViewNotImplemented, true},
 		{"unauthorized", 401, "", false},
 		{"forbidden", 403, "", false},
+		{"access-denied", 403, V2MetaErrCodeAccessDenied, false},
+		{"read-only", 403, V2MetaErrCodeReadOnly, false},
+		{"rate-limited", 429, "", false},
 		{"server-error", 500, "", false},
+		{"unavailable", 503, "", false},
+		{"wrong-status", 503, V2MetaErrCodeInvalidArgument, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var statuses, probes atomic.Int32
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.RequestURI() {
-				case "/v1/status":
+				switch r.Method + " " + r.URL.RequestURI() {
+				case "GET /v1/status":
 					statuses.Add(1)
 					_, _ = io.WriteString(w, `{"storage_capabilities":{"completion_identity_v1":true}}`)
-				case "/v2/meta/capabilities?view=main":
-					if r.Method != http.MethodGet {
-						t.Errorf("probe method = %s", r.Method)
+				case "POST /v2/meta/setattr":
+					var req V2MetaSetAttrRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.View.Kind != V2MetaViewMain ||
+						req.NodeID != "" || req.ExpectedRevision >= 0 || req.Mode == nil || *req.Mode != 0o600 ||
+						req.MtimeMs == nil || *req.MtimeMs >= 0 {
+						t.Errorf("setattr probe = %+v, err = %v", req, err)
 					}
+					status, code := http.StatusBadRequest, V2MetaErrCodeInvalidArgument
 					if probes.Add(1) == 1 {
-						w.WriteHeader(tc.status)
-						_, _ = io.WriteString(w, tc.body)
-						return
+						status, code = tc.status, tc.code
 					}
-					_, _ = io.WriteString(w, `{}`)
+					switch {
+					case status == http.StatusOK:
+						_, _ = io.WriteString(w, `{}`)
+					case code == "":
+						http.Error(w, http.StatusText(status), status)
+					default:
+						w.WriteHeader(status)
+						_ = json.NewEncoder(w).Encode(map[string]string{"code": code})
+					}
 				default:
-					t.Errorf("unexpected request: %s", r.URL)
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
 					http.NotFound(w, r)
 				}
 			}))
 			t.Cleanup(ts.Close)
 			c := New(ts.URL, "")
 			wantProbes := int32(1)
-			if tc.status != http.StatusOK {
+			if tc.name != "supported" {
 				wantProbes++
 				err := c.CheckCreateModeSupport(t.Context())
 				var me *V2MetaError
@@ -177,8 +195,8 @@ func TestCheckCreateModeSupportMainFallback(t *testing.T) {
 					if !errors.Is(err, syscall.EOPNOTSUPP) {
 						t.Errorf("probe = %v, want EOPNOTSUPP", err)
 					}
-				} else if !errors.As(err, &me) || me.StatusCode != tc.status {
-					t.Errorf("probe = %v, want v2 status %d", err, tc.status)
+				} else if !errors.As(err, &me) || me.StatusCode != tc.status || me.Code != tc.code {
+					t.Errorf("probe = %v, want v2 status %d code %q", err, tc.status, tc.code)
 				}
 			}
 			// Concurrent callers share the first successful probe, including
@@ -205,6 +223,13 @@ func TestCheckCreateModeSupportMainFallback(t *testing.T) {
 			}
 			if err := layer.CheckCreateModeSupport(t.Context()); !errors.Is(err, syscall.EOPNOTSUPP) {
 				t.Errorf("layer inherited main fallback: %v", err)
+			}
+			published, err := c.WithPublishedLayer(createModeTestLayer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := published.CheckCreateModeSupport(t.Context()); !errors.Is(err, syscall.EOPNOTSUPP) {
+				t.Errorf("published layer inherited main fallback: %v", err)
 			}
 		})
 	}

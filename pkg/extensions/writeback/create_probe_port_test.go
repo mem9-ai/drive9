@@ -3776,6 +3776,21 @@ func TestCleanFchmodAfterRemoteReplacement(t *testing.T) {
 	})
 }
 
+// Inspect the request while preserving its body for testbackend.
+func readCreateSetAttr(t *testing.T, r *http.Request) client.V2MetaSetAttrRequest {
+	t.Helper()
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Errorf("read setattr: %v", err)
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	var req client.V2MetaSetAttrRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Errorf("decode setattr: %v", err)
+	}
+	return req
+}
+
 // Reserve /file at revision 1, so a replacement can have the same revision.
 // Fail the first content PUT and, for an unconfirmed mode, the first chmod too.
 func newCreateRetryClient(t *testing.T, b *testbackend.Backend, fallback bool, firstPutStatus int) *client.Client {
@@ -3790,9 +3805,6 @@ func newCreateRetryClient(t *testing.T, b *testbackend.Backend, fallback bool, f
 					BatchWriteModeV1: true, CompletionIdentityV1: true, CreateModeV1: !fallback,
 				},
 			})
-			return
-		case fallback && r.Method == http.MethodGet && r.URL.Path == "/v2/meta/capabilities":
-			_, _ = io.WriteString(w, `{}`)
 			return
 		case r.Method == http.MethodHead:
 			if !created.Load() {
@@ -3814,11 +3826,14 @@ func newCreateRetryClient(t *testing.T, b *testbackend.Backend, fallback bool, f
 			_ = json.NewEncoder(w).Encode(reply)
 			return
 		case r.URL.Path == "/v2/meta/setattr":
+			req := readCreateSetAttr(t, r)
+			if req.NodeID == "" && req.ExpectedRevision < 0 {
+				b.ServeHTTP(w, r)
+				return
+			}
 			if fallback && !chmodFailed.Swap(true) {
-				var req client.V2MetaSetAttrRequest
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.NodeID != b.ObjectID("/file") ||
-					req.ExpectedRevision != 1 || req.Mode == nil || *req.Mode != 0o600 {
-					t.Errorf("fallback chmod = %+v, err = %v", req, err)
+				if req.NodeID != b.ObjectID("/file") || req.ExpectedRevision != 1 || req.Mode == nil || *req.Mode != 0o600 {
+					t.Errorf("fallback chmod = %+v", req)
 				}
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
@@ -3999,12 +4014,15 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 	const layerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
 	const data = "private"
 	for _, track := range []string{"queue", "cache", "inline"} {
-		for _, scenario := range []string{"legacy-owner", "legacy-scoped", "layer-without-create-mode", "no-v2-meta", "status-503"} {
+		for _, scenario := range []string{
+			"legacy-owner", "legacy-scoped", "layer-without-create-mode", "status-503",
+			"no-v2-meta", "caps-without-setattr", "setattr-denied",
+		} {
 			t.Run(track+"/"+scenario, func(t *testing.T) {
 				b := testbackend.NewBackend()
 				rec := &methodRecorder{}
 				var upgraded atomic.Bool
-				fallback := scenario == "no-v2-meta"
+				fallback := scenario == "no-v2-meta" || scenario == "caps-without-setattr" || scenario == "setattr-denied"
 				ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1/views/"+layerID)
 					ready := upgraded.Load()
@@ -4022,15 +4040,33 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 						}
 						return
 					case r.URL.Path == "/v2/meta/capabilities":
-						if !fallback || !ready {
+						if !fallback || (scenario == "no-v2-meta" && !ready) {
 							http.NotFound(w, r)
 							return
 						}
 						_, _ = io.WriteString(w, `{}`)
 						return
-					case r.URL.Path == "/v2/meta/setattr" && !ready:
-						http.NotFound(w, r)
-						return
+					case r.URL.Path == "/v2/meta/setattr":
+						req := readCreateSetAttr(t, r)
+						if rec.count("CREATE") == 0 {
+							if req.NodeID != "" || req.ExpectedRevision >= 0 || req.MtimeMs == nil || *req.MtimeMs >= 0 {
+								t.Errorf("unexpected setattr before create: %+v", req)
+							}
+						} else if req.NodeID == "" || req.NodeID != b.ObjectID("/file") || req.ExpectedRevision != 1 ||
+							req.Mode == nil || *req.Mode != 0o600 {
+							t.Errorf("fallback chmod = %+v", req)
+						}
+						if !ready {
+							switch scenario {
+							case "caps-without-setattr":
+								http.Error(w, `{"code":"NOT_FOUND"}`, http.StatusNotFound)
+							case "setattr-denied":
+								http.Error(w, `{"code":"ACCESS_DENIED"}`, http.StatusForbidden)
+							default:
+								http.NotFound(w, r)
+							}
+							return
+						}
 					case r.URL.Query().Has("create") && (!ready || fallback):
 						// Like pkg/server.handleCreate, ignore mode and the create
 						// key. A second POST would conflict with the empty 0644 file.
@@ -4067,18 +4103,29 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 					return c
 				}
 				commit, useClient := stagePreflightCreate(t, track, newClient(), []byte(data))
+				wantSetattrs := 0
 				for attempt := 1; attempt <= 2; attempt++ {
 					err := commit()
-					if scenario == "status-503" {
+					switch scenario {
+					case "status-503":
 						var se *client.StatusError
 						if !errors.As(err, &se) || se.StatusCode != http.StatusServiceUnavailable || errors.Is(err, syscall.EOPNOTSUPP) {
 							t.Fatalf("attempt %d = %v, want status 503", attempt, err)
 						}
-					} else if !errors.Is(err, syscall.EOPNOTSUPP) {
-						t.Fatalf("attempt %d = %v, want EOPNOTSUPP", attempt, err)
+					case "setattr-denied":
+						if !client.IsV2MetaAccessDenied(err) {
+							t.Fatalf("attempt %d = %v, want ACCESS_DENIED", attempt, err)
+						}
+					default:
+						if !errors.Is(err, syscall.EOPNOTSUPP) {
+							t.Fatalf("attempt %d = %v, want EOPNOTSUPP", attempt, err)
+						}
+					}
+					if fallback {
+						wantSetattrs++ // One non-mutating probe per attempt.
 					}
 					if files := b.Snapshot(); len(files) != 1 || !files["/"].IsDir || rec.count("CREATE") != 0 ||
-						rec.count("PUT") != 0 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != 0 {
+						rec.count("PUT") != 0 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != wantSetattrs {
 						t.Fatalf("attempt %d: files=%v requests=%v", attempt, files, rec.snapshot())
 					}
 				}
@@ -4089,9 +4136,8 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 				if err := commit(); err != nil {
 					t.Fatalf("retry after upgrade: %v, requests=%v", err, rec.snapshot())
 				}
-				wantSetattrs := 0
 				if fallback {
-					wantSetattrs = 1
+					wantSetattrs += 2 // Successful probe, then one inode-bound chmod.
 				}
 				if n, ok := b.Node("/file"); !ok || n.Mode != 0o600 || string(n.Data) != data ||
 					rec.count("CREATE") != 1 || rec.count("PUT") != 1 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != wantSetattrs {

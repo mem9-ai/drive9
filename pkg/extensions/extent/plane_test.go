@@ -69,17 +69,19 @@ type fakeV2 struct {
 	afterComplete func(path string)
 	// createEcho makes the create response echo the created object's
 	// identity (as a server implementing the echo contract does).
-	createEcho   bool
-	nativeCreate bool
-	noSetAttr    bool
-	denyChmod    bool
-	createModes  map[string]uint32
+	createEcho       bool
+	nativeCreate     bool
+	noSetAttr        bool
+	denySetAttrProbe bool
+	denyChmod        bool
+	createModes      map[string]uint32
 	// A lost POST can be replayed only against the original inode.
 	loseCreateReply bool
 	losePatchReply  bool
 	createKeys      []string
 	createdID       string
 	createRev       int64
+	setattrProbes   int
 	setattrs        []client.V2MetaSetAttrRequest
 	// noIdentityCapability makes /v1/status withhold completion_identity_v1,
 	// like a server that predates the contract.
@@ -219,16 +221,10 @@ func newFakeV2(t *testing.T) *fakeV2 {
 		})
 	})
 	mux.HandleFunc("GET /v2/meta/capabilities", func(w http.ResponseWriter, r *http.Request) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		if f.noSetAttr {
-			http.NotFound(w, r)
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{}`)
 	})
-	mux.HandleFunc("/v2/meta/setattr", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /v2/meta/setattr", func(w http.ResponseWriter, r *http.Request) {
 		var req client.V2MetaSetAttrRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
@@ -236,16 +232,30 @@ func newFakeV2(t *testing.T) *fakeV2 {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.setattrs = append(f.setattrs, req)
+		probe := req.NodeID == "" && req.ExpectedRevision < 0
+		denied := f.denyChmod
+		if probe {
+			f.setattrProbes++
+			denied = f.denySetAttrProbe
+		} else {
+			f.setattrs = append(f.setattrs, req)
+		}
 		if f.noSetAttr {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if f.denyChmod {
+		if denied {
 			w.WriteHeader(http.StatusForbidden)
 			_ = json.NewEncoder(w).Encode(client.V2MetaErrorResponse{
 				Code: client.V2MetaErrCodeAccessDenied, Errno: int(syscall.EACCES), Message: "chmod permission required",
+			})
+			return
+		}
+		if probe {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(client.V2MetaErrorResponse{
+				Code: client.V2MetaErrCodeInvalidArgument, Errno: int(syscall.EINVAL), Message: "invalid request arguments",
 			})
 			return
 		}
@@ -4952,9 +4962,11 @@ func TestExtentRetriesUnconfirmedCreateMode(t *testing.T) {
 			mode := uint32(0o600)
 			b, ino := newFreshExtentBridge(t, f, mode)
 			flush := b.FlushFileFinal
+			wantProbes := 1
 			switch path {
 			case "changed-mode":
 				// The server echoes 0600, but a newer local mode needs a chmod.
+				wantProbes = 0
 				mode = 0o400
 				f.createModes = make(map[string]uint32)
 				f.setAfterCreate(func(string) { b.SetModeLocal(ino, mode) })
@@ -4980,8 +4992,8 @@ func TestExtentRetriesUnconfirmedCreateMode(t *testing.T) {
 				if applied != (path == "changed-mode") || applied && remoteMode != 0o600 {
 					t.Errorf("attempt %d: unexpected create mode %v", attempt, f.createModes)
 				}
-				if len(f.setattrs) != attempt {
-					t.Errorf("attempt %d: setattr requests = %+v", attempt, f.setattrs)
+				if f.setattrProbes != wantProbes || len(f.setattrs) != attempt {
+					t.Errorf("attempt %d: probes = %d, setattr requests = %+v", attempt, f.setattrProbes, f.setattrs)
 				} else if req := f.setattrs[attempt-1]; req.NodeID != f.ids["/tmp"] || req.ExpectedRevision != 1 || req.Mode == nil || *req.Mode != mode {
 					t.Errorf("attempt %d: unfenced setattr = %+v", attempt, req)
 				}
@@ -4993,8 +5005,10 @@ func TestExtentRetriesUnconfirmedCreateMode(t *testing.T) {
 			f.mu.Lock()
 			f.denyChmod = false
 			f.mu.Unlock()
+			wantSetattrs := 3 // Two denials and the successful retry.
 			if path == "remote-chmod" {
 				// The inode is already visible, so this chmod reaches the next handler.
+				wantSetattrs++
 				h := New(Options{Engine: &Engine{Bridge: b}})
 				h.register("/tmp", uint64(ino), 1, fs.Caller{})
 				mode = 0o400
@@ -5012,6 +5026,9 @@ func TestExtentRetriesUnconfirmedCreateMode(t *testing.T) {
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
+			if f.setattrProbes != wantProbes || len(f.setattrs) != wantSetattrs {
+				t.Errorf("after chmod: probes = %d, setattr requests = %+v", f.setattrProbes, f.setattrs)
+			}
 			if _, pending := b.pendingCreateMode[ino]; pending || b.HasUncommitted(ino) || b.isFreshCreate(ino) ||
 				b.hasCreateID(ino) || f.createModes["/tmp"] != mode || len(f.createKeys) != 1 || len(f.chmods) != 0 {
 				t.Fatalf("after chmod: pending=%t uncommitted=%t modes=%v creates=%d", pending, b.HasUncommitted(ino), f.createModes, len(f.createKeys))
@@ -5061,9 +5078,9 @@ func TestExtentCreateModeRetryRequiresReservedInode(t *testing.T) {
 				}
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				if len(f.setattrs) != 2 || f.setattrs[1].NodeID != id || f.setattrs[1].ExpectedRevision != 1 ||
+				if f.setattrProbes != 1 || len(f.setattrs) != 2 || f.setattrs[1].NodeID != id || f.setattrs[1].ExpectedRevision != 1 ||
 					len(f.chmods) != 0 || f.createModes["/tmp"] != 0o644 || f.patches != 0 {
-					t.Errorf("setattrs=%+v chmods=%v modes=%v patches=%d", f.setattrs, f.chmods, f.createModes, f.patches)
+					t.Errorf("probes=%d setattrs=%+v chmods=%v modes=%v patches=%d", f.setattrProbes, f.setattrs, f.chmods, f.createModes, f.patches)
 				}
 			})
 		}
@@ -5128,16 +5145,20 @@ func TestEmptyExtentReleaseRejectsForeignOccupant(t *testing.T) {
 
 func TestEmptyExtentCreateModePreflight(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		view client.ViewBinding
+		name       string
+		view       client.ViewBinding
+		noSetAttr  bool
+		denyProbe  bool
+		wantProbes int
 	}{
-		{"layer-without-create-mode", client.ViewBinding{LayerID: testExtentLayerID, Fence: 1}},
-		{"main-without-v2-meta", client.ViewBinding{}},
+		{name: "layer-without-create-mode", view: client.ViewBinding{LayerID: testExtentLayerID, Fence: 1}},
+		{name: "main-without-setattr", noSetAttr: true, wantProbes: 1},
+		{name: "main-setattr-denied", denyProbe: true, wantProbes: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeV2(t)
 			f.nativeCreate = true
-			f.noSetAttr = tc.view.LayerID == ""
+			f.noSetAttr, f.denySetAttrProbe = tc.noSetAttr, tc.denyProbe
 			c, err := client.New(f.URL, "").WithView(tc.view)
 			if err != nil {
 				t.Fatal(err)
@@ -5147,10 +5168,17 @@ func TestEmptyExtentCreateModePreflight(t *testing.T) {
 			ino := inoFor("/tmp")
 			b.SetModeLocal(ino, 0o600)
 			_, err = b.createEmptyExtent(t.Context(), ino, "/tmp")
+			if tc.denyProbe {
+				if !client.IsV2MetaAccessDenied(err) {
+					t.Errorf("create = %v, want ACCESS_DENIED", err)
+				}
+			} else if !errors.Is(err, syscall.EOPNOTSUPP) {
+				t.Errorf("create = %v, want EOPNOTSUPP", err)
+			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			if !errors.Is(err, syscall.EOPNOTSUPP) || len(f.createKeys) != 0 || len(f.setattrs) != 0 || len(f.ids) != 0 {
-				t.Fatalf("create = %v, keys=%v setattrs=%v ids=%v", err, f.createKeys, f.setattrs, f.ids)
+			if f.setattrProbes != tc.wantProbes || len(f.createKeys) != 0 || len(f.setattrs) != 0 || len(f.ids) != 0 {
+				t.Errorf("probes=%d keys=%v setattrs=%v ids=%v", f.setattrProbes, f.createKeys, f.setattrs, f.ids)
 			}
 		})
 	}
@@ -5175,6 +5203,11 @@ func TestEmptyExtentCreateAppliesPrivateMode(t *testing.T) {
 					f.createModes = make(map[string]uint32)
 				}
 				h := newTestHandler(t, f, 0)
+				if tc.wantDenied {
+					// Keep the write batched and count only synchronous close attempts.
+					t.Cleanup(tTempSet(&commitBatchBytes, 1<<20))
+					h.opts.Engine.Bridge.retryRunning = true
+				}
 				eh := createExtentWithMode(t, h, mode)
 				if tc.data != "" {
 					if err := eh.Write(t.Context(), 0, []byte(tc.data)); err != nil {
@@ -5187,9 +5220,18 @@ func TestEmptyExtentCreateAppliesPrivateMode(t *testing.T) {
 				if len(f.chmods) != 0 || len(f.creates) != 0 {
 					t.Fatalf("unexpected pathname chmods=%v or streams=%v", f.chmods, f.creates)
 				}
-				if tc.wantDenied && (!client.IsV2MetaAccessDenied(err) || len(f.setattrs) == 0 ||
-					f.setattrs[0].Mode == nil || *f.setattrs[0].Mode != mode) {
-					t.Fatalf("setattr requests = %+v, err = %v, want access denied for mode %04o", f.setattrs, err, mode)
+				if tc.wantDenied {
+					// VFS Close attempts the chmod, then FlushFileFinal retries it.
+					if !client.IsV2MetaAccessDenied(err) || f.setattrProbes != 1 || len(f.setattrs) != 2 {
+						t.Fatalf("probes=%d setattrs=%+v err=%v, want one probe and two denials", f.setattrProbes, f.setattrs, err)
+					}
+					for _, req := range f.setattrs {
+						if req.NodeID == "" || req.NodeID != f.ids["/tmp"] || req.ExpectedRevision != 1 || req.Mode == nil || *req.Mode != mode {
+							t.Errorf("setattr = %+v, want reserved inode and mode %04o", req, mode)
+						}
+					}
+				} else if f.setattrProbes != 0 || len(f.setattrs) != 0 {
+					t.Errorf("unexpected probes=%d setattrs=%+v with native create mode", f.setattrProbes, f.setattrs)
 				}
 				if !tc.native || tc.wantDenied {
 					if err == nil || f.patches != 0 {

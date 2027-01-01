@@ -370,11 +370,14 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Unlock()
 	if r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr" {
 		var req struct {
-			NodeID string  `json:"node_id"`
-			Mode   *uint32 `json:"mode"`
+			NodeID           string  `json:"node_id"`
+			ExpectedRevision int64   `json:"expected_revision"`
+			Mode             *uint32 `json:"mode"`
+			MtimeMs          *int64  `json:"mtime_ms"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.NodeID == "" || req.Mode == nil {
-			b.writeErr(w, http.StatusBadRequest, "expected node_id and mode")
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.NodeID == "" || req.Mode == nil ||
+			req.ExpectedRevision < 0 || (req.MtimeMs != nil && *req.MtimeMs < 0) {
+			b.writeErrCode(w, http.StatusBadRequest, "invalid setattr arguments", "INVALID_ARGUMENT")
 			return
 		}
 		b.mu.Lock()

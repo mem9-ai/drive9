@@ -112,8 +112,8 @@ func (c *Client) cloneShallow() *Client {
 	if body := c.statusBody.Load(); body != nil {
 		cp.statusBody.Store(body)
 	}
-	if c.v2MetaMainSupported.Load() {
-		cp.v2MetaMainSupported.Store(true)
+	if c.v2MetaMainSetAttrSupported.Load() {
+		cp.v2MetaMainSetAttrSupported.Store(true)
 	}
 	return cp
 }
