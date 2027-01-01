@@ -1120,6 +1120,11 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			b.writeErr(w, http.StatusNotFound, "not found")
 			return
 		}
+		if expRes := r.Header.Get("X-Dat9-Expected-Resource"); expRes != "" && b.objectIDLocked(n) != expRes {
+			b.mu.Unlock()
+			b.writeErr(w, http.StatusPreconditionFailed, "resource mismatch")
+			return
+		}
 		if expRev > 0 && n.Rev != expRev {
 			b.mu.Unlock()
 			b.writeErr(w, http.StatusConflict, "revision conflict")

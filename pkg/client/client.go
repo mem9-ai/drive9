@@ -54,9 +54,6 @@ type Client struct {
 	statusMax    atomic.Int64 // tenant max_upload_bytes from /v1/status; 0 if unavailable
 	statusInline atomic.Int64 // server inline_threshold from /v1/status; 0 if unavailable
 
-	v2MetaSetAttrProbeMu       sync.Mutex
-	v2MetaMainSetAttrSupported atomic.Bool
-
 	// pacingRetryAttempts is how many extra attempts an idempotent request may
 	// make after the server answered with a pacing refusal. Zero (the default)
 	// returns the typed error to the caller; EnablePacingRetry sets it.
@@ -792,10 +789,11 @@ func (c *Client) CachedCompletionIdentitySupported() bool {
 	return body != nil && body.StorageCapabilities != nil && body.StorageCapabilities.CompletionIdentityV1
 }
 
-// CheckCreateModeSupport checks whether a create can apply the requested mode.
-// Without native support, only main can use the fallback. It requires completion
-// identity and probes inode-bound setattr without modifying a file. Only a
-// 400 INVALID_ARGUMENT response confirms the fallback and is cached.
+// CheckCreateModeSupport reports whether the server advertises native
+// creation-time mode support (storage_capabilities.create_mode_v1).
+// Callers check this before publishing a non-default create so older servers
+// cannot leave behind a default-mode placeholder when a post-create chmod is
+// unsupported or denied.
 func (c *Client) CheckCreateModeSupport(ctx context.Context) error {
 	if c == nil {
 		return syscall.EOPNOTSUPP
@@ -812,54 +810,10 @@ func (c *Client) CheckCreateModeSupport(ctx context.Context) error {
 		}
 		return err
 	}
-	caps := body.StorageCapabilities
-	if caps == nil {
+	if body.StorageCapabilities == nil || !body.StorageCapabilities.CreateModeV1 {
 		return syscall.EOPNOTSUPP
 	}
-	if caps.CreateModeV1 {
-		return nil
-	}
-	if c.publishedLayer != "" || c.ViewBinding().LayerID != "" || !caps.CompletionIdentityV1 {
-		return syscall.EOPNOTSUPP
-	}
-
-	// Only cache success so a retry can discover a newly available endpoint.
-	if c.v2MetaMainSetAttrSupported.Load() {
-		return nil
-	}
-	c.v2MetaSetAttrProbeMu.Lock()
-	defer c.v2MetaSetAttrProbeMu.Unlock()
-	if c.v2MetaMainSetAttrSupported.Load() {
-		return nil
-	}
-
-	// Include mode to exercise chmod authorization. The negative revision
-	// and mtime trigger validation before inode lookup, with no target ID.
-	probeMode := uint32(0o600)
-	probeMtimeMs := int64(-1)
-	_, err = c.V2MetaSetAttr(ctx, V2MetaSetAttrRequest{
-		View:             V2MetaView{Kind: V2MetaViewMain},
-		ExpectedRevision: -1,
-		Mode:             &probeMode,
-		MtimeMs:          &probeMtimeMs,
-	})
-	if err == nil {
-		return syscall.EOPNOTSUPP
-	}
-	var me *V2MetaError
-	if !errors.As(err, &me) {
-		return err
-	}
-	switch {
-	case me.StatusCode == http.StatusBadRequest && me.Code == V2MetaErrCodeInvalidArgument:
-		c.v2MetaMainSetAttrSupported.Store(true)
-		return nil
-	case me.Code == V2MetaErrCodeViewNotImplemented || me.Code == V2MetaErrCodeNotFound ||
-		me.Code == "" && (IsV2MetaUnsupported(err) || me.StatusCode == http.StatusMethodNotAllowed):
-		// NOT_FOUND here indicates a missing route because validation precedes lookup.
-		return syscall.EOPNOTSUPP
-	}
-	return err
+	return nil
 }
 
 // ensureTenantStatus is the compatibility warm path. Legacy getters

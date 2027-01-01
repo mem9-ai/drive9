@@ -1453,6 +1453,59 @@ func (c *Core) createWithMode(ctx context.Context, rp string, requested *uint32)
 	return c.cl.CreateFileWithModeCtx(commitCtx, rp, client.ContentLayoutSingle, requested)
 }
 
+func (c *Core) checkCreateModeSupport(ctx context.Context, requested *uint32) error {
+	if requested == nil {
+		return nil
+	}
+	if err := c.cl.CheckCreateModeSupport(ctx); err != nil {
+		if errors.Is(err, syscall.EOPNOTSUPP) {
+			return syscall.EOPNOTSUPP
+		}
+		return c.mapErr(err)
+	}
+	return nil
+}
+
+func (c *Core) rollbackCreatedFile(ctx context.Context, rp string, created client.CreateFileResult) {
+	if created.Revision > 0 && created.ResourceID != "" {
+		_ = c.cl.DeleteFileConditionalCtx(context.WithoutCancel(ctx), rp, created.Revision, created.ResourceID)
+	}
+}
+
+// confirmCreateMode enforces the requested permissions against the exact inode
+// created by POST ?create=1 when the server omits a matching mode echo. Never
+// fall back to pathname chmod, which could mutate a concurrent replacement.
+func (c *Core) confirmCreateMode(ctx context.Context, rp string, created client.CreateFileResult, requested *uint32) error {
+	if requested == nil || created.ModeApplied(*requested) {
+		return nil
+	}
+	if created.ResourceID == "" || created.Revision <= 0 || c.cl.ViewBinding().LayerID != "" {
+		c.rollbackCreatedFile(ctx, rp, created)
+		return syscall.EOPNOTSUPP
+	}
+	perm := *requested
+	_, err := c.cl.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{
+		NodeID: created.ResourceID, ExpectedRevision: created.Revision, Mode: &perm,
+	})
+	if err == nil {
+		return nil
+	}
+	c.rollbackCreatedFile(ctx, rp, created)
+	var me *client.V2MetaError
+	if errors.As(err, &me) {
+		switch {
+		case me.Code == client.V2MetaErrCodeNotFound:
+			return syscall.ESTALE
+		case me.Code == client.V2MetaErrCodeRevisionConflict:
+			return fs.StatusErrorOf(gofuse.EIO)
+		case me.Code == client.V2MetaErrCodeViewNotImplemented ||
+			me.Code == "" && (client.IsV2MetaUnsupported(err) || me.StatusCode == http.StatusMethodNotAllowed):
+			return syscall.EOPNOTSUPP
+		}
+	}
+	return c.mapErr(err)
+}
+
 // createRemoteFile creates a regular file and returns the attributes the
 // CREATE reply needs without a second round trip. The server's create reply
 // carries the revision; the terminal synthesizes the empty-file row from the
@@ -1460,6 +1513,9 @@ func (c *Core) createWithMode(ctx context.Context, rp string, requested *uint32)
 func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*client.StatResult, error) {
 	mode := op.Mode & 0o7777
 	requested := requestedCreateMode(mode, op.HasMode)
+	if err := c.checkCreateModeSupport(ctx, requested); err != nil {
+		return nil, err
+	}
 	created, err := c.createWithMode(ctx, rp, requested)
 	if err != nil {
 		if !errors.Is(err, client.ErrConflict) {
@@ -1504,12 +1560,8 @@ func (c *Core) createRemoteFile(ctx context.Context, op *fs.Op, rp string) (*cli
 			return nil, c.mapErr(err)
 		}
 	}
-	if requested != nil && !created.ModeApplied(*requested) {
-		if err := retryPostUploadMode(ctx, func() error {
-			return c.cl.ChmodCtx(ctx, rp, *requested)
-		}); err != nil {
-			return nil, c.mapErr(err)
-		}
+	if err := c.confirmCreateMode(ctx, rp, created, requested); err != nil {
+		return nil, err
 	}
 	if created.Revision > 0 {
 		if requested == nil {
@@ -1689,25 +1741,30 @@ func (c *Core) mknodRegular(ctx context.Context, op *fs.Op) (fs.Result, error) {
 	} else if !fs.IsNotFound(statErr) {
 		return fs.Result{}, statErr
 	}
-	requested := requestedCreateMode(op.Mode, true)
+	mode := op.Mode & 0o7777
+	requested := requestedCreateMode(mode, true)
+	if err := c.checkCreateModeSupport(ctx, requested); err != nil {
+		return fs.Result{}, err
+	}
 	created, createErr := c.createWithMode(ctx, rp, requested)
 	if createErr != nil {
 		return fs.Result{}, c.mapErr(createErr)
 	}
-	rollback := func() { _ = c.cl.DeleteFileCtx(context.WithoutCancel(ctx), rp) }
-	if requested != nil && !created.ModeApplied(*requested) {
-		if err := retryPostUploadMode(ctx, func() error {
-			return c.cl.ChmodCtx(ctx, rp, *requested)
-		}); err != nil {
-			rollback()
-			return fs.Result{}, c.mapErr(err)
-		}
+	if err := c.confirmCreateMode(ctx, rp, created, requested); err != nil {
+		return fs.Result{}, err
+	}
+	if created.Revision > 0 {
+		return fs.Result{Attr: AttrFromStat(&client.StatResult{
+			Size: 0, Revision: created.Revision, Mtime: time.Now().Truncate(time.Second),
+			Mode: mode, HasMode: true, Nlink: 1, ResourceID: created.ResourceID,
+		})}, nil
 	}
 	st, err := c.cl.StatCtx(ctx, rp)
 	if err != nil {
-		rollback()
+		c.rollbackCreatedFile(ctx, rp, created)
 		return fs.Result{}, c.mapErr(err)
 	}
+	st.ResourceID = created.ResourceID
 	return fs.Result{Attr: AttrFromStat(st)}, nil
 }
 

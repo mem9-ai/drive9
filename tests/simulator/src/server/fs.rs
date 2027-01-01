@@ -1105,28 +1105,49 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             if !layout.is_empty() && layout != "single" && layout != "extent" {
                 return err_resp(400, "layout must be single or extent");
             }
-            if t.get_node(&p).is_ok() || t.get_node(&format!("{p}/")).is_ok() {
-                return err_code_resp(409, "path_conflict", "path conflict");
-            }
-            let created = if layout == "extent" {
-                t.create_empty_extent(&p, 0o644)
+            let has_mode = req.has("mode");
+            let mode: i64 = if has_mode {
+                match req.sel("mode").as_deref().and_then(|s| s.parse::<u32>().ok()) {
+                    Some(v) if v <= 0o7777 => v as i64,
+                    _ => return err_resp(400, "invalid mode parameter"),
+                }
             } else {
-                t.put_file(&p, b"", 0)
+                0o644
             };
-            match created {
-                Ok((rev, inode)) => {
-                    let parent_node_id = t.parent_node_id_for_path(&p);
-                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
-                        path: p.clone(),
-                        op: "create".into(),
-                        actor,
-                        node_id: Some(inode.clone()),
-                        parent_node_id,
-                        event_meta: EventMeta::src_name(base_name(&p)),
-                    });
+            let create_id = req.header("x-dat9-create-id").filter(|s| !s.is_empty());
+            if let Some(cid) = create_id {
+                let valid = (16..=128).contains(&cid.len())
+                    && cid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                if !valid {
+                    return err_resp(400, "X-Dat9-Create-Id must match [A-Za-z0-9._-]{16,128}");
+                }
+            }
+            let target_layout = if layout == "extent" {
+                "extent"
+            } else {
+                "single"
+            };
+            match t.create_empty_file_with_options(&p, target_layout, mode, create_id) {
+                Ok((rev, inode, eff_mode, replayed)) => {
+                    if !replayed {
+                        let parent_node_id = t.parent_node_id_for_path(&p);
+                        state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                            path: p.clone(),
+                            op: "create".into(),
+                            actor,
+                            node_id: Some(inode.clone()),
+                            parent_node_id,
+                            event_meta: EventMeta::src_name(base_name(&p)),
+                        });
+                    }
                     let mut resp = json!({ "status": "ok", "revision": rev, "resource_id": inode });
-                    if layout == "extent" {
-                        resp["content_layout"] = json!("extent");
+                    if has_mode || create_id.is_some() {
+                        resp["mode"] = json!(eff_mode);
+                    }
+                    if target_layout == "extent" || create_id.is_some() {
+                        resp["content_layout"] = json!(target_layout);
                     }
                     json_resp(200, resp)
                 }

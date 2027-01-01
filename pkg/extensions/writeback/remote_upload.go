@@ -106,9 +106,8 @@ func verifyEmptyReservation(ctx context.Context, c *client.Client, path string, 
 	return nil
 }
 
-// createForUpload requires storage_capabilities.create_mode_v1 or, on main,
-// storage_capabilities.completion_identity_v1 plus /v2/meta/setattr. Refuse
-// older servers with EOPNOTSUPP before creating an empty placeholder.
+// createForUpload requires storage_capabilities.create_mode_v1 so older
+// servers are refused with EOPNOTSUPP before creating an empty placeholder.
 // Checkpoint the request before POST and its reply before chmod or PUT.
 // Either response may be lost after the server has committed the operation.
 func createForUpload(ctx context.Context, c *client.Client, path string, layout client.ContentLayout, mode uint32, empty bool, createID *string, created *client.CreateFileResult, save func() error) error {
@@ -188,6 +187,15 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 			*created = client.CreateFileResult{ContentLayout: layout, Mode: &perm}
 			if saveErr := save(); saveErr != nil {
 				return errors.Join(err, saveErr)
+			}
+		} else if client.IsV2MetaAccessDenied(err) && created.Revision == 1 && created.ResourceID != "" {
+			// Roll back an unconfirmed empty reservation when chmod is denied.
+			if delErr := c.DeleteFileConditionalCtx(context.WithoutCancel(ctx), path, created.Revision, created.ResourceID); delErr == nil || client.IsNotFound(delErr) {
+				*created = client.CreateFileResult{ContentLayout: layout, Mode: &perm}
+				*createID = ""
+				if saveErr := save(); saveErr != nil {
+					return errors.Join(err, saveErr)
+				}
 			}
 		}
 		return err

@@ -98,6 +98,7 @@ Every endpoint in this specification carries one of two contract tags:
     },
     "storage_capabilities": {
       "batch_write_mode_v1": true,
+      "create_mode_v1": true,
       "completion_identity_v1": true,
       "batch_upload_presigned_v1": true
     }

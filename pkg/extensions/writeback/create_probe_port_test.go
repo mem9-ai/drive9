@@ -3802,7 +3802,7 @@ func newCreateRetryClient(t *testing.T, b *testbackend.Backend, fallback bool, f
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"inline_threshold": 50000,
 				"storage_capabilities": client.StorageCapabilities{
-					BatchWriteModeV1: true, CompletionIdentityV1: true, CreateModeV1: !fallback,
+					BatchWriteModeV1: true, CompletionIdentityV1: true, CreateModeV1: true,
 				},
 			})
 			return
@@ -4015,19 +4015,19 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 	const data = "private"
 	for _, track := range []string{"queue", "cache", "inline"} {
 		for _, scenario := range []string{
-			"legacy-owner", "legacy-scoped", "layer-without-create-mode", "status-503",
-			"no-v2-meta", "caps-without-setattr", "setattr-denied",
+			"legacy-owner", "legacy-scoped", "layer-without-create-mode",
+			"identity-only-main", "status-503", "unconfirmed-setattr-denied",
 		} {
 			t.Run(track+"/"+scenario, func(t *testing.T) {
 				b := testbackend.NewBackend()
 				rec := &methodRecorder{}
 				var upgraded atomic.Bool
-				fallback := scenario == "no-v2-meta" || scenario == "caps-without-setattr" || scenario == "setattr-denied"
+				unconfirmedDenied := scenario == "unconfirmed-setattr-denied"
 				ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1/views/"+layerID)
 					ready := upgraded.Load()
 					switch {
-					case r.URL.Path == "/v1/status" && (!ready || fallback):
+					case r.URL.Path == "/v1/status" && !ready && !unconfirmedDenied:
 						switch scenario {
 						case "legacy-owner":
 							_, _ = io.WriteString(w, `{"status":"ok"}`)
@@ -4039,43 +4039,21 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 							_, _ = io.WriteString(w, `{"storage_capabilities":{"completion_identity_v1":true}}`)
 						}
 						return
-					case r.URL.Path == "/v2/meta/capabilities":
-						if !fallback || (scenario == "no-v2-meta" && !ready) {
-							http.NotFound(w, r)
-							return
-						}
-						_, _ = io.WriteString(w, `{}`)
-						return
-					case r.URL.Path == "/v2/meta/setattr":
+					case r.URL.Path == "/v2/meta/setattr" && unconfirmedDenied && !ready:
 						req := readCreateSetAttr(t, r)
-						if rec.count("CREATE") == 0 {
-							if req.NodeID != "" || req.ExpectedRevision >= 0 || req.MtimeMs == nil || *req.MtimeMs >= 0 {
-								t.Errorf("unexpected setattr before create: %+v", req)
-							}
-						} else if req.NodeID == "" || req.NodeID != b.ObjectID("/file") || req.ExpectedRevision != 1 ||
+						if req.NodeID == "" || req.NodeID != b.ObjectID("/file") || req.ExpectedRevision != 1 ||
 							req.Mode == nil || *req.Mode != 0o600 {
 							t.Errorf("fallback chmod = %+v", req)
 						}
-						if !ready {
-							switch scenario {
-							case "caps-without-setattr":
-								http.Error(w, `{"code":"NOT_FOUND"}`, http.StatusNotFound)
-							case "setattr-denied":
-								http.Error(w, `{"code":"ACCESS_DENIED"}`, http.StatusForbidden)
-							default:
-								http.NotFound(w, r)
-							}
-							return
-						}
-					case r.URL.Query().Has("create") && (!ready || fallback):
-						// Like pkg/server.handleCreate, ignore mode and the create
-						// key. A second POST would conflict with the empty 0644 file.
+						http.Error(w, `{"code":"ACCESS_DENIED"}`, http.StatusForbidden)
+						return
+					case r.URL.Query().Has("create") && !ready:
 						if _, exists := b.Node("/file"); exists {
 							w.WriteHeader(http.StatusConflict)
 							return
 						}
 						b.Seed("/file", nil)
-						if fallback || scenario == "layer-without-create-mode" {
+						if unconfirmedDenied {
 							_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: b.ObjectID("/file")})
 						} else {
 							_, _ = io.WriteString(w, `{"status":"ok","revision":1}`)
@@ -4103,7 +4081,6 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 					return c
 				}
 				commit, useClient := stagePreflightCreate(t, track, newClient(), []byte(data))
-				wantSetattrs := 0
 				for attempt := 1; attempt <= 2; attempt++ {
 					err := commit()
 					switch scenario {
@@ -4112,7 +4089,7 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 						if !errors.As(err, &se) || se.StatusCode != http.StatusServiceUnavailable || errors.Is(err, syscall.EOPNOTSUPP) {
 							t.Fatalf("attempt %d = %v, want status 503", attempt, err)
 						}
-					case "setattr-denied":
+					case "unconfirmed-setattr-denied":
 						if !client.IsV2MetaAccessDenied(err) {
 							t.Fatalf("attempt %d = %v, want ACCESS_DENIED", attempt, err)
 						}
@@ -4121,26 +4098,28 @@ func TestCreateModePreflightRefusesLegacyServerBeforePost(t *testing.T) {
 							t.Fatalf("attempt %d = %v, want EOPNOTSUPP", attempt, err)
 						}
 					}
-					if fallback {
-						wantSetattrs++ // One non-mutating probe per attempt.
+					wantCreates, wantSetattrs := 0, 0
+					if unconfirmedDenied {
+						wantCreates, wantSetattrs = attempt, attempt
 					}
-					if files := b.Snapshot(); len(files) != 1 || !files["/"].IsDir || rec.count("CREATE") != 0 ||
+					if files := b.Snapshot(); len(files) != 1 || !files["/"].IsDir || rec.count("CREATE") != wantCreates ||
 						rec.count("PUT") != 0 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != wantSetattrs {
 						t.Fatalf("attempt %d: files=%v requests=%v", attempt, files, rec.snapshot())
 					}
 				}
 				upgraded.Store(true)
-				if scenario == "legacy-owner" || scenario == "layer-without-create-mode" {
+				if scenario == "legacy-owner" || scenario == "layer-without-create-mode" || scenario == "identity-only-main" {
 					useClient(newClient()) // The legacy 200 status is cached.
 				}
 				if err := commit(); err != nil {
 					t.Fatalf("retry after upgrade: %v, requests=%v", err, rec.snapshot())
 				}
-				if fallback {
-					wantSetattrs += 2 // Successful probe, then one inode-bound chmod.
+				wantCreates, wantSetattrs := 1, 0
+				if unconfirmedDenied {
+					wantCreates, wantSetattrs = 3, 2
 				}
 				if n, ok := b.Node("/file"); !ok || n.Mode != 0o600 || string(n.Data) != data ||
-					rec.count("CREATE") != 1 || rec.count("PUT") != 1 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != wantSetattrs {
+					rec.count("CREATE") != wantCreates || rec.count("PUT") != 1 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != wantSetattrs {
 					t.Fatalf("after upgrade: file=%+v requests=%v", n, rec.snapshot())
 				}
 			})

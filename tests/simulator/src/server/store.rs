@@ -728,25 +728,84 @@ impl TenantDb {
         self.put_s3_row(&resolved, data.len() as i64, key, &checksum, expected_revision)
     }
 
-    pub fn create_empty_extent(&self, p: &str, mode: i64) -> Result<(i64, String), StoreError> {
+    pub fn create_empty_file_with_options(
+        &self,
+        p: &str,
+        layout: &str,
+        mode: i64,
+        create_id: Option<&str>,
+    ) -> Result<(i64, String, i64, bool), StoreError> {
+        let target_layout = if layout == "extent" {
+            "extent"
+        } else {
+            "single"
+        };
+        let eff_mode = mode & 0o7777;
+        let keyed_inode = create_id.map(|cid| {
+            let digest = hex::encode(Sha256::digest(
+                format!("drive9:create-id:v1:{cid}").as_bytes(),
+            ));
+            format!("cr_{}", &digest[..32])
+        });
         let conn = self.db.lock().unwrap();
         let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
         Self::ensure_parent_dirs_conn(&tx, p)?;
-        if Self::get_node_conn(&tx, p).is_ok()
-            || Self::get_node_conn(&tx, &format!("{p}/")).is_ok()
-        {
+        if Self::get_node_conn(&tx, &format!("{p}/")).is_ok() {
             return Err(StoreError::PathConflict);
         }
+        match Self::get_node_conn(&tx, p) {
+            Ok(existing) => {
+                if let Some(ref want_inode) = keyed_inode
+                    && existing.kind == "file"
+                    && existing.inode == *want_inode
+                    && existing.wire_layout() == target_layout
+                    && (existing.revision > 1 || (existing.mode & 0o7777) == eff_mode)
+                {
+                    return Ok((
+                        existing.revision,
+                        existing.inode,
+                        existing.mode & 0o7777,
+                        true,
+                    ));
+                }
+                return Err(StoreError::PathConflict);
+            }
+            Err(StoreError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(ref want_inode) = keyed_inode {
+            let exists_elsewhere: i64 = tx
+                .query_row(
+                    "SELECT COUNT(1) FROM file_nodes WHERE inode = ?1",
+                    [want_inode],
+                    |r| r.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            if exists_elsewhere > 0 {
+                return Err(StoreError::PathConflict);
+            }
+        }
         let now = now_ns();
-        let inode = random_inode();
-        tx.execute(
-            "INSERT INTO file_nodes (path, kind, size, revision, data, s3_key, content_layout, mode, mtime_ns, btime_ns, inode)
-             VALUES (?1, 'file', 0, 1, NULL, NULL, 'extent', ?2, ?3, ?3, ?4)",
-            rusqlite::params![p, mode & 0o7777, now, inode],
-        )
-        .map_err(map_sqlite_err)?;
+        let inode = keyed_inode.unwrap_or_else(random_inode);
+        if target_layout == "extent" {
+            tx.execute(
+                "INSERT INTO file_nodes (path, kind, size, revision, data, s3_key, content_layout, mode, mtime_ns, btime_ns, inode)
+                 VALUES (?1, 'file', 0, 1, NULL, NULL, 'extent', ?2, ?3, ?3, ?4)",
+                rusqlite::params![p, eff_mode, now, inode],
+            )
+            .map_err(map_sqlite_err)?;
+        } else {
+            let ctype = super::fs::infer_content_type(p);
+            let checksum = hex::encode(Sha256::digest(b""));
+            tx.execute(
+                "INSERT INTO file_nodes (path, kind, size, revision, data, s3_key, content_layout, mode, mtime_ns, btime_ns, inode, content_type, checksum_sha256)
+                 VALUES (?1, 'file', 0, 1, ?2, NULL, 'single', ?3, ?4, ?4, ?5, ?6, ?7)",
+                rusqlite::params![p, Some(Vec::<u8>::new()), eff_mode, now, inode, ctype, checksum],
+            )
+            .map_err(map_sqlite_err)?;
+        }
         tx.commit().map_err(map_sqlite_err)?;
-        Ok((1, inode))
+        Ok((1, inode, eff_mode, false))
     }
 
     fn put_s3_row(

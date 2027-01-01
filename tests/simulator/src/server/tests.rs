@@ -4126,3 +4126,93 @@ fn v2_meta_commit_write_mtime_ms_and_validation() {
     drop(server2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn create_mode_v1_applies_mode_and_replays_create_id() {
+    let dir = tmpdir("create-mode-v1");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let (st, _, b) = http(&addr, req("GET", "/v1/status", Some(&auth), &[], &[]), &[]);
+    assert_eq!(st, 200);
+    let status: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(status["storage_capabilities"]["create_mode_v1"], true);
+
+    let cid = "create-id-0123456789abcdef";
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "POST",
+            "/v1/fs/priv.txt?create=1&mode=384",
+            Some(&auth),
+            &[("X-Dat9-Create-Id", cid)],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let c1: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(c1["revision"], 1);
+    assert_eq!(c1["mode"], 0o600);
+    assert_eq!(c1["content_layout"], "single");
+    let res_id = c1["resource_id"].as_str().unwrap().to_string();
+
+    // Idempotent replay with matching key, layout, and mode succeeds with same resource_id.
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "POST",
+            "/v1/fs/priv.txt?create=1&mode=384",
+            Some(&auth),
+            &[("X-Dat9-Create-Id", cid)],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let c2: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(c2["resource_id"].as_str(), Some(res_id.as_str()));
+    assert_eq!(c2["mode"], 0o600);
+
+    // Mismatched mode or layout with same key conflicts.
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "POST",
+            "/v1/fs/priv.txt?create=1&mode=420",
+            Some(&auth),
+            &[("X-Dat9-Create-Id", cid)],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 409);
+
+    // Mode 0000 and extent layout work; invalid mode is 400.
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "POST",
+            "/v1/fs/zero.ext?create=1&layout=extent&mode=0",
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let cz: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(cz["mode"], 0);
+    assert_eq!(cz["content_layout"], "extent");
+
+    let (st, _, _) = http(
+        &addr,
+        req("POST", "/v1/fs/bad?create=1&mode=4096", Some(&auth), &[], &[]),
+        &[],
+    );
+    assert_eq!(st, 400);
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}

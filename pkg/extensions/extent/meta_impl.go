@@ -2002,6 +2002,19 @@ func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path strin
 		b.pendingCreateMode[ino] = retry
 		b.mu.Unlock()
 		if err := b.applyCreateMode(ctx, ino, path, retry); err != nil {
+			if created.Mode == nil && client.IsV2MetaAccessDenied(err) && created.Revision == 1 && created.ResourceID != "" {
+				if delErr := b.client().DeleteFileConditionalCtx(context.WithoutCancel(ctx), path, created.Revision, created.ResourceID); delErr == nil || client.IsNotFound(delErr) {
+					b.mu.Lock()
+					delete(b.pendingCreateMode, ino)
+					delete(b.layoutPending, ino)
+					delete(b.layoutPendingID, ino)
+					delete(b.createIDs, ino)
+					delete(b.revs, ino)
+					delete(b.pubSizes, ino)
+					delete(b.revAt, ino)
+					b.mu.Unlock()
+				}
+			}
 			return created, err
 		}
 		created.Mode = &retry.mode
