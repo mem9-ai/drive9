@@ -569,6 +569,9 @@ type bufferingHandle struct {
 	// claimed as superseded by a landing, so a foreign writer's conflict
 	// marker cannot be retired by an image that never contained its bytes.
 	supersededPendingGen uint64
+	// supersededPendingPutGen keeps the composed pending entry's immutable
+	// PutGeneration across UpdateMode/rebase generation bumps.
+	supersededPendingPutGen uint64
 	// supersededPendingSource binds the generation above to its track.
 	supersededPendingSource pendingGenSource
 	// modeImage follows the inode's latest stage, including a sibling's
@@ -8000,14 +8003,18 @@ func (h *bufferingHandle) bindPendingImage(meta *staging.WriteBackMeta, track pe
 	}
 	h.supersededPendingGen = meta.Generation
 	h.supersededPendingSource = track
-	if track == pendingGenCache {
+	switch track {
+	case pendingGenCache:
 		h.cacheLineageGen = meta.CacheLineageGen
 		if h.cacheLineageGen == 0 {
 			h.cacheLineageGen = meta.Generation
 		}
 		h.cacheAncestorGens = mergeCacheAncestorGens(meta.CacheAncestorGens, meta.Generation)
-	} else if track == pendingGenQueue && meta.LineageTrusted() && meta.SnapshotID != "" && h.contentSnapshotID == "" {
-		h.contentSnapshotID = meta.SnapshotID
+	case pendingGenQueue:
+		h.supersededPendingPutGen = meta.PutGen()
+		if meta.LineageTrusted() && meta.SnapshotID != "" && h.contentSnapshotID == "" {
+			h.contentSnapshotID = meta.SnapshotID
+		}
 	}
 }
 
@@ -10471,10 +10478,11 @@ func (w *Writeback) objLandedMutSeq(objGen uint64) uint64 {
 }
 
 type stagedModeSnapshot struct {
-	mode     uint32
-	hasMode  bool
-	fromMeta bool   // Put inherited a mode from the previous image
-	seq      uint64 // pending chmod sequence or cutoff before reading metadata
+	mode          uint32
+	hasMode       bool
+	fromMeta      bool   // Put inherited a mode from the previous image
+	modeSatisfied bool   // Previous rebased image already applied its creation mode
+	seq           uint64 // pending chmod sequence or cutoff before reading metadata
 }
 
 func (h *bufferingHandle) stageModeLocked() stagedModeSnapshot {
@@ -10503,7 +10511,8 @@ func (h *bufferingHandle) stageModeLocked() stagedModeSnapshot {
 		if h.hasPendingMode {
 			h.clearPendingModeLocked()
 		}
-		return stagedModeSnapshot{seq: seq}
+		satisfied := meta != nil && meta.ImageGen() == prev.gen && !meta.HasMode && meta.ReservedOverwriteResource() != ""
+		return stagedModeSnapshot{modeSatisfied: satisfied, seq: seq}
 	}
 	if h.hasPendingMode {
 		// A sibling may have superseded our applied mode. Keep retries in sync.
@@ -12707,6 +12716,10 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		if h.supersededPendingSource == pendingGenCache {
 			cacheAncestors = mergeCacheAncestorGens(cacheAncestors, h.supersededPendingGen)
 		}
+		var sourcePendingPutGen uint64
+		if h.supersededPendingSource == pendingGenQueue {
+			sourcePendingPutGen = cmp.Or(h.supersededPendingPutGen, h.supersededPendingGen)
+		}
 		// A zero-based image (fresh create, or O_TRUNC discarding the base)
 		// holds only zeros beyond its written parts — its spill stays sparse.
 		zeroBase := isNew || h.trunc
@@ -12715,8 +12728,12 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		// POSIX create mode published. The extent session does not take a mode
 		// field, so without this the promoted inode lands mode 000 and even
 		// root cannot reopen it (the file becomes invisible to fio/verify).
-		if isNew && !snap.hasMode {
+		// Skip synthesizing 0644 when a rebased create already satisfied its
+		// initial mode on the remote inode.
+		defaultModeOnly := false
+		if isNew && !snap.hasMode && !snap.modeSatisfied {
 			snap.mode, snap.hasMode = 0o644, true
+			defaultModeOnly = true
 		}
 		// Lineage (v1 ensureStagedSnapshotLineageLocked): a fresh snapshot ID
 		// per staging, parented on this handle's current content snapshot.
@@ -12791,6 +12808,7 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 			Path: stagePath, Size: size, Kind: kind, ShadowSpill: spill,
 			BaseRev: baseRev, BaseResourceID: resourceID, Mode: snap.mode, HasMode: snap.hasMode,
 			SnapshotID: snapshotID, ParentSnapshotID: parentSnapshotID,
+			SourcePutGen: sourcePendingPutGen, DefaultModeOnly: defaultModeOnly,
 		}
 		if kind == staging.PendingNew && baseRev == 0 && cacheMeta != nil &&
 			(cacheLineage != 0 && cacheMeta.CacheLineageGen == cacheLineage ||
@@ -12815,7 +12833,7 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 				pendingMeta.BaseResourceID = resourceID
 				if cacheMeta.CreatedMode != nil {
 					pendingMeta.CreatedMode = new(*cacheMeta.CreatedMode)
-					if pendingMeta.HasMode && pendingMeta.Mode&posixPermissionModeMask == *cacheMeta.CreatedMode&posixPermissionModeMask {
+					if defaultModeOnly || (pendingMeta.HasMode && pendingMeta.Mode&posixPermissionModeMask == *cacheMeta.CreatedMode&posixPermissionModeMask) {
 						pendingMeta.Mode = 0
 						pendingMeta.HasMode = false
 					}
@@ -12915,6 +12933,7 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		// it — never a foreign writer's generation, which the handle's buffer
 		// was never composed over).
 		h.supersededPendingGen = pendingGen
+		h.supersededPendingPutGen = pendingGen
 		h.supersededPendingSource = pendingGenQueue
 		h.cacheLineageGen = 0
 		// v1 publishStagedSnapshotLineageLocked: the staged snapshot becomes

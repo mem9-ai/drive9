@@ -230,8 +230,15 @@ type WriteBackMeta struct {
 	// Open descriptors do not survive restart, so the image's original
 	// generation only needs to follow in-memory renames.
 	originalPutGen uint64
-	// Process-local root snapshot ID for pending-index create inheritance.
+	// Process-local create-lineage metadata (never serialized).
+	// SourcePutGen names the pending-index PutGen a live snapshot composed over
+	// so writable reopens of recovered entries still inherit create checkpoints.
+	SourcePutGen uint64 `json:"-"`
+	// DefaultModeOnly marks a synthesized 0644 create mode so inheriting an
+	// already-rebased overwrite retires it instead of issuing a chmod.
+	DefaultModeOnly bool `json:"-"`
 	createLineageID string
+	inheritedPutGen uint64
 }
 
 // Recovered reports whether this payload came from disk or WAL replay.
@@ -400,6 +407,7 @@ func (m *WriteBackMeta) inheritFromPrevious(prev *WriteBackMeta) {
 		m.CreatedSentSize = prev.CreatedSentSize
 		m.CreatedSentSHA256 = prev.CreatedSentSHA256
 		m.createLineageID = cmp.Or(prev.createLineageID, prev.SnapshotID)
+		m.inheritedPutGen = cmp.Or(prev.inheritedPutGen, prev.PutGen())
 		return
 	}
 	if prev.Kind == PendingOverwrite && prev.BaseRev > 0 && prev.BaseResourceID != "" {
@@ -408,26 +416,42 @@ func (m *WriteBackMeta) inheritFromPrevious(prev *WriteBackMeta) {
 		m.BaseResourceID = prev.BaseResourceID
 		if prev.CreatedMode != nil {
 			m.CreatedMode = new(*prev.CreatedMode)
-			if m.HasMode && m.Mode&posixPermissionModeMask == *prev.CreatedMode&posixPermissionModeMask {
+			if m.DefaultModeOnly || (m.HasMode && m.Mode&posixPermissionModeMask == *prev.CreatedMode&posixPermissionModeMask) {
 				m.Mode = 0
 				m.HasMode = false
 			}
 		}
 		m.createLineageID = cmp.Or(prev.createLineageID, prev.SnapshotID)
+		m.inheritedPutGen = cmp.Or(prev.inheritedPutGen, prev.PutGen())
 	}
 }
 
 func (m *WriteBackMeta) succeedsPending(prev *WriteBackMeta) bool {
-	if m == nil || prev == nil || !m.lineageTrusted || !prev.lineageTrusted || prev.SnapshotID == "" {
+	if m == nil || prev == nil || !m.lineageTrusted {
 		return false
 	}
-	if m.ParentSnapshotID == prev.SnapshotID || slices.Contains(m.liveAncestors, prev.SnapshotID) {
-		return true
+	if prev.lineageTrusted && prev.SnapshotID != "" {
+		if m.ParentSnapshotID == prev.SnapshotID || slices.Contains(m.liveAncestors, prev.SnapshotID) {
+			return true
+		}
+		if m.ParentSnapshotID != "" && prev.createLineageID != "" && m.ParentSnapshotID == prev.createLineageID {
+			return true
+		}
+		if m.ParentSnapshotID != "" && m.ParentSnapshotID == prev.ParentSnapshotID {
+			return true
+		}
 	}
-	if m.ParentSnapshotID != "" && prev.createLineageID != "" && m.ParentSnapshotID == prev.createLineageID {
-		return true
+	// A writable reopen composing over a recovered pending entry lacks a
+	// process-local SnapshotID on prev; match its captured PutGeneration.
+	if m.SourcePutGen != 0 {
+		if m.SourcePutGen == prev.PutGen() || m.SourcePutGen == prev.Generation {
+			return true
+		}
+		if prev.inheritedPutGen != 0 && m.SourcePutGen == prev.inheritedPutGen {
+			return true
+		}
 	}
-	return m.ParentSnapshotID != "" && m.ParentSnapshotID == prev.ParentSnapshotID
+	return false
 }
 
 // LineageTrusted reports whether the meta's snapshot lineage is

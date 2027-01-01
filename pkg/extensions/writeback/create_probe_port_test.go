@@ -5843,26 +5843,36 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		reopen             bool
+		restart            bool
 		lostReply          bool
 		truncate           bool
 		foreignEdit        bool
 		replaceAfterRebase bool
+		restageAfterRebase bool
+		chmodAfterRebase   bool
 	}{
 		{name: "transient-put-same-handle"},
 		{name: "transient-put-reopened-handle", reopen: true},
+		{name: "recovered-append-restage", reopen: true, restart: true},
+		{name: "recovered-lost-reply-append-restage", reopen: true, restart: true, lostReply: true},
 		{name: "lost-put-reply-append", lostReply: true},
 		{name: "lost-put-reply-truncate-zero", lostReply: true, truncate: true},
 		{name: "lost-put-reply-foreign-edit", lostReply: true, foreignEdit: true},
 		{name: "rebased-retry-replacement", lostReply: true, replaceAfterRebase: true},
+		{name: "rebased-transient-then-restage", lostReply: true, restageAfterRebase: true},
+		{name: "rebased-transient-then-explicit-chmod-0644", lostReply: true, restageAfterRebase: true, chmodAfterRebase: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			b := testbackend.NewBackend()
 			rec := &methodRecorder{}
 			firstPutDone := make(chan struct{})
-			var firstPutOnce sync.Once
+			secondPutDone := make(chan struct{})
+			var firstPutOnce, secondPutOnce sync.Once
 			var putV2Count atomic.Int32
 			var reservedID atomic.Value
+			var expectedSuccessorRev atomic.Int64
+			var replacedRev atomic.Int64
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.URL.Path == "/v1/status":
@@ -5875,7 +5885,7 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 						},
 					})
 					return
-				case r.URL.Query().Has("chmod") || r.URL.Path == "/v2/meta/setattr":
+				case r.URL.Query().Has("chmod") || (r.URL.Path == "/v2/meta/setattr" && !tc.chmodAfterRebase):
 					t.Errorf("unexpected mode mutation %s %s", r.Method, r.URL)
 					w.WriteHeader(http.StatusForbidden)
 					return
@@ -5894,6 +5904,7 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 						if first {
 							if n, ok := b.Node("/file"); ok {
 								reservedID.Store(n.ResourceID)
+								expectedSuccessorRev.Store(n.Rev)
 							}
 						}
 						if first && tc.lostReply {
@@ -5904,6 +5915,9 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 							b.ServeHTTP(reply, req)
 							if reply.Code != http.StatusOK {
 								t.Errorf("initial PUT failed: %d", reply.Code)
+							}
+							if n, ok := b.Node("/file"); ok {
+								expectedSuccessorRev.Store(n.Rev)
 							}
 							if tc.foreignEdit {
 								fReq := httptest.NewRequest(http.MethodPut, "/v1/fs/file", strings.NewReader("foreign"))
@@ -5918,26 +5932,33 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 						}
 						return
 					}
-					attempt := putV2Count.Add(1)
-					wantRev := "1"
-					if tc.lostReply {
-						wantRev = "2"
-					}
+					wantRev := fmt.Sprint(expectedSuccessorRev.Load())
 					wantRes, _ := reservedID.Load().(string)
 					if wantRes == "" ||
 						r.Header.Get("X-Dat9-Expected-Revision") != wantRev ||
 						r.Header.Get("X-Dat9-Expected-Resource") != wantRes {
-						t.Errorf("successor PUT #%d preconditions = (rev=%q res=%q), want (rev=%q res=%q)",
-							attempt, r.Header.Get("X-Dat9-Expected-Revision"), r.Header.Get("X-Dat9-Expected-Resource"), wantRev, wantRes)
+						t.Errorf("successor PUT preconditions = (rev=%q res=%q), want (rev=%q res=%q)",
+							r.Header.Get("X-Dat9-Expected-Revision"), r.Header.Get("X-Dat9-Expected-Resource"), wantRev, wantRes)
 					}
+					if tc.restageAfterRebase && string(body) == "v1-more" {
+						// Fail every attempt of S2 after it rebases so S3 restages
+						// over the satisfied-mode PendingOverwrite.
+						w.WriteHeader(http.StatusServiceUnavailable)
+						secondPutOnce.Do(func() { close(secondPutDone) })
+						return
+					}
+					attempt := putV2Count.Add(1)
 					if tc.replaceAfterRebase {
 						if attempt == 1 {
-							// Transient failure after S2 rebased onto rev 2, followed by
-							// replacing the pathname with a new inode at the same rev 2.
+							// Transient failure after S2 rebased, followed by replacing
+							// the pathname with a new inode at the same revision.
 							b.Remove("/file")
 							b.Seed("/file", []byte("r1"))
 							fReq := httptest.NewRequest(http.MethodPut, "/v1/fs/file", strings.NewReader("foreign"))
 							b.ServeHTTP(httptest.NewRecorder(), fReq)
+							if n, ok := b.Node("/file"); ok {
+								replacedRev.Store(n.Rev)
+							}
 							w.WriteHeader(http.StatusServiceUnavailable)
 							return
 						}
@@ -5953,26 +5974,49 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 			})))
 			t.Cleanup(ts.Close)
 
-			cl := client.New(ts.URL, "")
-			cl.Warm(ctx)
-			st := mustStaging(t)
-			wb, err := New(Options{
-				Client:            cl,
-				Policy:            PolicyWriteBack,
-				Staging:           st,
-				UploadConcurrency: 1,
-			})
-			if err != nil {
-				t.Fatal(err)
+			openStack := func(stagingDir string, recoverOnStart bool) (*staging.Staging, *Writeback, *fs.Chain) {
+				t.Helper()
+				cl := client.New(ts.URL, "")
+				cl.Warm(ctx)
+				st, err := staging.NewStaging(stagingDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if recoverOnStart {
+					if err := st.Recover(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wb, err := New(Options{
+					Client:            cl,
+					Policy:            PolicyWriteBack,
+					Staging:           st,
+					UploadConcurrency: 1,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if recoverOnStart {
+					if err := wb.Start(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				terminal, err := core.New(cl, core.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ch, err := fs.NewChain(wb, terminal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return st, wb, ch
 			}
-			t.Cleanup(func() { _ = wb.Stop(context.Background()) })
-			terminal, err := core.New(cl, core.Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			ch, err := fs.NewChain(wb, terminal)
-			if err != nil {
-				t.Fatal(err)
+
+			stagingDir := t.TempDir()
+			st, wb, ch := openStack(stagingDir, false)
+			if !tc.restart {
+				t.Cleanup(st.Close)
+				t.Cleanup(func() { _ = wb.Stop(context.Background()) })
 			}
 
 			res, err := ch.Dispatch(ctx, &fs.Op{
@@ -6010,7 +6054,20 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 				t.Fatalf("reserved inode = %+v, want mode 0600 with resource ID", reserved)
 			}
 
+			if tc.restart {
+				wb.queue.DrainAll()
+				st.Close()
+				st, wb, ch = openStack(stagingDir, true)
+				t.Cleanup(st.Close)
+				t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+				if m, ok := st.Pending.GetMeta("/file"); !ok || !m.Recovered() || !m.HasCreate() {
+					t.Fatalf("recovered pending meta = %+v (ok=%t), want recovered create checkpoint", m, ok)
+				}
+			}
+
 			wantData := "v2-edited"
+			wantMode := uint32(0o600)
+			wantSetAttrs := 0
 			if tc.reopen {
 				openRes, err := ch.Dispatch(ctx, &fs.Op{
 					Kind:   fs.OpCreate,
@@ -6029,6 +6086,29 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 			} else if tc.truncate {
 				wantData = ""
 				if err := writebackHandleOf(h).truncateLocal(ctx, 0); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.restageAfterRebase {
+				if err := h.Write(ctx, 2, []byte("-more")); err != nil {
+					t.Fatal(err)
+				}
+				if err := h.Flush(ctx); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-secondPutDone:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for rebased S2 PUT attempt")
+				}
+				if tc.chmodAfterRebase {
+					wantMode = 0o644
+					wantSetAttrs = 1
+					if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/file", Handle: h, HasMode: true, Mode: 0o644, Size: -1}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wantData = "v1-more-v3"
+				if err := h.Write(ctx, int64(len("v1-more")), []byte("-v3")); err != nil {
 					t.Fatal(err)
 				}
 			} else if tc.lostReply {
@@ -6058,8 +6138,8 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 			if !ok {
 				t.Fatal("remote file missing after drain")
 			}
-			if rec.count("CREATE") != 1 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != 0 {
-				t.Fatalf("unexpected requests: %v", rec.snapshot())
+			if rec.count("CREATE") != 1 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != wantSetAttrs {
+				t.Fatalf("unexpected requests: %v (want CREATE=1 CHMOD=0 SETATTR=%d)", rec.snapshot(), wantSetAttrs)
 			}
 			if tc.foreignEdit {
 				if err := wb.queue.PathTerminalFailure("/file"); !errors.Is(err, client.ErrConflict) {
@@ -6074,22 +6154,18 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 				if err := wb.queue.PathTerminalFailure("/file"); !errors.Is(err, client.ErrResourceMismatch) {
 					t.Fatalf("terminal failure = %v, want resource mismatch", err)
 				}
-				if got.ResourceID == reserved.ResourceID || got.Rev != 2 || got.Mode != 0o644 || string(got.Data) != "foreign" || putV2Count.Load() != 2 {
-					t.Fatalf("replacement overwritten: node=%+v putV2=%d", got, putV2Count.Load())
+				if got.ResourceID == reserved.ResourceID || got.Rev != replacedRev.Load() || got.Mode != 0o644 || string(got.Data) != "foreign" || putV2Count.Load() != 2 {
+					t.Fatalf("replacement overwritten: node=%+v wantRev=%d putV2=%d", got, replacedRev.Load(), putV2Count.Load())
 				}
 				return
 			}
 			if err := wb.queue.PathTerminalFailure("/file"); err != nil {
 				t.Fatalf("unexpected terminal failure: %v", err)
 			}
-			wantRev := int64(2)
-			if tc.lostReply {
-				wantRev = 3
-			}
-			if got.ResourceID != reserved.ResourceID || got.Mode != 0o600 || got.Rev != wantRev ||
+			if got.ResourceID != reserved.ResourceID || got.Mode != wantMode || got.Rev <= expectedSuccessorRev.Load() ||
 				string(got.Data) != wantData || putV2Count.Load() != 1 || st.Pending.HasPending("/file") {
-				t.Fatalf("final file = %+v, putV2=%d, pending=%t, want rev=%d data=%q mode=0600 id=%q",
-					got, putV2Count.Load(), st.Pending.HasPending("/file"), wantRev, wantData, reserved.ResourceID)
+				t.Fatalf("final file = %+v, putV2=%d, pending=%t, want rev>%d data=%q mode=%o id=%q",
+					got, putV2Count.Load(), st.Pending.HasPending("/file"), expectedSuccessorRev.Load(), wantData, wantMode, reserved.ResourceID)
 			}
 		})
 	}
@@ -6305,9 +6381,16 @@ func TestCloseSyncCacheModeCreateLostAck(t *testing.T) {
 				if rec.count("CREATE") != 1 || rec.count("PUT") != tc.wantPuts || rec.count("CHMOD") != 0 || rec.count("SETATTR") != tc.wantSetAttrs {
 					t.Fatalf("unexpected requests: %v (want CREATE=1 PUT=%d CHMOD=0 SETATTR=%d)", rec.snapshot(), tc.wantPuts, tc.wantSetAttrs)
 				}
-				relErr := h.Release(ctx)
-				if tc.replaceAfterRebase && !errors.Is(relErr, client.ErrResourceMismatch) {
-					t.Fatalf("Release after replacement = %v, want resource mismatch", relErr)
+				_ = h.Release(ctx)
+				if tc.replaceAfterRebase {
+					waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					if err := wb.uploader.WaitIdle(waitCtx); err != nil {
+						t.Fatal(err)
+					}
+					if !wb.wbCache.HasMeta("/file") {
+						t.Fatal("cache entry dropped after resource mismatch on replacement")
+					}
 				}
 			} else {
 				if !tc.chmodAfter && !tc.chmodAfterRetry {

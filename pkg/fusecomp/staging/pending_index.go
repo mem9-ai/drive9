@@ -1863,7 +1863,7 @@ func (idx *PendingIndex) putInternal(meta WriteBackMeta) (uint64, error) {
 		}
 	}
 	idx.mu.RUnlock()
-	if meta.HasCreate() && meta.createLineageID == "" && meta.lineageTrusted {
+	if (meta.HasCreate() || meta.ReservedOverwriteResource() != "") && meta.createLineageID == "" && meta.lineageTrusted {
 		meta.createLineageID = meta.SnapshotID
 	}
 	meta.Mtime = time.Now()
