@@ -864,7 +864,7 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	created := meta.CreatedFile()
 	uploadStart := time.Now()
 	committedRev, err := u.uploadData(ctx, meta, data, expectedRevision, &created)
-	if meta.Kind == staging.PendingOverwrite && meta.BaseRev > expectedRevision {
+	if meta.Kind == staging.PendingOverwrite && meta.BaseRev > 0 && meta.BaseRev > expectedRevision {
 		expectedRevision = meta.BaseRev
 	}
 	if errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) && !meta.HasCreate() && meta.ReservedOverwriteResource() == "" {
@@ -1534,7 +1534,7 @@ func (u *WriteBackUploader) uploadAttempt(localPath string, retry *uploadRetry) 
 		return committed, err
 	}
 	committedRev, err := put(expectedRevision)
-	if meta.Kind == staging.PendingOverwrite && meta.BaseRev > expectedRevision {
+	if meta.Kind == staging.PendingOverwrite && meta.BaseRev > 0 && meta.BaseRev > expectedRevision {
 		expectedRevision = meta.BaseRev
 	}
 	if errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) && !meta.HasCreate() && meta.ReservedOverwriteResource() == "" && !u.isSelfFenced() {

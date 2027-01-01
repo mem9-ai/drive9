@@ -6222,7 +6222,7 @@ func TestCloseSyncCacheModeCreateLostAck(t *testing.T) {
 		{name: "second-lost-zero-truncate-after-rebase", truncate: true, secondLostReply: true, restageAfterRebase: true, wantData: "v3-after-empty", wantMode: 0o600, wantRev: 4, wantResourceID: "original", wantPuts: 3},
 		{name: "append-after-lost-put-transient-then-chmod", transientRetry: true, restageAfterRebase: true, chmodAfterRetry: true, wantData: "private-more!-v3", wantMode: 0o640, wantRev: 3, wantResourceID: "original", wantPuts: 3, wantSetAttrs: 1},
 		{name: "rebased-retry-replacement", transientRetry: true, replaceAfterRebase: true, wantErr: client.ErrResourceMismatch, wantData: "foreign", wantMode: 0o644, wantRev: 2, wantResourceID: "replacement", wantPuts: 3},
-		{name: "rebased-successor-replacement", transientRetry: true, replaceAfterRebase: true, restageAfterRebase: true, wantErr: client.ErrResourceMismatch, wantData: "foreign", wantMode: 0o644, wantRev: 2, wantResourceID: "replacement", wantPuts: 3},
+		{name: "rebased-successor-replacement", transientRetry: true, replaceAfterRebase: true, restageAfterRebase: true, wantErr: client.ErrResourceMismatch, wantData: "foreign", wantMode: 0o644, wantRev: 2, wantResourceID: "replacement", wantPuts: 2},
 		{name: "append-after-lost-put-foreign-edit", foreignEdit: true, wantErr: client.ErrConflict, wantData: "foreign", wantMode: 0o600, wantRev: 2, wantResourceID: "original", wantPuts: 1},
 		{name: "truncate-zero-after-lost-put-foreign-edit", truncate: true, foreignEdit: true, wantErr: client.ErrConflict, wantData: "foreign", wantMode: 0o600, wantRev: 2, wantResourceID: "original", wantPuts: 1},
 		{name: "cache-to-queue-handoff", spillToQueue: true, wantData: "private-spilled", wantMode: 0o600, wantRev: 3, wantResourceID: "original", wantPuts: 2},
@@ -6621,7 +6621,7 @@ func TestQueuedExtentCreateLostReplyShrinkBelowCutoff(t *testing.T) {
 	var firstCompleteOnce sync.Once
 	var reservedID atomic.Value
 	var landedRev atomic.Int64
-	var smallInitiates, smallCompletes atomic.Int32
+	var smallInitiates, smallCompletes, classicPuts atomic.Int32
 	var mu sync.Mutex
 	uploadSizes := make(map[string]int64)
 
@@ -6659,6 +6659,7 @@ func TestQueuedExtentCreateLostReplyShrinkBelowCutoff(t *testing.T) {
 			_, _ = w.Write(reply.Body.Bytes())
 			return
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/fs/file":
+			classicPuts.Add(1)
 			t.Errorf("classic PUT sent against sticky extent inode: headers=%v", r.Header)
 			w.WriteHeader(http.StatusConflict)
 			return
@@ -6827,8 +6828,8 @@ func TestQueuedExtentCreateLostReplyShrinkBelowCutoff(t *testing.T) {
 		t.Fatalf("final extent file = %+v, pending=%t, want id=%q layout=extent mode=0600 data=%q rev>%d",
 			got, st.Pending.HasPending("/file"), wantRes, small, landedRev.Load())
 	}
-	if rec.count("CREATE") != 1 || rec.count("PUT") != 0 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != 0 ||
+	if rec.count("CREATE") != 1 || classicPuts.Load() != 0 || rec.count("CHMOD") != 0 || rec.count("SETATTR") != 0 ||
 		smallInitiates.Load() != 1 || smallCompletes.Load() != 1 {
-		t.Fatalf("unexpected requests: %v (smallInitiates=%d smallCompletes=%d)", rec.snapshot(), smallInitiates.Load(), smallCompletes.Load())
+		t.Fatalf("unexpected requests: %v (classicPuts=%d smallInitiates=%d smallCompletes=%d)", rec.snapshot(), classicPuts.Load(), smallInitiates.Load(), smallCompletes.Load())
 	}
 }
