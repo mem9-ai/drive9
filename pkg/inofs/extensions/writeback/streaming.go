@@ -351,6 +351,7 @@ func (w *FS) streamFlushBatch(
 			buf.inFlightHasPendingSize = true
 			buf.inFlightPendingSize = floor
 		}
+		startMutGen := w.openAttrGenLocked()
 		w.mu.Unlock()
 
 		w.inFlightOps.Add(1)
@@ -364,6 +365,7 @@ func (w *FS) streamFlushBatch(
 				}
 			}
 			w.mu.Lock()
+			w.invalidateOpenAttrLocked(realIno)
 			if w.inodes[realIno] == buf {
 				buf.restoreInFlightTruncateLocked(false)
 			}
@@ -390,7 +392,9 @@ func (w *FS) streamFlushBatch(
 			needTruncRefresh bool
 			truncSyncNow     bool
 		)
-		updateBufCommittedAttrLocked(buf, tAttr)
+		w.updateBufCommittedAttrLocked(buf, tAttr)
+		w.invalidateOpenAttrLocked(realIno)
+		w.setOpenAttrIfFreshLocked(realIno, tAttr, startMutGen)
 		if tAttr.Revision > 0 {
 			buf.stageOpID = newStageOpID()
 			if buf.stagedOnDisk {
@@ -429,6 +433,9 @@ func (w *FS) streamFlushBatch(
 			w.syncBufAccountingLocked(buf)
 			if w.inodes[realIno] == buf {
 				delete(w.inodes, realIno)
+				if w.openCounts[realIno] == 0 {
+					w.invalidateOpenAttrLocked(realIno)
+				}
 				w.syncInoPinLocked(realIno)
 			}
 			w.recordInodeFlushCommitLocked(realIno)
@@ -489,6 +496,7 @@ func (w *FS) streamFlushBatch(
 	w.syncBufAccountingLocked(buf)
 	needPreRefresh := w.stage != nil
 	stagedSynced := buf.stagedSynced
+	startMutGen := w.openAttrGenLocked()
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -558,11 +566,12 @@ func (w *FS) streamFlushBatch(
 			errSyncNow     bool
 		)
 		w.mu.Lock()
+		w.invalidateOpenAttrLocked(realIno)
 		buf.clearInFlightMetaLocked()
 		buf.intervals.restoreUnder(&buf.inFlight)
 		buf.intervalGen++
 		if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr)
+			w.updateBufCommittedAttrLocked(buf, committedAttr)
 		}
 		w.recordInodeFlushCommitLocked(realIno)
 		if committedAttr.Revision > 0 {
@@ -618,7 +627,7 @@ func (w *FS) streamFlushBatch(
 		}
 	} else {
 		if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr)
+			w.updateBufCommittedAttrLocked(buf, committedAttr)
 		}
 		buf.stageOpID = newStageOpID()
 		if buf.stagedOnDisk {
@@ -629,6 +638,8 @@ func (w *FS) streamFlushBatch(
 		w.syncBufAccountingLocked(buf)
 		keepStreaming = buf.streamReady && w.inodes[realIno] == buf
 	}
+	w.invalidateOpenAttrLocked(realIno)
+	w.setOpenAttrIfFreshLocked(realIno, committedAttr, startMutGen)
 	w.finishFlushLocked(releaseRefs)
 	if stageToRemove != "" && w.stage != nil {
 		w.stage.RemoveFile(stageToRemove)

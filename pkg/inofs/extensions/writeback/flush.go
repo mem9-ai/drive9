@@ -580,6 +580,12 @@ func (w *FS) commitTempBatch(
 		batchCtx = inofs.WithLookupPin(ctx, batchReceipt)
 		defer batchReceipt.ReleaseAll(w.pinner)
 	}
+	var startMutGen uint64
+	if w.openAttrCacheEnabled() {
+		w.mu.Lock()
+		startMutGen = w.openAttrMutGen
+		w.mu.Unlock()
+	}
 	results, rpcErr := inofs.ForwardBatchCreate(batchCtx, w.Inner, items)
 	w.batchesFlushed.Add(1)
 
@@ -673,7 +679,7 @@ func (w *FS) commitTempBatch(
 			delete(w.inodes, tn.tempIno)
 			if buf.hasPendingFlush() {
 				w.inodes[realIno] = buf
-				updateBufCommittedAttrLocked(buf, attr)
+				w.updateBufCommittedAttrLocked(buf, attr)
 				if prep.tookInline || buf.stageOpID == "" {
 					buf.stageOpID = newStageOpID()
 				}
@@ -704,6 +710,8 @@ func (w *FS) commitTempBatch(
 		}
 		w.flushDoneSeq++
 		w.recordInodeFlushCommitLocked(realIno)
+		w.invalidateOpenAttrLocked(realIno)
+		w.setOpenAttrIfFreshLocked(realIno, attr, startMutGen)
 		if batchReceipt != nil && batchReceipt.Take(realIno) {
 			needPin := w.needPinLocked(realIno)
 			if needPin && !w.pinnedInos[realIno] {
@@ -949,6 +957,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 	buf.inFlightTruncateFloor = truncateFloor
 	buf.inFlightHasPendingSize = hasPendingSize
 	buf.inFlightPendingSize = pendingSize
+	startMutGen := w.openAttrGenLocked()
 	w.mu.Unlock()
 
 	refsReleased := false
@@ -1083,6 +1092,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 			w.spill.recordFlushError(err, !isTransientCommitErr(err))
 		}
 		w.mu.Lock()
+		w.invalidateOpenAttrLocked(realIno)
 		hadNewMutations := buf.dirtyGen != snapDirtyGen
 		if remoteDataCommitted {
 			// Data and truncate/size already committed remotely; only trailing
@@ -1104,7 +1114,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 		buf.intervalGen++
 		if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr)
+			w.updateBufCommittedAttrLocked(buf, committedAttr)
 		}
 		if committedAttr.Revision > 0 {
 			buf.stageOpID = newStageOpID()
@@ -1163,7 +1173,7 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 	} else {
 		if hasCommittedAttr {
-			updateBufCommittedAttrLocked(buf, committedAttr)
+			w.updateBufCommittedAttrLocked(buf, committedAttr)
 		}
 		buf.stageOpID = newStageOpID()
 		if buf.stagedOnDisk {
@@ -1171,6 +1181,8 @@ func (w *FS) flushLockedBuf(ctx context.Context, realIno uint64, buf *inodeBuf) 
 		}
 		w.syncBufAccountingLocked(buf)
 	}
+	w.invalidateOpenAttrLocked(realIno)
+	w.setOpenAttrIfFreshLocked(realIno, committedAttr, startMutGen)
 	w.finishFlushLocked(releaseRefs)
 	if stageToRemove != "" && w.stage != nil {
 		w.stage.RemoveFile(stageToRemove)
@@ -1356,6 +1368,7 @@ func (w *FS) Stop(ctx context.Context) error {
 	clear(w.unlinkedInos)
 	clear(w.stagedTempRealInos)
 	clear(w.externalPins)
+	w.invalidateOpenAttrLocked(0)
 	for ino := range w.pinnedInos {
 		delete(w.pinnedInos, ino)
 		if w.pinner != nil {

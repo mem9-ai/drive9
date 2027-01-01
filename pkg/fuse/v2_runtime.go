@@ -588,6 +588,7 @@ func buildV2MainRuntime(
 		ReadOnly:           cfg.ReadOnly,
 		Exclusive:          cfg.Exclusive,
 		DefaultPermissions: defaultPermissions,
+		EnableDirectIOMmap: true,
 		AttrTTL:            attrTTL,
 		EntryTTL:           entryTTL,
 		NegEntryTTL:        negEntryTTL,

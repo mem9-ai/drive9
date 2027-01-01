@@ -198,6 +198,7 @@ func (w *FS) discardBufLocked(realIno uint64, buf *inodeBuf) string {
 		delete(w.inodes, realIno)
 		w.syncInoPinLocked(realIno)
 	}
+	w.invalidateOpenAttrLocked(realIno)
 	w.recordInodeFlushCommitLocked(realIno)
 	return stageFile
 }
@@ -627,6 +628,8 @@ func (w *FS) executePendingUnlink(ctx context.Context, u *pendingUnlink, waitTim
 
 	w.inFlightOps.Add(1)
 	w.cfg.Perf.RecordCommitEnqueue()
+	w.beginOpenAttrMut(0)
+	defer w.endOpenAttrMut(0)
 	err := w.Inner.Unlink(ctx, u.parentIno, u.name)
 	w.inFlightOps.Add(-1)
 	if errors.Is(err, inofs.ErrNotFound) {

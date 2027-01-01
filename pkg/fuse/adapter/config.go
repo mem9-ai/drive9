@@ -27,6 +27,7 @@ type Config struct {
 	ReadOnly           bool
 	Exclusive          bool
 	DefaultPermissions bool
+	EnableDirectIOMmap bool
 	AttrTTL            time.Duration
 	EntryTTL           time.Duration
 	NegEntryTTL        time.Duration

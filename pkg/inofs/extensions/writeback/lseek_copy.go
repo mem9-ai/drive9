@@ -239,6 +239,8 @@ func (w *FS) CopyFileRange(
 	w.mu.Unlock()
 
 	if srcClean && dstClean {
+		w.beginOpenAttrMut(resDst)
+		defer w.endOpenAttrMut(resDst)
 		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
 		if n > 0 || err != nil {
 			w.mu.Lock()
@@ -261,6 +263,8 @@ func (w *FS) CopyFileRange(
 		resSrc = w.resolveInoLocked(srcIno)
 		resDst = w.resolveInoLocked(dstIno)
 		w.mu.Unlock()
+		w.beginOpenAttrMut(resDst)
+		defer w.endOpenAttrMut(resDst)
 		n, err := inofs.ForwardCopyFileRange(ctx, w.Inner, resSrc, srcOff, resDst, dstOff, length)
 		if n > 0 || err != nil {
 			w.mu.Lock()
