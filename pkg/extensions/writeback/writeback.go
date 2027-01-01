@@ -8006,6 +8006,8 @@ func (h *bufferingHandle) bindPendingImage(meta *staging.WriteBackMeta, track pe
 			h.cacheLineageGen = meta.Generation
 		}
 		h.cacheAncestorGens = mergeCacheAncestorGens(meta.CacheAncestorGens, meta.Generation)
+	} else if track == pendingGenQueue && meta.LineageTrusted() && meta.SnapshotID != "" && h.contentSnapshotID == "" {
+		h.contentSnapshotID = meta.SnapshotID
 	}
 }
 
@@ -12659,9 +12661,11 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 			}
 		}
 		var cachePutGen uint64
+		var cacheMeta *staging.WriteBackMeta
 		if w.wbCache != nil {
 			if meta, ok := w.wbCache.GetMeta(stagePath); ok && meta != nil {
 				cachePutGen = meta.PutGen()
+				cacheMeta = meta
 			}
 		}
 		h.mu.Lock()
@@ -12698,6 +12702,11 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		}
 		isNew, baseRev := h.isNew, h.baseRev
 		resourceID := h.resourceID
+		cacheLineage := h.cacheLineageGen
+		cacheAncestors := append([]uint64(nil), h.cacheAncestorGens...)
+		if h.supersededPendingSource == pendingGenCache {
+			cacheAncestors = mergeCacheAncestorGens(cacheAncestors, h.supersededPendingGen)
+		}
 		// A zero-based image (fresh create, or O_TRUNC discarding the base)
 		// holds only zeros beyond its written parts — its spill stays sparse.
 		zeroBase := isNew || h.trunc
@@ -12778,11 +12787,35 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		if image != nil && w.pendingSeeder != nil {
 			w.pendingSeeder(stagePath, image)
 		}
-		pendingGen, err := st.Pending.PutLiveSnapshot(staging.WriteBackMeta{
+		pendingMeta := staging.WriteBackMeta{
 			Path: stagePath, Size: size, Kind: kind, ShadowSpill: spill,
 			BaseRev: baseRev, BaseResourceID: resourceID, Mode: snap.mode, HasMode: snap.hasMode,
 			SnapshotID: snapshotID, ParentSnapshotID: parentSnapshotID,
-		})
+		}
+		if kind == staging.PendingNew && baseRev == 0 && cacheMeta != nil &&
+			(cacheLineage != 0 && cacheMeta.CacheLineageGen == cacheLineage ||
+				slices.Contains(cacheAncestors, cacheMeta.Generation) ||
+				slices.Contains(cacheAncestors, cacheMeta.PutGen())) {
+			if cacheMeta.HasCreate() {
+				pendingMeta.CreateID = cacheMeta.CreateID
+				pendingMeta.CreatedRev = cacheMeta.CreatedRev
+				pendingMeta.CreatedResourceID = cacheMeta.CreatedResourceID
+				pendingMeta.CreatedLayout = cacheMeta.CreatedLayout
+				if cacheMeta.CreatedMode != nil {
+					pendingMeta.CreatedMode = new(*cacheMeta.CreatedMode)
+				}
+				pendingMeta.CreatedSentSize = cacheMeta.CreatedSentSize
+				pendingMeta.CreatedSentSHA256 = cacheMeta.CreatedSentSHA256
+			} else if cacheMeta.Kind == staging.PendingOverwrite && cacheMeta.BaseRev > 0 && cacheMeta.BaseResourceID != "" {
+				kind = staging.PendingOverwrite
+				baseRev = cacheMeta.BaseRev
+				resourceID = cacheMeta.BaseResourceID
+				pendingMeta.Kind = kind
+				pendingMeta.BaseRev = baseRev
+				pendingMeta.BaseResourceID = resourceID
+			}
+		}
+		pendingGen, err := st.Pending.PutLiveSnapshot(pendingMeta)
 		if err != nil {
 			unlock()
 			return err
@@ -12830,10 +12863,23 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 		if w.opts.Events != nil {
 			w.opts.Events.Emit(fs.Event{Kind: fs.EventStaged, Path: stagePath, Size: entry.Size})
 		}
-		// Include edits made during binding, the journal fence or EventStaged.
+		// Include edits made during binding, the journal fence or EventStaged,
+		// plus any inherited create checkpoint or rebased landing.
 		// The worker rechecks this same payload's metadata on completion.
 		if meta, ok := st.Pending.GetMeta(stagePath); ok && meta.ImageGen() == pendingGen {
 			entry.Mode, entry.HasMode = meta.Mode, meta.HasMode
+			if meta.HasCreate() {
+				entry.createID = meta.CreateID
+				entry.created = meta.CreatedFile()
+				entry.LandedResourceID = entry.created.ResourceID
+				entry.DisableAutoResolveLWW = true
+				entry.createdAttemptSize, entry.createdAttemptSum, entry.createdAttemptValid = meta.CreatedAttempt()
+			} else if entry.Kind == staging.PendingNew && meta.Kind == staging.PendingOverwrite && meta.BaseRev > 0 {
+				entry.Kind = meta.Kind
+				entry.BaseRev = meta.BaseRev
+				entry.BaseResourceID = meta.BaseResourceID
+				entry.DisableAutoResolveLWW = true
+			}
 		}
 		if err := w.queue.Enqueue(entry); err != nil {
 			unlock()

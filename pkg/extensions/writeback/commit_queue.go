@@ -84,8 +84,12 @@ type CommitEntry struct {
 	LandedResourceID string
 	// Keep the create request and then its reservation across retries
 	// without changing the staged payload base.
-	createID string
-	created  client.CreateFileResult
+	createID                  string
+	created                   client.CreateFileResult
+	createdAttemptSize        int64
+	createdAttemptSum         [sha256.Size]byte
+	createdAttemptValid       bool
+	createdAttemptMatchesSelf bool
 	// A recovered reservation can have a newer metadata snapshot in
 	// PendingIndexGen after UpdateMode. Keep its original payload token.
 	pendingPutGen uint64
@@ -1777,6 +1781,7 @@ func (cq *CommitQueue) pendingEntry(path string, recovering bool) *CommitEntry {
 		entry.created = meta.CreatedFile()
 		entry.LandedResourceID = entry.created.ResourceID
 		entry.DisableAutoResolveLWW = true
+		entry.createdAttemptSize, entry.createdAttemptSum, entry.createdAttemptValid = meta.CreatedAttempt()
 	}
 	if cq.shadows != nil && !cq.shadows.Has(path) {
 		// Shadow file missing — prune orphaned pending index entry so
@@ -2454,30 +2459,35 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 	}
 }
 
-func (cq *CommitQueue) verifyReservedUpload(ctx context.Context, entry *CommitEntry) (int64, error) {
+func (cq *CommitQueue) entrySHA256(ctx context.Context, entry *CommitEntry) ([sha256.Size]byte, error) {
 	// Hash the exact upload image. Drop the shadow lock before network I/O
 	// and success cleanup, including on a spilled upload.
-	var sum [sha256.Size]byte
 	if entry.payloadBound {
 		if int64(len(entry.payload)) != entry.Size {
-			return 0, errCommitPayloadStale
+			return [sha256.Size]byte{}, errCommitPayloadStale
 		}
-		sum = sha256.Sum256(entry.payload)
-	} else {
-		reader, release, err := cq.entryReaderAt(ctx, entry)
-		if err != nil {
-			return 0, err
-		}
-		d := sha256.New()
-		n, err := io.Copy(d, io.NewSectionReader(reader, 0, entry.Size))
-		release()
-		if err != nil {
-			return 0, shadowReadError(entry.Path, err)
-		}
-		if n != entry.Size {
-			return 0, errCommitPayloadStale
-		}
-		sum = [sha256.Size]byte(d.Sum(nil))
+		return sha256.Sum256(entry.payload), nil
+	}
+	reader, release, err := cq.entryReaderAt(ctx, entry)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	d := sha256.New()
+	n, err := io.Copy(d, io.NewSectionReader(reader, 0, entry.Size))
+	release()
+	if err != nil {
+		return [sha256.Size]byte{}, shadowReadError(entry.Path, err)
+	}
+	if n != entry.Size {
+		return [sha256.Size]byte{}, errCommitPayloadStale
+	}
+	return [sha256.Size]byte(d.Sum(nil)), nil
+}
+
+func (cq *CommitQueue) verifyReservedUpload(ctx context.Context, entry *CommitEntry) (int64, error) {
+	sum, err := cq.entrySHA256(ctx, entry)
+	if err != nil {
+		return 0, err
 	}
 	return verifySelfLanding(ctx, cq.client, cq.remotePath(entry.Path), entry.Size, sum, entry.created.Revision, entry.created.ResourceID, entry.created.Mode)
 }
@@ -3156,6 +3166,56 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		expectedRevision = resolvedRev
 	}
 
+	var rebasedRes string
+	var selfSum [sha256.Size]byte
+	var selfSumValid bool
+	if entry.created.Revision > 0 && entry.created.Mode != nil && entry.createdAttemptValid && !entry.createdAttemptMatchesSelf {
+		differs := entry.Size != entry.createdAttemptSize
+		if !differs {
+			sum, err := cq.entrySHA256(ctx, entry)
+			if err != nil {
+				return 0, err
+			}
+			selfSum, selfSumValid = sum, true
+			differs = sum != entry.createdAttemptSum
+		}
+		if !differs {
+			entry.createdAttemptMatchesSelf = true
+		} else {
+			if entry.created.ResourceID == "" {
+				return 0, client.ErrResourceMismatch
+			}
+			rev, verr := verifySelfLanding(ctx, cq.client, apiPath, entry.createdAttemptSize, entry.createdAttemptSum, entry.created.Revision, entry.created.ResourceID, entry.created.Mode)
+			if verr != nil {
+				return 0, verr
+			}
+			if rev > 0 {
+				if cq.index != nil && entry.putGen() != 0 {
+					if err := cq.index.RebaseCreatedLandingIfGeneration(entry.Path, entry.putGen(), rev, entry.created.ResourceID); err != nil {
+						return 0, err
+					}
+				}
+				rebasedRes = entry.created.ResourceID
+				if entry.HasMode && entry.created.Mode != nil &&
+					remoteChmodMode(entry.Mode) == remoteChmodMode(*entry.created.Mode) {
+					entry.Mode = 0
+					entry.HasMode = false
+				}
+				entry.Kind = staging.PendingOverwrite
+				entry.BaseRev = rev
+				entry.BaseResourceID = rebasedRes
+				entry.LandedResourceID = rebasedRes
+				entry.createID = ""
+				entry.created = client.CreateFileResult{}
+				entry.createdAttemptSize = 0
+				entry.createdAttemptSum = [sha256.Size]byte{}
+				entry.createdAttemptValid = false
+				entry.createdAttemptMatchesSelf = false
+				expectedRevision = rev
+			}
+		}
+	}
+
 	createMode := needsModeCreate(entry.Kind, expectedRevision, entry.HasMode, entry.Mode)
 	if entry.createID != "" || entry.created.Revision > 0 || createMode && (cq.closeSync || cq.client.CachedBatchWriteModeSupported()) {
 		layout := client.ContentLayoutSingle
@@ -3178,17 +3238,35 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 			return entry.created.Revision, nil
 		}
 		expectedRevision = entry.created.Revision
+		if entry.created.ResourceID != "" && !entry.createdAttemptMatchesSelf {
+			if !selfSumValid {
+				sum, err := cq.entrySHA256(ctx, entry)
+				if err != nil {
+					return 0, err
+				}
+				selfSum = sum
+			}
+			if cq.index != nil && entry.putGen() != 0 {
+				if err := cq.index.RecordCreateAttemptIfGeneration(entry.Path, entry.putGen(), entry.Size, selfSum); err != nil {
+					return 0, err
+				}
+			}
+			entry.createdAttemptSize = entry.Size
+			entry.createdAttemptSum = selfSum
+			entry.createdAttemptValid = true
+			entry.createdAttemptMatchesSelf = true
+		}
 	}
 
 	expectedRes, err := cq.overwriteModeResource(entry)
 	if err != nil {
 		return 0, err
 	}
-	expectedRes = cmp.Or(entry.created.ResourceID, expectedRes)
+	expectedRes = cmp.Or(entry.created.ResourceID, rebasedRes, expectedRes)
 	ctx = client.WithExpectedResource(ctx, expectedRes)
 	// Seed the sink from the reservation. Older completion replies may
 	// omit the ID, including when an extent session falls back to classic.
-	entry.LandedResourceID = entry.created.ResourceID
+	entry.LandedResourceID = cmp.Or(entry.created.ResourceID, rebasedRes)
 	rev, err := cq.uploadContent(ctx, entry, apiPath, expectedRevision)
 	if entry.Kind == staging.PendingOverwrite && expectedRes != "" && client.IsNotFound(err) {
 		return 0, client.ErrResourceMismatch

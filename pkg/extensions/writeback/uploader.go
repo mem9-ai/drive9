@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -863,6 +864,9 @@ func (u *WriteBackUploader) uploadSyncWithMetadata(ctx context.Context, localPat
 	created := meta.CreatedFile()
 	uploadStart := time.Now()
 	committedRev, err := u.uploadData(ctx, meta, data, expectedRevision, &created)
+	if expectedRevision == 0 && meta.Kind == staging.PendingOverwrite && meta.BaseRev > 0 {
+		expectedRevision = meta.BaseRev
+	}
 	if errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) && !meta.HasCreate() {
 		// Same-origin repair (see uploadOne): this mount's own landing may
 		// have won a duplicate-commit race under this staging — rebase and
@@ -912,6 +916,31 @@ func (u *WriteBackUploader) overwriteModeResource(meta *staging.WriteBackMeta) (
 
 func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision int64, created *client.CreateFileResult) (int64, error) {
 	path := u.remotePath(meta.Path)
+	var rebasedRes string
+	sum := sha256.Sum256(data)
+	if created.Revision > 0 && created.Mode != nil {
+		// If the payload changed after an ambiguous reserved PUT (including a
+		// truncate to zero), verify whether the previously attempted image
+		// landed on the reserved inode and rebase onto it before uploading.
+		if sentSize, sentSum, ok := meta.CreatedAttempt(); ok && (int64(len(data)) != sentSize || sum != sentSum) {
+			if created.ResourceID == "" {
+				return 0, client.ErrResourceMismatch
+			}
+			rev, verr := verifySelfLanding(ctx, u.client, path, sentSize, sentSum, created.Revision, created.ResourceID, created.Mode)
+			if verr != nil {
+				return 0, verr
+			}
+			if rev > 0 {
+				if err := u.cache.RebaseCreatedLandingIfGeneration(meta.Path, meta.PutGen(), rev, created.ResourceID); err != nil {
+					return 0, err
+				}
+				rebasedRes = created.ResourceID
+				*meta = meta.WithRebasedCreatedLanding(rev, created.ResourceID)
+				*created = client.CreateFileResult{}
+				expectedRevision = rev
+			}
+		}
+	}
 	createMode := needsModeCreate(meta.Kind, expectedRevision, meta.HasMode, meta.Mode)
 	if meta.HasCreate() || createMode && (u.closeSync || u.client.CachedBatchWriteModeSupported()) {
 		err := createForUpload(ctx, u.client, path, client.ContentLayoutSingle, meta.Mode, len(data) == 0, &meta.CreateID, created, func() error {
@@ -925,14 +954,21 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 			return created.Revision, nil
 		}
 		expectedRevision = created.Revision
+		if created.ResourceID != "" {
+			if err := u.cache.RecordCreateAttemptIfGeneration(meta.Path, meta.PutGen(), int64(len(data)), sum); err != nil {
+				return 0, err
+			}
+			meta.CreatedSentSize = int64(len(data))
+			meta.CreatedSentSHA256 = hex.EncodeToString(sum[:])
+		}
 	}
 	expectedRes, err := u.overwriteModeResource(meta)
 	if err != nil {
 		return 0, err
 	}
-	expectedRes = cmp.Or(created.ResourceID, expectedRes)
+	expectedRes = cmp.Or(created.ResourceID, rebasedRes, expectedRes)
 	ctx = client.WithExpectedResource(ctx, expectedRes)
-	meta.ResourceID = created.ResourceID
+	meta.ResourceID = cmp.Or(created.ResourceID, rebasedRes)
 	ctx = client.WithCompletedResourceSink(ctx, &meta.ResourceID)
 	committedRev, err := uploadBufferedRemoteFileWithRevision(ctx, u.client, path, data, expectedRevision)
 	if err == nil && expectedRes != "" && meta.ResourceID != expectedRes {
@@ -941,7 +977,7 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 	if created.Revision > 0 && errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) {
 		// A lost reply can only be settled by reading back this exact
 		// image. Never rebase a reserved upload onto the conflict.
-		rev, verr := verifySelfLanding(ctx, u.client, path, int64(len(data)), sha256.Sum256(data), created.Revision, created.ResourceID, created.Mode)
+		rev, verr := verifySelfLanding(ctx, u.client, path, int64(len(data)), sum, created.Revision, created.ResourceID, created.Mode)
 		if client.IsTransientWriteError(verr) {
 			return 0, verr
 		}
@@ -1485,6 +1521,9 @@ func (u *WriteBackUploader) uploadAttempt(localPath string, retry *uploadRetry) 
 		return committed, err
 	}
 	committedRev, err := put(expectedRevision)
+	if expectedRevision == 0 && meta.Kind == staging.PendingOverwrite && meta.BaseRev > 0 {
+		expectedRevision = meta.BaseRev
+	}
 	if errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) && !meta.HasCreate() && !u.isSelfFenced() {
 		// As in UploadSync, allow exactly one proven same-origin repair.
 		if rev, ok := u.resolveConflict(localPath, meta, data, expectedRevision); ok {

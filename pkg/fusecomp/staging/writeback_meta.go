@@ -170,6 +170,11 @@ type WriteBackMeta struct {
 	CreatedResourceID string               `json:"created_resource_id,omitempty"`
 	CreatedLayout     client.ContentLayout `json:"created_layout,omitempty"`
 	CreatedMode       *uint32              `json:"created_mode,omitempty"`
+	// CreatedSentSize and CreatedSentSHA256 record the image last sent against
+	// the reserved create so a restaged successor can verify whether that
+	// upload landed after a lost reply before sending the new image.
+	CreatedSentSize   int64  `json:"created_sent_size,omitempty"`
+	CreatedSentSHA256 string `json:"created_sent_sha256,omitempty"`
 	// SupersedesPendingGen records the pending-index generation this image
 	// composed over at staging time (0 = unknown/legacy). A later landing of
 	// this entry may retire failure state whose pending generation is at or
@@ -225,6 +230,8 @@ type WriteBackMeta struct {
 	// Open descriptors do not survive restart, so the image's original
 	// generation only needs to follow in-memory renames.
 	originalPutGen uint64
+	// Process-local root snapshot ID for pending-index create inheritance.
+	createLineageID string
 }
 
 // Recovered reports whether this payload came from disk or WAL replay.
@@ -275,6 +282,21 @@ func (m *WriteBackMeta) CreatedFile() client.CreateFileResult {
 	}
 }
 
+// CreatedAttempt returns the image last sent against the reserved create,
+// if a content upload was already started before this payload was restaged.
+func (m *WriteBackMeta) CreatedAttempt() (int64, [sha256.Size]byte, bool) {
+	if m == nil || !m.HasCreate() || m.CreatedRev <= 0 || m.CreatedSentSize <= 0 || m.CreatedSentSHA256 == "" {
+		return 0, [sha256.Size]byte{}, false
+	}
+	raw, err := hex.DecodeString(m.CreatedSentSHA256)
+	if err != nil || len(raw) != sha256.Size {
+		return 0, [sha256.Size]byte{}, false
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], raw)
+	return m.CreatedSentSize, sum, true
+}
+
 // Recheck persistence on retry, but only sync a changed reservation.
 func (m *WriteBackMeta) withCreatedFile(createID string, created client.CreateFileResult) *WriteBackMeta {
 	if m.CreateID == createID && m.CreatedRev == created.Revision && m.CreatedResourceID == created.ResourceID && m.CreatedLayout == created.ContentLayout &&
@@ -291,7 +313,45 @@ func (m *WriteBackMeta) withCreatedFile(createID string, created client.CreateFi
 	} else {
 		updated.CreatedMode = nil
 	}
+	if createID == "" && created == (client.CreateFileResult{}) {
+		updated.CreatedSentSize = 0
+		updated.CreatedSentSHA256 = ""
+	}
 	return &updated
+}
+
+func (m *WriteBackMeta) withCreatedAttempt(size int64, sum [sha256.Size]byte) *WriteBackMeta {
+	hexSum := hex.EncodeToString(sum[:])
+	if m.CreatedSentSize == size && m.CreatedSentSHA256 == hexSum {
+		return nil
+	}
+	updated := cloneWriteBackMeta(m)
+	updated.CreatedSentSize = size
+	updated.CreatedSentSHA256 = hexSum
+	return &updated
+}
+
+// WithRebasedCreatedLanding turns a reserved create whose first content
+// upload already landed into an overwrite at that revision, retiring the
+// creation mode if no later chmod changed it.
+func (m *WriteBackMeta) WithRebasedCreatedLanding(landedRev int64, resourceID string) WriteBackMeta {
+	updated := cloneWriteBackMeta(m)
+	if updated.HasMode && updated.CreatedMode != nil &&
+		updated.Mode&posixPermissionModeMask == *updated.CreatedMode&posixPermissionModeMask {
+		updated.Mode = 0
+		updated.HasMode = false
+	}
+	updated.Kind = PendingOverwrite
+	updated.BaseRev = landedRev
+	updated.BaseResourceID = cmp.Or(resourceID, m.CreatedResourceID)
+	updated.CreateID = ""
+	updated.CreatedRev = 0
+	updated.CreatedResourceID = ""
+	updated.CreatedLayout = ""
+	updated.CreatedMode = nil
+	updated.CreatedSentSize = 0
+	updated.CreatedSentSHA256 = ""
+	return updated
 }
 
 // withUploadedFile retires the create checkpoint. Only the landed inode
@@ -306,7 +366,49 @@ func (m *WriteBackMeta) withUploadedFile(rev int64, resourceID string) WriteBack
 	updated.CreatedResourceID = ""
 	updated.CreatedLayout = ""
 	updated.CreatedMode = nil
+	updated.CreatedSentSize = 0
+	updated.CreatedSentSHA256 = ""
 	return updated
+}
+
+func (m *WriteBackMeta) inheritFromPrevious(prev *WriteBackMeta) {
+	if m == nil || prev == nil {
+		return
+	}
+	if prev.HasCreate() {
+		m.CreateID = prev.CreateID
+		m.CreatedRev = prev.CreatedRev
+		m.CreatedResourceID = prev.CreatedResourceID
+		m.CreatedLayout = prev.CreatedLayout
+		if prev.CreatedMode != nil {
+			m.CreatedMode = new(*prev.CreatedMode)
+		} else {
+			m.CreatedMode = nil
+		}
+		m.CreatedSentSize = prev.CreatedSentSize
+		m.CreatedSentSHA256 = prev.CreatedSentSHA256
+		m.createLineageID = cmp.Or(prev.createLineageID, prev.SnapshotID)
+		return
+	}
+	if prev.Kind == PendingOverwrite && prev.BaseRev > 0 && prev.BaseResourceID != "" {
+		m.Kind = PendingOverwrite
+		m.BaseRev = prev.BaseRev
+		m.BaseResourceID = prev.BaseResourceID
+		m.createLineageID = cmp.Or(prev.createLineageID, prev.SnapshotID)
+	}
+}
+
+func (m *WriteBackMeta) succeedsPending(prev *WriteBackMeta) bool {
+	if m == nil || prev == nil || !m.lineageTrusted || !prev.lineageTrusted || prev.SnapshotID == "" {
+		return false
+	}
+	if m.ParentSnapshotID == prev.SnapshotID || slices.Contains(m.liveAncestors, prev.SnapshotID) {
+		return true
+	}
+	if m.ParentSnapshotID != "" && prev.createLineageID != "" && m.ParentSnapshotID == prev.createLineageID {
+		return true
+	}
+	return m.ParentSnapshotID != "" && m.ParentSnapshotID == prev.ParentSnapshotID
 }
 
 // LineageTrusted reports whether the meta's snapshot lineage is
@@ -1049,6 +1151,47 @@ func (c *WriteBackCache) RecordCreateIfGeneration(remotePath string, putGen uint
 	return c.persistMeta(updated)
 }
 
+// RecordCreateAttemptIfGeneration records the image about to be uploaded
+// against a reserved create so a restaged successor can verify whether it
+// landed after a lost reply.
+func (c *WriteBackCache) RecordCreateAttemptIfGeneration(remotePath string, putGen uint64, size int64, sum [sha256.Size]byte) error {
+	pl := c.AcquirePathLock(remotePath)
+	defer c.ReleasePathLock(remotePath, pl)
+
+	c.mu.Lock()
+	meta := c.metas[remotePath]
+	if meta == nil || meta.PutGen() != putGen || !meta.HasCreate() || meta.CreatedRev <= 0 {
+		c.mu.Unlock()
+		return fmt.Errorf("writeback create attempt: %s generation %d replaced", remotePath, putGen)
+	}
+	updated := meta.withCreatedAttempt(size, sum)
+	c.mu.Unlock()
+	if updated == nil {
+		return nil
+	}
+	return c.persistMeta(updated)
+}
+
+// RebaseCreatedLandingIfGeneration advances a reserved create to an overwrite
+// at the verified landing revision without changing Generation or PutGeneration.
+func (c *WriteBackCache) RebaseCreatedLandingIfGeneration(remotePath string, putGen uint64, landedRev int64, resourceID string) error {
+	if landedRev <= 0 {
+		return fmt.Errorf("writeback rebase create: %s invalid revision %d", remotePath, landedRev)
+	}
+	pl := c.AcquirePathLock(remotePath)
+	defer c.ReleasePathLock(remotePath, pl)
+
+	c.mu.Lock()
+	meta := c.metas[remotePath]
+	if meta == nil || meta.PutGen() != putGen || !meta.HasCreate() || meta.CreatedRev <= 0 {
+		c.mu.Unlock()
+		return fmt.Errorf("writeback rebase create: %s generation %d replaced", remotePath, putGen)
+	}
+	updated := meta.WithRebasedCreatedLanding(landedRev, resourceID)
+	c.mu.Unlock()
+	return c.persistMeta(&updated)
+}
+
 // The caller holds the path lock through persistence and publication.
 func (c *WriteBackCache) persistMeta(updated *WriteBackMeta) error {
 	metaBytes, err := json.Marshal(updated)
@@ -1693,16 +1836,16 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 	pl := c.AcquirePathLock(remotePath)
 	t.LockWait = time.Since(lockStart)
 
-	var inheritedID string
-	var inheritedCreate client.CreateFileResult
+	var inheritedPrev *WriteBackMeta
 	if kind == PendingNew && baseRev == 0 {
 		c.mu.Lock()
 		prev := c.metas[remotePath]
-		if prev != nil && prev.HasCreate() &&
+		if prev != nil && (prev.HasCreate() || prev.Kind == PendingOverwrite && prev.BaseRev > 0 && prev.BaseResourceID != "") &&
 			(cacheLineage != 0 && prev.CacheLineageGen == cacheLineage ||
 				slices.Contains(cacheAncestors, prev.Generation) ||
 				slices.Contains(cacheAncestors, prev.PutGen())) {
-			inheritedID, inheritedCreate = prev.CreateID, prev.CreatedFile()
+			cp := cloneWriteBackMeta(prev)
+			inheritedPrev = &cp
 		}
 		c.mu.Unlock()
 	}
@@ -1761,14 +1904,8 @@ func (c *WriteBackCache) putWithBaseRevAndModeAndLineage(remotePath string, data
 		lineageTrusted:    lineageTrusted,
 		liveAncestors:     append([]string(nil), liveAncestors...),
 	}
-	if inheritedID != "" || inheritedCreate.Revision > 0 {
-		meta.CreateID = inheritedID
-		meta.CreatedRev = inheritedCreate.Revision
-		meta.CreatedResourceID = inheritedCreate.ResourceID
-		meta.CreatedLayout = inheritedCreate.ContentLayout
-		if inheritedCreate.Mode != nil {
-			meta.CreatedMode = new(*inheritedCreate.Mode)
-		}
+	if inheritedPrev != nil {
+		meta.inheritFromPrevious(inheritedPrev)
 	}
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
