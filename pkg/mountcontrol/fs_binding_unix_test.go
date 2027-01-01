@@ -211,3 +211,70 @@ func TestRequestFSBindingsPreservesServerErrorKind(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestFSBindingsPolicyFrame(t *testing.T) {
+	mp := t.TempDir()
+	paths := []string{"/<&"}
+	size := func() int {
+		b, err := json.Marshal(DrainRequest{Op: "fs-bindings", TimeoutMS: DefaultDrainTimeout.Milliseconds(), Paths: paths})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(b) + 1
+	}
+	remaining := 65536 - size()
+	for range remaining / 5 {
+		paths = append(paths, "/x")
+	}
+	paths[0] += strings.Repeat("a", remaining%5)
+	if size() != 65536 {
+		t.Fatal(size())
+	}
+	sock := serveFSBindingControl(t, mp, func(req DrainRequest) string {
+		resp := StatusResponse{OK: true, Op: req.Op, MountPoint: mp}
+		for _, p := range req.Paths {
+			resp.Policies = append(resp.Policies, PathPolicy{Path: p, LocalOnly: new(bool)})
+		}
+		return encodeStatus(t, resp)
+	})
+	resp, err := RequestFSBindings(t.Context(), sock, mp, nil, paths...)
+	if err != nil || len(resp.Policies) != len(paths) {
+		t.Fatalf("65536 bytes: %v", err)
+	}
+	t.Logf("accepted %d bytes, %d ordered results", size(), len(resp.Policies))
+	paths[0] += "x"
+	if _, err = RequestFSBindings(t.Context(), sock, mp, nil, paths...); size() != 65537 || err == nil || !strings.Contains(err.Error(), "64 KiB") {
+		t.Fatalf("%d bytes: %v", size(), err)
+	}
+}
+
+func TestRequestFSBindingsPolicyValidation(t *testing.T) {
+	mp := t.TempDir()
+	for _, p := range []string{"", "/", "relative", "/a/", "/a//x", "/a/../x", "/a/./x", "/.drive9", "/.drive9/x", "/e\u0301", "/a\\b", "/" + strings.Repeat("x", 256)} {
+		if err := (DrainRequest{Paths: []string{"/valid", p}}).ValidatePolicyPaths(); err == nil {
+			t.Errorf("accepted %q", p)
+		}
+	}
+	if err := (DrainRequest{Paths: []string{"/x"}, FSBinding: &FSBindingUpdate{Path: "/tools", FSID: "A"}}).ValidatePolicyPaths(); err == nil {
+		t.Fatal("query with update")
+	}
+	const a = `{"path":"/a","local_only":true}`
+	const b = `{"path":"/b","local_only":false}`
+	for name, rows := range map[string]string{
+		"missing": a, "extra": a + "," + b + "," + b, "order": b + "," + a,
+		"old field":   a + `,{"path":"/b","unconditional_local":true}`,
+		"old storage": a + `,{"path":"/b","storage":"local-only"}`,
+		"null":        a + `,{"path":"/b","local_only":null}`,
+		"string":      a + `,{"path":"/b","local_only":"true"}`,
+		"oversized":   strings.Repeat(" ", 1<<20) + a + "," + b,
+	} {
+		t.Run(name, func(t *testing.T) {
+			sock := serveFSBindingControl(t, mp, func(DrainRequest) string {
+				return `{"ok":true,"op":"fs-bindings","mount_point":"` + mp + `","path_policies":[` + rows + `]}`
+			})
+			if _, err := RequestFSBindings(t.Context(), sock, mp, nil, "/a", "/b"); err == nil {
+				t.Fatal("accepted invalid policy response")
+			}
+		})
+	}
+}

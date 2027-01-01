@@ -69,12 +69,21 @@ func (e *FSBindingError) ErrorKind() string {
 	return e.Kind
 }
 
+const MaxRequestFrame = 64 << 10
+
+// PathPolicy is one ordered answer. A missing boolean is an invalid response.
+type PathPolicy struct {
+	Path      string `json:"path"`
+	LocalOnly *bool  `json:"local_only"`
+}
+
 type DrainRequest struct {
 	// Op selects drain (default), status, ping, a switch operation, or a tool mapping operation.
 	Op        string           `json:"op,omitempty"`
 	TimeoutMS int64            `json:"timeout_ms,omitempty"`
 	ToolMount *ToolMountUpdate `json:"tool_mount,omitempty"`
 	FSBinding *FSBindingUpdate `json:"fs_binding,omitempty"`
+	Paths     []string         `json:"policy_paths,omitempty"`
 }
 
 type StatusResponse struct {
@@ -95,6 +104,7 @@ type StatusResponse struct {
 	Pending    *mountstate.SwitchReceipt `json:"pending,omitempty"`
 	ToolMounts map[string]string         `json:"tool_mounts,omitzero"`
 	FSBinding  *FSBinding                `json:"fs_binding,omitempty"`
+	Policies   []PathPolicy              `json:"path_policies,omitempty"`
 }
 
 func (r DrainRequest) Timeout() time.Duration {
@@ -224,7 +234,10 @@ func exchangeStatusWithFraming(ctx context.Context, socketPath string, timeout t
 	enc := json.NewEncoder(conn)
 	var dec *json.Decoder
 	var reader *bufio.Reader
-	if framed {
+	if len(req.Paths) > 0 {
+		// At most 65536/5 "/x" items, each adding <48 bytes, plus ping and binding metadata.
+		reader = bufio.NewReader(io.LimitReader(conn, 1<<20))
+	} else if framed {
 		reader = bufio.NewReader(conn)
 	} else {
 		dec = json.NewDecoder(conn)
@@ -235,7 +248,7 @@ func exchangeStatusWithFraming(ctx context.Context, socketPath string, timeout t
 		}
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
-			if !errors.Is(err, io.EOF) || len(line) == 0 {
+			if len(req.Paths) > 0 || !errors.Is(err, io.EOF) || len(line) == 0 {
 				return err
 			}
 		}
@@ -270,9 +283,22 @@ func exchangeStatusWithFraming(ctx context.Context, socketPath string, timeout t
 	return &resp, nil
 }
 
+// ValidatePolicyPaths enforces the same read-only query contract on both ends.
+func (r DrainRequest) ValidatePolicyPaths() error {
+	if len(r.Paths) > 0 && r.FSBinding != nil {
+		return errors.New("cannot query path policy during a binding update")
+	}
+	for _, p := range r.Paths {
+		if _, err := mountstate.ValidateFSBindingPath(p); err != nil || p == "/.drive9" || strings.HasPrefix(p, "/.drive9/") {
+			return fmt.Errorf("invalid mount status path %q", p)
+		}
+	}
+	return nil
+}
+
 // RequestFSBindings queries or updates the single Published FS binding on a
 // live Main v2 FUSE mount.
-func RequestFSBindings(ctx context.Context, socketPath, mountPoint string, update *FSBindingUpdate) (*StatusResponse, error) {
+func RequestFSBindings(ctx context.Context, socketPath, mountPoint string, update *FSBindingUpdate, paths ...string) (*StatusResponse, error) {
 	if !filepath.IsAbs(mountPoint) {
 		return nil, fmt.Errorf("absolute mountpoint required")
 	}
@@ -283,6 +309,19 @@ func RequestFSBindings(ctx context.Context, socketPath, mountPoint string, updat
 		Op:        "fs-bindings",
 		TimeoutMS: DefaultDrainTimeout.Milliseconds(),
 		FSBinding: update,
+		Paths:     paths,
+	}
+	if err := req.ValidatePolicyPaths(); err != nil {
+		return nil, err
+	}
+	if len(paths) > 0 {
+		frame, err := json.Marshal(req)
+		if err != nil {
+			return nil, err
+		}
+		if len(frame)+1 > MaxRequestFrame {
+			return nil, errors.New("mount status request exceeds 64 KiB")
+		}
 	}
 	resp, err := exchangeStatusWithFraming(ctx, socketPath, DefaultDrainTimeout, mountPoint, req, true, false)
 	if err != nil {
@@ -325,6 +364,16 @@ func RequestFSBindings(ctx context.Context, socketPath, mountPoint string, updat
 			return resp, fmt.Errorf("invalid fs_binding in control response: %w", verr)
 		}
 		resp.FSBinding.Path = canon
+	}
+	if len(paths) > 0 {
+		if resp.Error != "" || resp.Recovering || len(resp.Policies) != len(paths) {
+			return nil, errors.New("mount did not confirm all requested path policies")
+		}
+		for i, item := range resp.Policies {
+			if item.Path != paths[i] || item.LocalOnly == nil {
+				return nil, fmt.Errorf("invalid path policy at index %d", i)
+			}
+		}
 	}
 	if update == nil {
 		return resp, nil

@@ -26,6 +26,7 @@ import (
 )
 
 type publishedControlMock struct {
+	requests      atomic.Int32
 	base          *v2MockMetaServer
 	srv           *httptest.Server
 	publishedCaps atomic.Int32
@@ -64,6 +65,7 @@ func (m *publishedControlMock) setMainCapsError(status int, code string) {
 }
 
 func (m *publishedControlMock) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	m.requests.Add(1)
 	switch {
 	case r.URL.Path == "/v1/tokens" && r.Method == http.MethodGet:
 		code := int(m.tokensCode.Load())
@@ -723,5 +725,30 @@ func TestPublishedCompletedLayerReplay(t *testing.T) {
 	resp := f.switcher.apply(t.Context(), mountcontrol.SwitchRequest{MountID: snap.MountID, OperationID: "to-layer", ExpectedGeneration: snap.Generation, Layer: layer})
 	if resp.Receipt == nil || resp.Receipt.State != mountstate.SwitchDone || resp.Receipt.Target.LayerID != layer {
 		t.Fatalf("replay: %+v", resp)
+	}
+}
+
+func TestInodePublishedFSControlPathPolicy(t *testing.T) {
+	f := newV2FSBindingFixture(t, func(cfg *MountConfig) {
+		cfg.Profile = "coding-agent"
+		cfg.LocalRoot = t.TempDir()
+		cfg.RemoteOnlyPatterns = []string{"**/node_modules/keep/**"}
+	})
+	if _, err := f.requestBind("/.deps", "A"); err != nil {
+		t.Fatal(err)
+	}
+	before := f.mock.requests.Load()
+	paths := []string{"/missing/node_modules", "/.deps/node_modules", "/.deps2/.venv", "/target", "/node_modules/keep/x", "/missing/node_modules"}
+	resp, err := mountcontrol.RequestFSBindings(t.Context(), f.ctrl.SocketPath(), f.mountPt, nil, paths...)
+	if err != nil || resp.FSBinding == nil || resp.FSBinding.Path != "/.deps" || resp.FSBinding.FSID != "A" {
+		t.Fatalf("policy response: %+v %v", resp, err)
+	}
+	for i, want := range []bool{true, false, true, false, false, true} {
+		if got := resp.Policies[i]; got.Path != paths[i] || got.LocalOnly == nil || *got.LocalOnly != want {
+			t.Errorf("path %s: %+v, want %t", paths[i], got, want)
+		}
+	}
+	if n := f.mock.requests.Load() - before; n != 0 {
+		t.Fatalf("policy query made %d backend requests", n)
 	}
 }

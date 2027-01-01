@@ -80,6 +80,44 @@ fields for the Published FS before acting on the result.
 A missing `fs_binding` means the binding is unknown. The JSON command can
 succeed even when the binding query fails. Mount health is reported separately.
 
+### Check unconditional local policy
+
+On a Main v2 FUSE mount, repeat `--path` before the mountpoint to check
+paths in one batch. Each path starts at the mount root. In contrast,
+`mount bind --path` selects the location of the Published FS.
+
+```bash
+drive9 mount status --json --path /project/node_modules --path /target /mnt/drive9
+```
+
+With the default coding-agent overlay rules, the usual status fields
+remain present and the top-level `paths` array contains these entries.
+
+```json
+[
+  {"path": "/project/node_modules", "local_only": true},
+  {"path": "/target", "local_only": false}
+]
+```
+
+The CLI returns `local_only: true` when the mount has a local overlay, an unconditional
+local rule matches, no remote-only override applies, and the path is
+outside the Published binding. A false result also covers dynamic rules
+such as Git workspace and ignore-file rules. It does not predict remote
+storage. Read-only mounts report the same policy.
+
+The policy check uses in-memory rules without looking up the supplied
+paths or contacting the backend. Even a missing parent can qualify.
+Callers must check existence, symlinks, permissions and conflicts separately.
+The result gives no guarantee about a later write.
+
+Use canonical absolute paths below the root and outside `/.drive9`.
+Results preserve order and duplicates. A single result is still an array.
+Invalid input, unsupported workers and failed queries return a nonzero
+exit code without partial results. The encoded control request including
+escapes and its final newline must fit in 64 KiB. Without `--path`,
+status omits `paths` and keeps the original exit behavior.
+
 Consumers pay for their reads. Region visibility grants no cross-region access,
 cross-organization clone permission or write access.
 

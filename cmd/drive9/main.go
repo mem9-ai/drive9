@@ -545,8 +545,8 @@ func usage(code int) {
 			"                         bind one read-only Published FS into a main FUSE mount\n"+
 			"  mount unbind --mount <mountpoint> --path <path> [--expected-fs-id ID] [--json]\n"+
 			"                         remove a Published FS binding from a main FUSE mount\n"+
-			"  mount status [--json] <mountpoint>\n"+
-			"                         show mount health, view and Published FS binding\n"+
+			"  mount status [--json] [--path PATH ...] <mountpoint>\n"+
+			"                         show mount health, view, Published FS binding and local policy\n"+
 			"  mount health <mountpoint>\n"+
 			"                         exit 0 if mount healthy, else 1\n"+
 			"  mount ensure [--reset] [--restart] <mountpoint>\n"+

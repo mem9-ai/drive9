@@ -1806,3 +1806,35 @@ func TestLocalizeForwardMknodDoesNotBypassIntermediateLayer(t *testing.T) {
 		t.Fatalf("forwardMknod bypassed intermediate layer: specialInner.mknodCalls = %d", specialInner.mknodCalls)
 	}
 }
+
+func TestUnconditionallyLocal(t *testing.T) {
+	inner := newCountingFS()
+	cfg := Config{
+		LocalRoot: t.TempDir(), Profile: "coding-agent", ApplyBuiltinDefaults: true,
+		LocalOnlyPatterns: []string{"**/custom/**"}, RemoteOnlyPatterns: []string{"**/node_modules/keep/**"},
+		DeclarativeLocal: func(context.Context, string) bool { t.Fatal("dynamic policy consulted"); return true },
+	}
+	l := mustNewLocalize(t, inner, cfg)
+	inner.resetCount()
+	for p, want := range map[string]bool{
+		"/node_modules": true, "/missing/node_modules/pkg": true, "/missing/.venv": true,
+		"/repo/custom": true, "/repo/node_modules/keep/x": false, "/.drive9/node_modules": false,
+		"/target": false, "/repo/.git": false, "/src": false,
+	} {
+		if got := l.UnconditionallyLocal(p); got != want {
+			t.Errorf("%s = %t, want %t", p, got, want)
+		}
+	}
+	if n := inner.count(); n != 0 {
+		t.Fatalf("policy check made %d filesystem calls", n)
+	}
+	cfg.LocalRoot = ""
+	if mustNewLocalize(t, inofs.NewMemFS(), cfg).UnconditionallyLocal("/node_modules") {
+		t.Fatal("missing overlay")
+	}
+	cfg.LocalRoot = t.TempDir()
+	cfg.ApplyBuiltinDefaults = false
+	if mustNewLocalize(t, inofs.NewMemFS(), cfg).UnconditionallyLocal("/node_modules") {
+		t.Fatal("ignored disabled defaults")
+	}
+}
