@@ -4267,7 +4267,7 @@ func TestExtentDurabilityIsCloseToOpenForEveryProfile(t *testing.T) {
 
 func TestLocalSetAttrBeforeMaterializationPreservesModeAndMtime(t *testing.T) {
 	f := newFakeV2(t)
-	f.nativeCreate = true // No mode echo: exercise the pre-PATCH chmod fallback.
+	f.nativeCreate, f.advertiseCreateMode = true, true // No mode echo: exercise the pre-PATCH chmod fallback.
 	f.setDir("/d", true)
 	h := newTestHandler(t, f, 0)
 	ctx := context.Background()

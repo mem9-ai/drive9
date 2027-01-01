@@ -1460,7 +1460,8 @@ func (idx *PendingIndex) RecordCreateIfGeneration(remotePath string, putGen uint
 
 	idx.mu.RLock()
 	meta := idx.items[remotePath]
-	if meta == nil || meta.PutGen() != putGen || meta.Kind != PendingNew || meta.CreateID != "" && meta.CreateID != createID {
+	clearing := createID == "" && created == (client.CreateFileResult{})
+	if meta == nil || meta.PutGen() != putGen || meta.Kind != PendingNew || !clearing && meta.CreateID != "" && meta.CreateID != createID {
 		idx.mu.RUnlock()
 		return fmt.Errorf("pending create: %s generation %d replaced", remotePath, putGen)
 	}

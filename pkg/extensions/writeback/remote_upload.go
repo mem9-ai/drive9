@@ -191,7 +191,7 @@ func createForUpload(ctx context.Context, c *client.Client, path string, layout 
 		} else if client.IsV2MetaAccessDenied(err) && created.Revision == 1 && created.ResourceID != "" {
 			// Roll back an unconfirmed empty reservation when chmod is denied.
 			if delErr := c.DeleteFileConditionalCtx(context.WithoutCancel(ctx), path, created.Revision, created.ResourceID); delErr == nil || client.IsNotFound(delErr) {
-				*created = client.CreateFileResult{ContentLayout: layout, Mode: &perm}
+				*created = client.CreateFileResult{}
 				*createID = ""
 				if saveErr := save(); saveErr != nil {
 					return errors.Join(err, saveErr)

@@ -12046,7 +12046,11 @@ func (h *bufferingHandle) commitReaderOptHook(
 		// occupant belongs to someone else, even at the same revision.
 		saveCreate := func() {
 			h.mu.Lock()
-			h.create = new(*create)
+			if create.createID == "" && create.created == (client.CreateFileResult{}) && h.modeSeq == create.seq {
+				h.create = nil
+			} else {
+				h.create = new(*create)
+			}
 			h.mu.Unlock()
 		}
 		err := createForUpload(ctx, w.opts.Client, rp, client.ContentLayoutSingle, create.mode, size == 0, &create.createID, &create.created, func() error {

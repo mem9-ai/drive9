@@ -135,6 +135,7 @@ func TestHandlerLifecycleRealPathOpenEmptyFreshCreateAndSubsequentWrite(t *testi
 
 func TestHandlerLifecycleRealPathClosedEmptyReleaseFailureRetainsUntilDrain(t *testing.T) {
 	f := newFakeV2(t)
+	f.advertiseCreateMode = true
 	f.setDir("/d", true)
 	h := newTestHandler(t, f, 0)
 	chain, err := fs.NewChain(h, stubTerminal{})

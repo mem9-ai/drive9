@@ -1036,7 +1036,8 @@ func (c *WriteBackCache) RecordCreateIfGeneration(remotePath string, putGen uint
 
 	c.mu.Lock()
 	meta := c.metas[remotePath]
-	if meta == nil || meta.PutGen() != putGen || meta.Kind != PendingNew || meta.CreateID != "" && meta.CreateID != createID {
+	clearing := createID == "" && created == (client.CreateFileResult{})
+	if meta == nil || meta.PutGen() != putGen || meta.Kind != PendingNew || !clearing && meta.CreateID != "" && meta.CreateID != createID {
 		c.mu.Unlock()
 		return fmt.Errorf("writeback create: %s generation %d replaced", remotePath, putGen)
 	}
