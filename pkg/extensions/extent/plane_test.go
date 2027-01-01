@@ -5311,7 +5311,7 @@ func TestEmptyExtentCreateAppliesPrivateMode(t *testing.T) {
 				}
 				if tc.wantDenied {
 					// Denied unconfirmed create must roll back using kind=file-if-match-revision.
-					if !client.IsV2MetaAccessDenied(err) || len(f.setattrs) == 0 || f.patches != 0 || f.matchRevDeletes != 1 {
+					if !client.IsV2MetaAccessDenied(err) || len(f.setattrs) == 0 || f.patches != 0 || f.matchRevDeletes != len(f.setattrs) {
 						t.Fatalf("setattrs=%+v patches=%d matchRevDeletes=%d err=%v", f.setattrs, f.patches, f.matchRevDeletes, err)
 					}
 					if tc.modifyBeforeSA {

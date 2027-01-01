@@ -190,7 +190,7 @@ func classifyFSViewRoute(method string, query url.Values) RouteAction {
 func classifyFSPostViewQuery(query url.Values) RouteAction {
 	selectors := [...]string{
 		"append", "copy", "rename", "mkdir",
-		"chmod", "setmeta", "create", "symlink", "hardlink",
+		"chmod", "setmeta", "create", "create_mode", "symlink", "hardlink",
 	}
 	count := 0
 	selected := ""
@@ -211,6 +211,10 @@ func classifyFSPostViewQuery(query url.Values) RouteAction {
 		return RouteRejectUnsupported
 	case "create":
 		if queryKeysSubsetOf(query, "create", "layout", "mode") {
+			return RouteRewriteView
+		}
+	case "create_mode":
+		if queryKeysSubsetOf(query, "create_mode", "layout", "mode") {
 			return RouteRewriteView
 		}
 	case "mkdir":

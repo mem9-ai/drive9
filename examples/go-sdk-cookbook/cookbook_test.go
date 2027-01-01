@@ -1071,6 +1071,7 @@ func ExampleClient_extentBlockDataPlane() {
 	rev, resID, _, _ := c.CreateExtentFileCreatedCtx(ctx, "/workspace/empty-extent.bin")
 	_, _ = c.TruncateExtentConditional(ctx, "/workspace/empty-extent.bin", &drive9.StatResult{Revision: rev, ResourceID: resID}, 0)
 	_ = c.DeleteFileConditionalCtx(ctx, "/workspace/empty-extent.bin", rev, resID)
+	_ = c.DeleteFileIfMatchRevisionCtx(ctx, "/workspace/empty-extent.bin", rev, resID)
 }
 
 func ExampleClient_layerTransaction() {
@@ -1200,6 +1201,7 @@ var coveredClientMethods = map[string]bool{
 	"DeleteCtx":                              true,
 	"DeleteDirCtx":                           true,
 	"DeleteFileConditionalCtx":               true,
+	"DeleteFileIfMatchRevisionCtx":           true,
 	"DeleteFileCtx":                          true,
 	"DeleteGitWorkspace":                     true,
 	"DeleteVaultSecret":                      true,

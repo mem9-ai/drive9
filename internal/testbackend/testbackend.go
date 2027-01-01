@@ -383,6 +383,11 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		for _, n := range b.files {
 			if n.ResourceID == req.NodeID {
+				if req.ExpectedRevision > 0 && n.Rev != req.ExpectedRevision {
+					b.mu.Unlock()
+					b.writeErrCode(w, http.StatusConflict, "revision conflict", "REVISION_CONFLICT")
+					return
+				}
 				n.Mode = n.Mode&uint32(syscall.S_IFMT) | (*req.Mode & 0o777)
 				attr := map[string]any{"node_id": n.ResourceID, "mode": n.Mode, "revision": n.Rev}
 				b.mu.Unlock()
