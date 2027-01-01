@@ -264,6 +264,16 @@ func (m *WriteBackMeta) InodeID() string {
 	return cmp.Or(m.ResourceID, m.CreatedResourceID, m.BaseResourceID)
 }
 
+// ReservedOverwriteResource returns the reserved inode ID when this overwrite
+// was rebased from a reserved create landing and must stay pinned to that
+// inode even if no post-upload chmod remains pending.
+func (m *WriteBackMeta) ReservedOverwriteResource() string {
+	if m == nil || m.Kind != PendingOverwrite || m.CreatedMode == nil {
+		return ""
+	}
+	return m.BaseResourceID
+}
+
 // HasCreate reports whether this upload must resume a checkpointed create.
 func (m *WriteBackMeta) HasCreate() bool {
 	return m.Kind == PendingNew && (m.CreateID != "" || m.CreatedRev > 0)
@@ -348,7 +358,9 @@ func (m *WriteBackMeta) WithRebasedCreatedLanding(landedRev int64, resourceID st
 	updated.CreatedRev = 0
 	updated.CreatedResourceID = ""
 	updated.CreatedLayout = ""
-	updated.CreatedMode = nil
+	// Keep CreatedMode so retries stay pinned to BaseResourceID even when
+	// HasMode was retired, and successor snapshots know the creation mode
+	// already landed on this inode.
 	updated.CreatedSentSize = 0
 	updated.CreatedSentSHA256 = ""
 	return updated
@@ -394,6 +406,13 @@ func (m *WriteBackMeta) inheritFromPrevious(prev *WriteBackMeta) {
 		m.Kind = PendingOverwrite
 		m.BaseRev = prev.BaseRev
 		m.BaseResourceID = prev.BaseResourceID
+		if prev.CreatedMode != nil {
+			m.CreatedMode = new(*prev.CreatedMode)
+			if m.HasMode && m.Mode&posixPermissionModeMask == *prev.CreatedMode&posixPermissionModeMask {
+				m.Mode = 0
+				m.HasMode = false
+			}
+		}
 		m.createLineageID = cmp.Or(prev.createLineageID, prev.SnapshotID)
 	}
 }

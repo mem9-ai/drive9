@@ -12813,6 +12813,13 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 				pendingMeta.Kind = kind
 				pendingMeta.BaseRev = baseRev
 				pendingMeta.BaseResourceID = resourceID
+				if cacheMeta.CreatedMode != nil {
+					pendingMeta.CreatedMode = new(*cacheMeta.CreatedMode)
+					if pendingMeta.HasMode && pendingMeta.Mode&posixPermissionModeMask == *cacheMeta.CreatedMode&posixPermissionModeMask {
+						pendingMeta.Mode = 0
+						pendingMeta.HasMode = false
+					}
+				}
 			}
 		}
 		pendingGen, err := st.Pending.PutLiveSnapshot(pendingMeta)
@@ -12874,6 +12881,12 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 				entry.LandedResourceID = entry.created.ResourceID
 				entry.DisableAutoResolveLWW = true
 				entry.createdAttemptSize, entry.createdAttemptSum, entry.createdAttemptValid = meta.CreatedAttempt()
+			} else if id := meta.ReservedOverwriteResource(); id != "" {
+				entry.Kind = meta.Kind
+				entry.BaseRev = meta.BaseRev
+				entry.BaseResourceID = id
+				entry.reservedResourceID = id
+				entry.DisableAutoResolveLWW = true
 			} else if entry.Kind == staging.PendingNew && meta.Kind == staging.PendingOverwrite && meta.BaseRev > 0 {
 				entry.Kind = meta.Kind
 				entry.BaseRev = meta.BaseRev

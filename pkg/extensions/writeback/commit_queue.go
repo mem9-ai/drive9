@@ -86,6 +86,7 @@ type CommitEntry struct {
 	// without changing the staged payload base.
 	createID                  string
 	created                   client.CreateFileResult
+	reservedResourceID        string
 	createdAttemptSize        int64
 	createdAttemptSum         [sha256.Size]byte
 	createdAttemptValid       bool
@@ -1782,6 +1783,9 @@ func (cq *CommitQueue) pendingEntry(path string, recovering bool) *CommitEntry {
 		entry.LandedResourceID = entry.created.ResourceID
 		entry.DisableAutoResolveLWW = true
 		entry.createdAttemptSize, entry.createdAttemptSum, entry.createdAttemptValid = meta.CreatedAttempt()
+	} else if id := meta.ReservedOverwriteResource(); id != "" {
+		entry.reservedResourceID = id
+		entry.DisableAutoResolveLWW = true
 	}
 	if cq.shadows != nil && !cq.shadows.Has(path) {
 		// Shadow file missing — prune orphaned pending index entry so
@@ -2586,6 +2590,9 @@ func (cq *CommitQueue) overwriteModeResource(entry *CommitEntry) (string, error)
 	if entry == nil || entry.Kind != staging.PendingOverwrite {
 		return "", nil
 	}
+	if entry.reservedResourceID != "" {
+		return entry.reservedResourceID, nil
+	}
 	if entry.HasMode && entry.BaseResourceID != "" {
 		return entry.BaseResourceID, nil
 	}
@@ -2594,6 +2601,9 @@ func (cq *CommitQueue) overwriteModeResource(entry *CommitEntry) (string, error)
 		if m, ok := cq.index.GetMeta(entry.Path); ok && m.PutGen() == entry.putGen() {
 			cur = m
 		}
+	}
+	if id := cur.ReservedOverwriteResource(); id != "" {
+		return id, nil
 	}
 	return resolveOverwriteModeResource(entry.BaseResourceID, entry.HasMode, entry.recovered, cur)
 }
@@ -3166,7 +3176,6 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		expectedRevision = resolvedRev
 	}
 
-	var rebasedRes string
 	var selfSum [sha256.Size]byte
 	var selfSumValid bool
 	if entry.created.Revision > 0 && entry.created.Mode != nil && entry.createdAttemptValid && !entry.createdAttemptMatchesSelf {
@@ -3195,7 +3204,7 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 						return 0, err
 					}
 				}
-				rebasedRes = entry.created.ResourceID
+				rebasedID := entry.created.ResourceID
 				if entry.HasMode && entry.created.Mode != nil &&
 					remoteChmodMode(entry.Mode) == remoteChmodMode(*entry.created.Mode) {
 					entry.Mode = 0
@@ -3203,8 +3212,9 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 				}
 				entry.Kind = staging.PendingOverwrite
 				entry.BaseRev = rev
-				entry.BaseResourceID = rebasedRes
-				entry.LandedResourceID = rebasedRes
+				entry.BaseResourceID = rebasedID
+				entry.reservedResourceID = rebasedID
+				entry.LandedResourceID = rebasedID
 				entry.createID = ""
 				entry.created = client.CreateFileResult{}
 				entry.createdAttemptSize = 0
@@ -3262,11 +3272,11 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 	if err != nil {
 		return 0, err
 	}
-	expectedRes = cmp.Or(entry.created.ResourceID, rebasedRes, expectedRes)
+	expectedRes = cmp.Or(entry.created.ResourceID, expectedRes)
 	ctx = client.WithExpectedResource(ctx, expectedRes)
 	// Seed the sink from the reservation. Older completion replies may
 	// omit the ID, including when an extent session falls back to classic.
-	entry.LandedResourceID = cmp.Or(entry.created.ResourceID, rebasedRes)
+	entry.LandedResourceID = cmp.Or(entry.created.ResourceID, entry.reservedResourceID)
 	rev, err := cq.uploadContent(ctx, entry, apiPath, expectedRevision)
 	if entry.Kind == staging.PendingOverwrite && expectedRes != "" && client.IsNotFound(err) {
 		return 0, client.ErrResourceMismatch

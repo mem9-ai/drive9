@@ -5841,17 +5841,19 @@ func TestScopedExclusiveCreateAndChmod(t *testing.T) {
 
 func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		reopen      bool
-		lostReply   bool
-		truncate    bool
-		foreignEdit bool
+		name               string
+		reopen             bool
+		lostReply          bool
+		truncate           bool
+		foreignEdit        bool
+		replaceAfterRebase bool
 	}{
 		{name: "transient-put-same-handle"},
 		{name: "transient-put-reopened-handle", reopen: true},
 		{name: "lost-put-reply-append", lostReply: true},
 		{name: "lost-put-reply-truncate-zero", lostReply: true, truncate: true},
 		{name: "lost-put-reply-foreign-edit", lostReply: true, foreignEdit: true},
+		{name: "rebased-retry-replacement", lostReply: true, replaceAfterRebase: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -5860,6 +5862,7 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 			firstPutDone := make(chan struct{})
 			var firstPutOnce sync.Once
 			var putV2Count atomic.Int32
+			var reservedID atomic.Value
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.URL.Path == "/v1/status":
@@ -5888,6 +5891,11 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 						// retry backoff until the successor snapshot replaces it.
 						first := false
 						firstPutOnce.Do(func() { first = true })
+						if first {
+							if n, ok := b.Node("/file"); ok {
+								reservedID.Store(n.ResourceID)
+							}
+						}
 						if first && tc.lostReply {
 							req := r.Clone(r.Context())
 							req.Body = io.NopCloser(bytes.NewReader(body))
@@ -5910,16 +5918,33 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 						}
 						return
 					}
-					putV2Count.Add(1)
+					attempt := putV2Count.Add(1)
 					wantRev := "1"
 					if tc.lostReply {
 						wantRev = "2"
 					}
-					if n, ok := b.Node("/file"); !ok || n.ResourceID == "" ||
+					wantRes, _ := reservedID.Load().(string)
+					if wantRes == "" ||
 						r.Header.Get("X-Dat9-Expected-Revision") != wantRev ||
-						r.Header.Get("X-Dat9-Expected-Resource") != n.ResourceID {
-						t.Errorf("successor PUT preconditions = (rev=%q res=%q), want (rev=%q res=%q)",
-							r.Header.Get("X-Dat9-Expected-Revision"), r.Header.Get("X-Dat9-Expected-Resource"), wantRev, n.ResourceID)
+						r.Header.Get("X-Dat9-Expected-Resource") != wantRes {
+						t.Errorf("successor PUT #%d preconditions = (rev=%q res=%q), want (rev=%q res=%q)",
+							attempt, r.Header.Get("X-Dat9-Expected-Revision"), r.Header.Get("X-Dat9-Expected-Resource"), wantRev, wantRes)
+					}
+					if tc.replaceAfterRebase {
+						if attempt == 1 {
+							// Transient failure after S2 rebased onto rev 2, followed by
+							// replacing the pathname with a new inode at the same rev 2.
+							b.Remove("/file")
+							b.Seed("/file", []byte("r1"))
+							fReq := httptest.NewRequest(http.MethodPut, "/v1/fs/file", strings.NewReader("foreign"))
+							b.ServeHTTP(httptest.NewRecorder(), fReq)
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+						if n, ok := b.Node("/file"); !ok || r.Header.Get("X-Dat9-Expected-Resource") != n.ResourceID {
+							w.WriteHeader(http.StatusPreconditionFailed)
+							return
+						}
 					}
 					r.Body = io.NopCloser(bytes.NewReader(body))
 					r.ContentLength = int64(len(body))
@@ -6045,6 +6070,15 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 				}
 				return
 			}
+			if tc.replaceAfterRebase {
+				if err := wb.queue.PathTerminalFailure("/file"); !errors.Is(err, client.ErrResourceMismatch) {
+					t.Fatalf("terminal failure = %v, want resource mismatch", err)
+				}
+				if got.ResourceID == reserved.ResourceID || got.Rev != 2 || got.Mode != 0o644 || string(got.Data) != "foreign" || putV2Count.Load() != 2 {
+					t.Fatalf("replacement overwritten: node=%+v putV2=%d", got, putV2Count.Load())
+				}
+				return
+			}
 			if err := wb.queue.PathTerminalFailure("/file"); err != nil {
 				t.Fatalf("unexpected terminal failure: %v", err)
 			}
@@ -6064,26 +6098,33 @@ func TestQueuedCreateSuccessorInheritsCheckpoint(t *testing.T) {
 func TestCloseSyncCacheModeCreateLostAck(t *testing.T) {
 	const initial = "private"
 	for _, tc := range []struct {
-		name           string
-		truncate       bool
-		chmodAfter     bool
-		transientRetry bool
-		foreignEdit    bool
-		spillToQueue   bool
-		wantErr        error
-		wantData       string
-		wantMode       uint32
-		wantRev        int64
-		wantPuts       int
-		wantSetAttrs   int
+		name               string
+		truncate           bool
+		chmodAfter         bool
+		transientRetry     bool
+		chmodAfterRetry    bool
+		replaceAfterRebase bool
+		restageAfterRebase bool
+		foreignEdit        bool
+		spillToQueue       bool
+		wantErr            error
+		wantData           string
+		wantMode           uint32
+		wantRev            int64
+		wantResourceID     string
+		wantPuts           int
+		wantSetAttrs       int
 	}{
-		{name: "append-after-lost-put", wantData: "private-more!", wantMode: 0o600, wantRev: 3, wantPuts: 2},
-		{name: "truncate-zero-after-lost-put", truncate: true, wantData: "", wantMode: 0o600, wantRev: 3, wantPuts: 2},
-		{name: "append-after-lost-put-with-chmod", chmodAfter: true, wantData: "private-more!", wantMode: 0o640, wantRev: 3, wantPuts: 2, wantSetAttrs: 1},
-		{name: "append-after-lost-put-then-transient-retry", transientRetry: true, wantData: "private-more!-v3", wantMode: 0o600, wantRev: 3, wantPuts: 3, wantSetAttrs: 1},
-		{name: "append-after-lost-put-foreign-edit", foreignEdit: true, wantErr: client.ErrConflict, wantData: "foreign", wantMode: 0o600, wantRev: 2, wantPuts: 1},
-		{name: "truncate-zero-after-lost-put-foreign-edit", truncate: true, foreignEdit: true, wantErr: client.ErrConflict, wantData: "foreign", wantMode: 0o600, wantRev: 2, wantPuts: 1},
-		{name: "cache-to-queue-handoff", spillToQueue: true, wantData: "private-spilled", wantMode: 0o600, wantRev: 3, wantPuts: 2},
+		{name: "append-after-lost-put", wantData: "private-more!", wantMode: 0o600, wantRev: 3, wantResourceID: "original", wantPuts: 2},
+		{name: "truncate-zero-after-lost-put", truncate: true, wantData: "", wantMode: 0o600, wantRev: 3, wantResourceID: "original", wantPuts: 2},
+		{name: "append-after-lost-put-with-chmod", chmodAfter: true, wantData: "private-more!", wantMode: 0o640, wantRev: 3, wantResourceID: "original", wantPuts: 2, wantSetAttrs: 1},
+		{name: "append-after-lost-put-then-transient-retry", transientRetry: true, restageAfterRebase: true, wantData: "private-more!-v3", wantMode: 0o600, wantRev: 3, wantResourceID: "original", wantPuts: 3},
+		{name: "append-after-lost-put-transient-then-chmod", transientRetry: true, restageAfterRebase: true, chmodAfterRetry: true, wantData: "private-more!-v3", wantMode: 0o640, wantRev: 3, wantResourceID: "original", wantPuts: 3, wantSetAttrs: 1},
+		{name: "rebased-retry-replacement", transientRetry: true, replaceAfterRebase: true, wantErr: client.ErrResourceMismatch, wantData: "foreign", wantMode: 0o644, wantRev: 2, wantResourceID: "replacement", wantPuts: 3},
+		{name: "rebased-successor-replacement", transientRetry: true, replaceAfterRebase: true, restageAfterRebase: true, wantErr: client.ErrResourceMismatch, wantData: "foreign", wantMode: 0o644, wantRev: 2, wantResourceID: "replacement", wantPuts: 3},
+		{name: "append-after-lost-put-foreign-edit", foreignEdit: true, wantErr: client.ErrConflict, wantData: "foreign", wantMode: 0o600, wantRev: 2, wantResourceID: "original", wantPuts: 1},
+		{name: "truncate-zero-after-lost-put-foreign-edit", truncate: true, foreignEdit: true, wantErr: client.ErrConflict, wantData: "foreign", wantMode: 0o600, wantRev: 2, wantResourceID: "original", wantPuts: 1},
+		{name: "cache-to-queue-handoff", spillToQueue: true, wantData: "private-spilled", wantMode: 0o600, wantRev: 3, wantResourceID: "original", wantPuts: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -6118,6 +6159,10 @@ func TestCloseSyncCacheModeCreateLostAck(t *testing.T) {
 						w.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
+					if r.Header.Get("X-Dat9-Expected-Resource") != n.ResourceID {
+						w.WriteHeader(http.StatusPreconditionFailed)
+						return
+					}
 					if n.Rev != expected {
 						w.WriteHeader(http.StatusConflict)
 						return
@@ -6142,6 +6187,11 @@ func TestCloseSyncCacheModeCreateLostAck(t *testing.T) {
 				case r.Method == http.MethodGet:
 					_, _ = w.Write(n.Data)
 				case r.URL.Path == "/v2/meta/setattr":
+					if !tc.chmodAfter && !tc.chmodAfterRetry {
+						t.Errorf("unsolicited mode mutation: %s %s", r.Method, r.URL)
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
 					req := readCreateSetAttr(t, r)
 					if req.NodeID != "original" || req.Mode == nil {
 						t.Errorf("unexpected setattr: %+v", req)
@@ -6225,17 +6275,42 @@ func TestCloseSyncCacheModeCreateLostAck(t *testing.T) {
 				if err := h.Flush(ctx); err == nil {
 					t.Fatal("expected transient 503 on second Flush")
 				}
-				if err := h.Write(ctx, int64(len("private-more!")), []byte("-v3")); err != nil {
-					t.Fatal(err)
+				if tc.replaceAfterRebase {
+					mu.Lock()
+					n = testbackend.Node{Rev: 2, ResourceID: "replacement", Mode: 0o644, Data: []byte("foreign")}
+					mu.Unlock()
+				}
+				if tc.chmodAfterRetry {
+					if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/file", Handle: h, HasMode: true, Mode: 0o640, Size: -1}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.restageAfterRebase {
+					if err := h.Write(ctx, int64(len("private-more!")), []byte("-v3")); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 
-			err = h.Flush(ctx)
+			if tc.replaceAfterRebase && !tc.restageAfterRebase {
+				// Retry the rebased staged entry directly without restaging.
+				err = wb.uploader.UploadSync(ctx, "/file")
+			} else {
+				err = h.Flush(ctx)
+			}
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("Flush = %v, want %v (requests=%v)", err, tc.wantErr, rec.snapshot())
 			}
-			if tc.wantErr == nil {
-				if !tc.chmodAfter && !tc.transientRetry {
+			if tc.wantErr != nil {
+				if rec.count("CREATE") != 1 || rec.count("PUT") != tc.wantPuts || rec.count("CHMOD") != 0 || rec.count("SETATTR") != tc.wantSetAttrs {
+					t.Fatalf("unexpected requests: %v (want CREATE=1 PUT=%d CHMOD=0 SETATTR=%d)", rec.snapshot(), tc.wantPuts, tc.wantSetAttrs)
+				}
+				relErr := h.Release(ctx)
+				if tc.replaceAfterRebase && !errors.Is(relErr, client.ErrResourceMismatch) {
+					t.Fatalf("Release after replacement = %v, want resource mismatch", relErr)
+				}
+			} else {
+				if !tc.chmodAfter && !tc.chmodAfterRetry {
 					checkSettledCreate(t, h, tc.wantRev, "original")
 				}
 				if err := h.Release(ctx); err != nil {
@@ -6247,17 +6322,14 @@ func TestCloseSyncCacheModeCreateLostAck(t *testing.T) {
 				if tc.spillToQueue && wb.opts.Staging.Pending.HasPending("/file") {
 					t.Fatal("pending index entry remained after settled queue handoff")
 				}
-			} else {
-				_ = h.Release(ctx)
-			}
-
-			if rec.count("CREATE") != 1 || rec.count("PUT") != tc.wantPuts || rec.count("CHMOD") != 0 || rec.count("SETATTR") != tc.wantSetAttrs {
-				t.Fatalf("unexpected requests: %v (want CREATE=1 PUT=%d CHMOD=0 SETATTR=%d)", rec.snapshot(), tc.wantPuts, tc.wantSetAttrs)
+				if rec.count("CREATE") != 1 || rec.count("PUT") != tc.wantPuts || rec.count("CHMOD") != 0 || rec.count("SETATTR") != tc.wantSetAttrs {
+					t.Fatalf("unexpected requests: %v (want CREATE=1 PUT=%d CHMOD=0 SETATTR=%d)", rec.snapshot(), tc.wantPuts, tc.wantSetAttrs)
+				}
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if n.Rev != tc.wantRev || string(n.Data) != tc.wantData || n.Mode != tc.wantMode || n.ResourceID != "original" {
-				t.Fatalf("remote node = %+v, want rev=%d data=%q mode=%o id=original", n, tc.wantRev, tc.wantData, tc.wantMode)
+			if n.Rev != tc.wantRev || string(n.Data) != tc.wantData || n.Mode != tc.wantMode || n.ResourceID != tc.wantResourceID {
+				t.Fatalf("remote node = %+v, want rev=%d data=%q mode=%o id=%q", n, tc.wantRev, tc.wantData, tc.wantMode, tc.wantResourceID)
 			}
 		})
 	}
