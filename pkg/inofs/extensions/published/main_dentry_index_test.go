@@ -377,3 +377,225 @@ func TestD8ExchangeAliases(t *testing.T) {
 		requireErr(t, "after exchange", r.CheckBindBusy(ctx, "/deps"), want)
 	}
 }
+
+type renameEventMain struct {
+	*fakeMain
+	duringRename func()
+}
+
+func (m *renameEventMain) Rename(ctx context.Context, oldParent uint64, oldName string, newParent uint64, newName string, flags uint32) error {
+	if m.duringRename != nil {
+		m.duringRename()
+	}
+	return m.fakeMain.Rename(ctx, oldParent, oldName, newParent, newName, flags)
+}
+
+func TestD8RenameWithLostAlias(t *testing.T) {
+	for _, op := range []struct {
+		name, from, to string
+		flags          uint32
+	}{
+		{"rename", "outside", "moved", 0},
+		{"exchange source", "outside", "moved", inofs.RenameExchange},
+		{"exchange destination", "moved", "outside", inofs.RenameExchange},
+	} {
+		for _, when := range []string{"before", "during"} {
+			t.Run(op.name+"/"+when, func(t *testing.T) {
+				ctx := t.Context()
+				main := newFakeMain()
+				dir := seedMainDir(t, main, inofs.RootIno, "deps")
+				seedFile(t, main.mem, inofs.RootIno, "outside", "data")
+				events := inofs.NewEventHub()
+				hook := &renameEventMain{fakeMain: main}
+				r := newTestRouter(t, hook, func(c *Config) {
+					c.MainEvents = events
+				})
+				if op.flags == inofs.RenameExchange {
+					seedFile(t, main.mem, inofs.RootIno, "moved", "other")
+					if _, err := r.Lookup(ctx, inofs.RootIno, "moved"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := r.Lookup(ctx, inofs.RootIno, "deps"); err != nil {
+					t.Fatal(err)
+				}
+				file, err := r.Lookup(ctx, inofs.RootIno, "outside")
+				if err != nil || file.Nlink != 1 {
+					t.Fatalf("initial lookup = %+v, %v, want a single link", file, err)
+				}
+				f, err := r.Open(ctx, file.Ino, uint32(os.O_RDWR))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = f.Release(ctx) }()
+				inside, err := r.Link(ctx, file.Ino, dir.Ino, "inside")
+				if err != nil || inside.Ino != file.Ino || inside.Nlink != 2 {
+					t.Fatalf("link = %+v, %v, want inode %d with two links", inside, err, file.Ino)
+				}
+				requireErr(t, "known inside alias", r.CheckBindBusy(ctx, "/deps"), inofs.ErrBusy)
+				lose := func() {
+					events.Publish(inofs.CacheEvent{Kind: inofs.EventDirChanged, ParentIno: dir.Ino})
+				}
+				if when == "during" {
+					hook.duringRename = lose
+				} else {
+					lose()
+					requireErr(t, "lost alias", r.CheckBindBusy(ctx, "/deps"), inofs.ErrBusy)
+				}
+				if err := r.Rename(ctx, inofs.RootIno, op.from, inofs.RootIno, op.to, op.flags); err != nil {
+					t.Fatal(err)
+				}
+				// Check Main directly so the router cannot refresh the moved entry.
+				live, err := main.mem.Lookup(ctx, dir.Ino, "inside")
+				if err != nil || live.Ino != file.Ino || live.Nlink != 2 {
+					t.Fatalf("inside after rename = %+v, %v, want original inode with two links", live, err)
+				}
+				if _, err := r.ResolveBindingPath(ctx, "/deps"); err != nil {
+					t.Fatal(err)
+				}
+				paths, unknown := r.index.aliases(file.Ino, 64)
+				if len(paths) != 1 || paths[0] != "/moved" || !unknown {
+					t.Errorf("aliases = %v, unknown = %v, want [/moved] with a lost alias", paths, unknown)
+				}
+				requireErr(t, "preflight", r.CheckBindBusy(ctx, "/deps"), inofs.ErrBusy)
+				requireErr(t, "idle recheck", r.CheckBindBusy(ctx, "/deps"), inofs.ErrBusy)
+
+				if err := main.mem.Unlink(ctx, dir.Ino, "inside"); err != nil {
+					t.Fatal(err)
+				}
+				moved, err := r.Lookup(ctx, inofs.RootIno, "moved")
+				if err != nil || moved.Ino != file.Ino || moved.Nlink != 1 {
+					t.Fatalf("moved lookup = %+v, %v, want original inode with one link", moved, err)
+				}
+				requireErr(t, "fresh single-link proof", r.CheckBindBusy(ctx, "/deps"), nil)
+			})
+		}
+	}
+}
+
+func TestD8FailedRenameKeepsBothNames(t *testing.T) {
+	ctx := t.Context()
+	main := newFakeMain()
+	r := newTestRouter(t, main, nil)
+	for _, name := range []string{"src", "dst"} {
+		seedFile(t, main.mem, inofs.RootIno, name, name)
+		if _, err := r.Lookup(ctx, inofs.RootIno, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireErr(t, "no replace", r.Rename(ctx, inofs.RootIno, "src", inofs.RootIno, "dst", inofs.RenameNoReplace), inofs.ErrExist)
+	requireErr(t, "missing exchange target", r.Rename(ctx, inofs.RootIno, "src", inofs.RootIno, "missing", inofs.RenameExchange), inofs.ErrNotFound)
+	for _, name := range []string{"src", "dst"} {
+		attr, err := main.mem.Lookup(ctx, inofs.RootIno, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths, unknown := r.index.aliases(attr.Ino, 64)
+		if unknown || len(paths) != 1 || paths[0] != "/"+name {
+			t.Fatalf("after failed rename of %s: paths=%v unknown=%v", name, paths, unknown)
+		}
+	}
+}
+
+func TestD8SingleLinkEvictionAfterRename(t *testing.T) {
+	ctx := t.Context()
+	main := newFakeMain()
+	file := seedFile(t, main.mem, inofs.RootIno, "original", "data")
+	r := newTestRouter(t, main, func(c *Config) { c.MaxDentryEdges = 1 })
+	if _, err := r.Lookup(ctx, inofs.RootIno, "original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Rename(ctx, inofs.RootIno, "original", inofs.RootIno, "moved", 0); err != nil {
+		t.Fatal(err)
+	}
+	other := seedFile(t, main.mem, inofs.RootIno, "other", "data")
+	r.RecordKernelEntry(inofs.RootIno, other.Ino, "other")
+	if paths, _ := r.index.aliases(file.Ino, 64); len(paths) != 0 {
+		t.Fatalf("expected eviction, still indexed %v", paths)
+	}
+	if r.index.needsLinkProof(file.Ino) {
+		t.Fatal("eviction lost the single-link evidence retained across rename")
+	}
+}
+
+func TestD8RenameWithStaleDestination(t *testing.T) {
+	ctx := t.Context()
+	main := newFakeMain()
+	dir := seedMainDir(t, main, inofs.RootIno, "deps")
+	file := seedFile(t, main.mem, dir.Ino, "inside", "data")
+	r := newTestRouter(t, main, nil)
+	for _, key := range []dentryKey{{inofs.RootIno, "deps"}, {dir.Ino, "inside"}} {
+		if _, err := r.Lookup(ctx, key.parent, key.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.Link(ctx, file.Ino, inofs.RootIno, "outside"); err != nil {
+		t.Fatal(err)
+	}
+	// The destination disappeared before its invalidation reached the router.
+	if err := main.mem.Unlink(ctx, inofs.RootIno, "outside"); err != nil {
+		t.Fatal(err)
+	}
+	r.recordMainOpen(file.Ino, true)
+	defer r.releaseMainOpen(file.Ino, true)
+	requireErr(t, "move", r.Rename(ctx, dir.Ino, "inside", inofs.RootIno, "outside", 0), nil)
+	attr, err := r.Lookup(ctx, inofs.RootIno, "outside")
+	if err != nil || attr.Ino != file.Ino || attr.Nlink != 1 {
+		t.Fatalf("outside = %+v, %v, want original inode with one link", attr, err)
+	}
+	requireErr(t, "old name gone", r.CheckBindBusy(ctx, "/deps"), nil)
+}
+
+func TestPublishedShadowedWriteAfterRenameWithStaleDestination(t *testing.T) {
+	ctx := t.Context()
+	main := newFakeMain()
+	dir := seedMainDir(t, main, inofs.RootIno, "deps")
+	file := seedFile(t, main.mem, dir.Ino, "inside", "data")
+	for _, name := range []string{"a", "b"} {
+		if _, err := main.mem.Link(ctx, file.Ino, inofs.RootIno, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	branch := newFakeBranch()
+	r := newTestRouter(t, main, nil, branch)
+	for _, key := range []dentryKey{{inofs.RootIno, "deps"}, {dir.Ino, "inside"}} {
+		if _, err := r.Lookup(ctx, key.parent, key.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.PinIno(file.Ino)
+	defer r.UnpinIno(file.Ino)
+	requireErr(t, "bind with only a lookup pin", r.CheckBindBusy(ctx, "/deps"), nil)
+	bindTestTarget(t, r, branch, "/deps")
+
+	src, err := r.Lookup(ctx, inofs.RootIno, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := r.Open(ctx, src.Ino, uint32(os.O_RDWR))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Release(ctx) }()
+
+	// A dentry revalidation can finish its adapter notification after Unlink.
+	dst, err := r.Lookup(ctx, inofs.RootIno, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireErr(t, "unlink destination", r.Unlink(ctx, inofs.RootIno, "b"), nil)
+	r.RecordKernelEntry(inofs.RootIno, dst.Ino, "b")
+	_, err = r.Lookup(ctx, inofs.RootIno, "b")
+	requireErr(t, "rename target lookup", err, inofs.ErrNotFound)
+	requireErr(t, "move a to b", r.Rename(ctx, inofs.RootIno, "a", inofs.RootIno, "b", 0), nil)
+	if _, err := f.WriteAt(ctx, 0, []byte("live")); err != nil {
+		t.Fatalf("write while b exists: %v", err)
+	}
+	requireErr(t, "unlink last outside alias", r.Unlink(ctx, inofs.RootIno, "b"), nil)
+	_, err = f.WriteAt(ctx, 0, []byte("bad!"))
+	requireErr(t, "write with only the shadowed alias", err, inofs.ErrReadOnly)
+	var buf [4]byte
+	if n, err := main.mem.ReadAt(ctx, file.Ino, 0, buf[:]); err != nil || string(buf[:n]) != "live" {
+		t.Fatalf("Main contents = %q, %v, want live", buf[:n], err)
+	}
+}

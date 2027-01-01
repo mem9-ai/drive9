@@ -1035,26 +1035,19 @@ func (r *Router) Rename(ctx context.Context, oldParent uint64, oldName string, n
 	if r.main == nil {
 		return inofs.ErrNoSys
 	}
-	srcIno, srcDir, srcNlink := r.index.source(oldState.mainIno, oldName)
-	var dstIno uint64
-	var dstDir bool
-	var dstNlink uint32
-	if flags&inofs.RenameExchange != 0 {
-		dstIno, dstDir, dstNlink = r.index.source(newState.mainIno, newName)
-	}
-	err = r.main.Rename(ctx, oldState.mainIno, oldName, newState.mainIno, newName, flags)
+	oldKey := dentryKey{oldState.mainIno, oldName}
+	newKey := dentryKey{newState.mainIno, newName}
+	src, dst := r.index.renameSources(oldKey, newKey, flags&inofs.RenameExchange != 0)
+	err = r.main.Rename(ctx, oldKey.parent, oldKey.name, newKey.parent, newKey.name, flags)
 	if err != nil {
 		return r.observeMainError(err)
 	}
-	r.index.removeKey(oldState.mainIno, oldName)
-	r.index.removeKey(newState.mainIno, newName)
-	if dstIno != 0 {
-		r.index.record(oldState.mainIno, oldName, dstIno, dstDir, dstNlink)
-		r.inheritMainMark(oldState.mainIno, dstIno)
+	r.index.rename(oldKey, newKey, src, dst)
+	if dst != nil {
+		r.inheritMainMark(oldState.mainIno, dst.child)
 	}
-	if srcIno != 0 {
-		r.index.record(newState.mainIno, newName, srcIno, srcDir, srcNlink)
-		r.inheritMainMark(newState.mainIno, srcIno)
+	if src != nil {
+		r.inheritMainMark(newState.mainIno, src.child)
 	}
 	return nil
 }

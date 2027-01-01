@@ -169,17 +169,15 @@ func (idx *mainDentryIndex) record(parent uint64, name string, child uint64, isD
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	key := dentryKey{parent: parent, name: name}
-	// Only a fresh, complete alias set can clear lost-link uncertainty.
-	if !isDir && nlink > 0 && idx.incomplete[child] {
-		count := len(idx.byChild[child])
-		if _, seen := idx.byChild[child][key]; !seen {
-			count++
-		}
-		if count == int(nlink) {
-			delete(idx.incomplete, child)
-		}
+	idx.recordEdgeLocked(dentryKey{parent, name}, child, isDir, nlink)
+	// Only an observation can clear uncertainty about previously seen hardlinks.
+	if !isDir && nlink > 0 && idx.incomplete[child] && int(nlink) == len(idx.byChild[child]) {
+		delete(idx.incomplete, child)
 	}
+	idx.enforceLimitsLocked()
+}
+
+func (idx *mainDentryIndex) recordEdgeLocked(key dentryKey, child uint64, isDir bool, nlink uint32) {
 	if existing := idx.edges[key]; existing != nil {
 		if existing.child == child {
 			existing.isDir = existing.isDir || isDir
@@ -200,9 +198,8 @@ func (idx *mainDentryIndex) record(parent uint64, name string, child uint64, isD
 		idx.byChild[child] = make(map[dentryKey]struct{}, 1)
 	}
 	idx.byChild[child][key] = struct{}{}
-	idx.nodeRefs[parent]++
+	idx.nodeRefs[key.parent]++
 	idx.nodeRefs[child]++
-	idx.enforceLimitsLocked()
 }
 
 func (idx *mainDentryIndex) removeEdgeLocked(rec *dentryRecord) {
@@ -331,13 +328,31 @@ func (idx *mainDentryIndex) clear() {
 	idx.mu.Unlock()
 }
 
-func (idx *mainDentryIndex) source(parent uint64, name string) (uint64, bool, uint32) {
+// Only the record identity and immutable child can be used outside idx.mu.
+func (idx *mainDentryIndex) renameSources(oldKey, newKey dentryKey, exchange bool) (src, dst *dentryRecord) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	if rec := idx.edges[dentryKey{parent: parent, name: name}]; rec != nil {
-		return rec.child, rec.isDir, rec.nlink
+	if exchange {
+		dst = idx.edges[newKey]
 	}
-	return 0, false, 0
+	return idx.edges[oldKey], dst
+}
+
+func (idx *mainDentryIndex) rename(oldKey, newKey dentryKey, src, dst *dentryRecord) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	// Move both names together without replaying cached link counts as observations.
+	idx.removeEdgeLocked(idx.edges[oldKey])
+	idx.removeEdgeLocked(idx.edges[newKey])
+	move := func(key dentryKey, rec *dentryRecord) {
+		if rec == nil || key.parent == 0 || rec.child == key.parent {
+			return
+		}
+		idx.recordEdgeLocked(key, rec.child, rec.isDir, rec.nlink)
+	}
+	move(oldKey, dst)
+	move(newKey, src)
+	idx.enforceLimitsLocked()
 }
 
 func (idx *mainDentryIndex) aliases(ino uint64, maxPaths int) ([]string, bool) {
