@@ -223,7 +223,9 @@ func (idx *PendingIndex) RecoverFromDisk() error {
 		// A reservation advances the WAL without changing Generation.
 		// A surviving conflict marker still outranks that reservation.
 		if current, ok := idx.items[meta.Path]; ok && (current.Generation > meta.Generation ||
-			current.Generation == meta.Generation && current.HasCreate() && meta.Kind == PendingNew && current.Mtime.After(meta.Mtime)) {
+			current.Generation == meta.Generation &&
+				(current.HasCreate() && meta.Kind == PendingNew || current.ReservedOverwriteResource() != "" && meta.Kind == PendingOverwrite) &&
+				current.Mtime.After(meta.Mtime)) {
 			if current.Generation > maxGen {
 				maxGen = current.Generation
 			}
@@ -1479,15 +1481,19 @@ func (idx *PendingIndex) RecordCreateIfGeneration(remotePath string, putGen uint
 }
 
 // RecordCreateAttemptIfGeneration records the image about to be uploaded
-// against a reserved create so a restaged successor can verify whether it
-// landed after a lost reply.
+// against a reserved create (or rebased reserved overwrite) so a restaged
+// successor can verify whether it landed after a lost reply.
 func (idx *PendingIndex) RecordCreateAttemptIfGeneration(remotePath string, putGen uint64, size int64, sum [sha256.Size]byte) error {
 	pl := idx.acquirePathLock(remotePath)
 	defer idx.releasePathLock(remotePath, pl)
 
 	idx.mu.RLock()
 	meta := idx.items[remotePath]
-	if meta == nil || meta.PutGen() != putGen || !meta.HasCreate() || meta.CreatedRev <= 0 {
+	if meta == nil || meta.PutGen() != putGen {
+		idx.mu.RUnlock()
+		return fmt.Errorf("pending create attempt: %s generation %d replaced", remotePath, putGen)
+	}
+	if _, _, _, ok := meta.ReservedBase(); !ok {
 		idx.mu.RUnlock()
 		return fmt.Errorf("pending create attempt: %s generation %d replaced", remotePath, putGen)
 	}
@@ -1501,8 +1507,9 @@ func (idx *PendingIndex) RecordCreateAttemptIfGeneration(remotePath string, putG
 	return idx.publishMode(updated, journal)
 }
 
-// RebaseCreatedLandingIfGeneration advances a reserved create to an overwrite
-// at the verified landing revision while preserving PutGeneration.
+// RebaseCreatedLandingIfGeneration advances a reserved create (or rebased
+// reserved overwrite) to the verified landing revision while preserving
+// PutGeneration.
 func (idx *PendingIndex) RebaseCreatedLandingIfGeneration(remotePath string, putGen uint64, landedRev int64, resourceID string) error {
 	if landedRev <= 0 {
 		return fmt.Errorf("pending rebase create: %s invalid revision %d", remotePath, landedRev)
@@ -1512,7 +1519,11 @@ func (idx *PendingIndex) RebaseCreatedLandingIfGeneration(remotePath string, put
 
 	idx.mu.RLock()
 	meta := idx.items[remotePath]
-	if meta == nil || meta.PutGen() != putGen || !meta.HasCreate() || meta.CreatedRev <= 0 {
+	if meta == nil || meta.PutGen() != putGen {
+		idx.mu.RUnlock()
+		return fmt.Errorf("pending rebase create: %s generation %d replaced", remotePath, putGen)
+	}
+	if _, _, _, ok := meta.ReservedBase(); !ok {
 		idx.mu.RUnlock()
 		return fmt.Errorf("pending rebase create: %s generation %d replaced", remotePath, putGen)
 	}

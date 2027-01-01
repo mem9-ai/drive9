@@ -2,6 +2,7 @@ package writeback
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -68,10 +69,15 @@ func dirtyPartRanges(wb *writebuffer.WriteBuffer, size int64) []ByteRange {
 // handled=false falls through to the classic direct-PUT/multipart routing.
 func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry, apiPath string, expectedRevision int64) (int64, bool, error) {
 	// A reservation fixed the target's layout before the first upload.
-	// A changed cutoff or mount configuration cannot reroute a replay.
-	reserved := entry.created.Revision > 0
+	// A changed cutoff, mount configuration, or shrunk successor cannot reroute
+	// a replay away from the inode's sticky layout.
+	reservedLayout := entry.created.ContentLayout
+	if entry.created.Revision <= 0 {
+		reservedLayout = entry.reservedLayout
+	}
+	reserved := entry.created.Revision > 0 || reservedLayout != ""
 	if reserved {
-		if entry.created.ContentLayout != client.ContentLayoutExtent {
+		if reservedLayout != client.ContentLayoutExtent {
 			return 0, false, nil
 		}
 	} else if !cq.extentTakeoverEnabled() {
@@ -80,11 +86,15 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	// Overwrites reduced to zero bytes must still check whether the remote target
 	// already uses extent layout — classic 0-byte PUT is rejected on extent files.
 	if entry.Kind == staging.PendingOverwrite && entry.Size <= 0 && expectedRevision > 0 && cq.client != nil {
-		st, statErr := cq.client.StatCtx(ctx, apiPath)
-		if id, err := cq.overwriteModeResource(entry); err != nil || overwriteTargetChanged(id, st, statErr) {
-			return 0, true, client.ErrResourceMismatch
+		isExtent := reservedLayout == client.ContentLayoutExtent
+		if !isExtent {
+			st, statErr := cq.client.StatCtx(ctx, apiPath)
+			if id, err := cq.overwriteModeResource(entry); err != nil || overwriteTargetChanged(id, st, statErr) {
+				return 0, true, client.ErrResourceMismatch
+			}
+			isExtent = statErr == nil && st != nil && st.ContentLayout == client.ContentLayoutExtent
 		}
-		if statErr == nil && st != nil && st.ContentLayout == client.ContentLayoutExtent {
+		if isExtent {
 			var landedRev int64
 			landedID := ""
 			ectx := client.WithCompletedRevisionSink(ctx, &landedRev)
@@ -117,9 +127,13 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	var st *client.StatResult
 	var statErr error
 	if reserved {
-		// A write-only create already identified the empty target and layout.
+		// A write-only create already identified the target and sticky layout.
 		// A separate HEAD would require a read grant.
-		st = &client.StatResult{ContentLayout: entry.created.ContentLayout, Revision: entry.created.Revision}
+		st = &client.StatResult{
+			ContentLayout: reservedLayout,
+			Revision:      expectedRevision,
+			ResourceID:    cmp.Or(entry.created.ResourceID, entry.reservedResourceID),
+		}
 	} else {
 		st, statErr = cq.client.StatCtx(ctx, apiPath)
 	}
@@ -173,7 +187,7 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	ectx = client.WithCompletedResourceSink(ectx, &landedID)
 	start := time.Now()
 	var upErr error
-	if extentTarget && len(entry.DirtyRanges) > 0 {
+	if extentTarget && !reserved && len(entry.DirtyRanges) > 0 {
 		upErr = cq.commitExtentPatch(ectx, apiPath, entry, ra, st.Size, expectedRevision)
 	} else if replacedEmpty {
 		// The removal above leaves the path absent: publish as a create

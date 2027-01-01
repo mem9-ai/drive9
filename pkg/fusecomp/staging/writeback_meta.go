@@ -281,6 +281,22 @@ func (m *WriteBackMeta) ReservedOverwriteResource() string {
 	return m.BaseResourceID
 }
 
+// ReservedBase returns the conditional base revision, inode ID, and confirmed
+// creation mode when this entry is bound to a reserved create (either still
+// PendingNew or already rebased to a reserved PendingOverwrite).
+func (m *WriteBackMeta) ReservedBase() (int64, string, *uint32, bool) {
+	if m == nil {
+		return 0, "", nil, false
+	}
+	if m.HasCreate() && m.CreatedRev > 0 {
+		return m.CreatedRev, m.CreatedResourceID, m.CreatedMode, true
+	}
+	if id := m.ReservedOverwriteResource(); id != "" && m.BaseRev > 0 {
+		return m.BaseRev, id, m.CreatedMode, true
+	}
+	return 0, "", nil, false
+}
+
 // HasCreate reports whether this upload must resume a checkpointed create.
 func (m *WriteBackMeta) HasCreate() bool {
 	return m.Kind == PendingNew && (m.CreateID != "" || m.CreatedRev > 0)
@@ -299,10 +315,14 @@ func (m *WriteBackMeta) CreatedFile() client.CreateFileResult {
 	}
 }
 
-// CreatedAttempt returns the image last sent against the reserved create,
-// if a content upload was already started before this payload was restaged.
+// CreatedAttempt returns the image last sent against a reserved create (or
+// rebased reserved overwrite), if a content upload was already started before
+// this payload was restaged.
 func (m *WriteBackMeta) CreatedAttempt() (int64, [sha256.Size]byte, bool) {
-	if m == nil || !m.HasCreate() || m.CreatedRev <= 0 || m.CreatedSentSize <= 0 || m.CreatedSentSHA256 == "" {
+	if m == nil || m.CreatedSentSize < 0 || m.CreatedSentSHA256 == "" {
+		return 0, [sha256.Size]byte{}, false
+	}
+	if _, _, _, ok := m.ReservedBase(); !ok {
 		return 0, [sha256.Size]byte{}, false
 	}
 	raw, err := hex.DecodeString(m.CreatedSentSHA256)
@@ -360,14 +380,13 @@ func (m *WriteBackMeta) WithRebasedCreatedLanding(landedRev int64, resourceID st
 	}
 	updated.Kind = PendingOverwrite
 	updated.BaseRev = landedRev
-	updated.BaseResourceID = cmp.Or(resourceID, m.CreatedResourceID)
+	updated.BaseResourceID = cmp.Or(resourceID, m.CreatedResourceID, m.BaseResourceID)
 	updated.CreateID = ""
 	updated.CreatedRev = 0
 	updated.CreatedResourceID = ""
-	updated.CreatedLayout = ""
-	// Keep CreatedMode so retries stay pinned to BaseResourceID even when
-	// HasMode was retired, and successor snapshots know the creation mode
-	// already landed on this inode.
+	// Keep CreatedLayout and CreatedMode so retries and shrunk successors
+	// stay pinned to BaseResourceID and the inode's sticky layout, and
+	// successor snapshots know the creation mode already landed.
 	updated.CreatedSentSize = 0
 	updated.CreatedSentSHA256 = ""
 	return updated
@@ -416,6 +435,9 @@ func (m *WriteBackMeta) inheritFromPrevious(prev *WriteBackMeta) {
 		m.BaseResourceID = prev.BaseResourceID
 		if prev.CreatedMode != nil {
 			m.CreatedMode = new(*prev.CreatedMode)
+			m.CreatedLayout = prev.CreatedLayout
+			m.CreatedSentSize = prev.CreatedSentSize
+			m.CreatedSentSHA256 = prev.CreatedSentSHA256
 			if m.DefaultModeOnly || (m.HasMode && m.Mode&posixPermissionModeMask == *prev.CreatedMode&posixPermissionModeMask) {
 				m.Mode = 0
 				m.HasMode = false
@@ -1195,15 +1217,19 @@ func (c *WriteBackCache) RecordCreateIfGeneration(remotePath string, putGen uint
 }
 
 // RecordCreateAttemptIfGeneration records the image about to be uploaded
-// against a reserved create so a restaged successor can verify whether it
-// landed after a lost reply.
+// against a reserved create (or rebased reserved overwrite) so a restaged
+// successor can verify whether it landed after a lost reply.
 func (c *WriteBackCache) RecordCreateAttemptIfGeneration(remotePath string, putGen uint64, size int64, sum [sha256.Size]byte) error {
 	pl := c.AcquirePathLock(remotePath)
 	defer c.ReleasePathLock(remotePath, pl)
 
 	c.mu.Lock()
 	meta := c.metas[remotePath]
-	if meta == nil || meta.PutGen() != putGen || !meta.HasCreate() || meta.CreatedRev <= 0 {
+	if meta == nil || meta.PutGen() != putGen {
+		c.mu.Unlock()
+		return fmt.Errorf("writeback create attempt: %s generation %d replaced", remotePath, putGen)
+	}
+	if _, _, _, ok := meta.ReservedBase(); !ok {
 		c.mu.Unlock()
 		return fmt.Errorf("writeback create attempt: %s generation %d replaced", remotePath, putGen)
 	}
@@ -1215,8 +1241,9 @@ func (c *WriteBackCache) RecordCreateAttemptIfGeneration(remotePath string, putG
 	return c.persistMeta(updated)
 }
 
-// RebaseCreatedLandingIfGeneration advances a reserved create to an overwrite
-// at the verified landing revision without changing Generation or PutGeneration.
+// RebaseCreatedLandingIfGeneration advances a reserved create (or rebased
+// reserved overwrite) to the verified landing revision without changing
+// Generation or PutGeneration.
 func (c *WriteBackCache) RebaseCreatedLandingIfGeneration(remotePath string, putGen uint64, landedRev int64, resourceID string) error {
 	if landedRev <= 0 {
 		return fmt.Errorf("writeback rebase create: %s invalid revision %d", remotePath, landedRev)
@@ -1226,7 +1253,11 @@ func (c *WriteBackCache) RebaseCreatedLandingIfGeneration(remotePath string, put
 
 	c.mu.Lock()
 	meta := c.metas[remotePath]
-	if meta == nil || meta.PutGen() != putGen || !meta.HasCreate() || meta.CreatedRev <= 0 {
+	if meta == nil || meta.PutGen() != putGen {
+		c.mu.Unlock()
+		return fmt.Errorf("writeback rebase create: %s generation %d replaced", remotePath, putGen)
+	}
+	if _, _, _, ok := meta.ReservedBase(); !ok {
 		c.mu.Unlock()
 		return fmt.Errorf("writeback rebase create: %s generation %d replaced", remotePath, putGen)
 	}

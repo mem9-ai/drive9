@@ -87,6 +87,8 @@ type CommitEntry struct {
 	createID                  string
 	created                   client.CreateFileResult
 	reservedResourceID        string
+	reservedLayout            client.ContentLayout
+	reservedMode              *uint32
 	createdAttemptSize        int64
 	createdAttemptSum         [sha256.Size]byte
 	createdAttemptValid       bool
@@ -133,6 +135,16 @@ type CommitEntry struct {
 
 func (entry *CommitEntry) putGen() uint64 {
 	return cmp.Or(entry.pendingPutGen, entry.PendingIndexGen)
+}
+
+func (entry *CommitEntry) reservedBase() (int64, string, *uint32, client.ContentLayout, bool) {
+	if entry.created.Revision > 0 {
+		return entry.created.Revision, entry.created.ResourceID, entry.created.Mode, entry.created.ContentLayout, true
+	}
+	if entry.Kind == staging.PendingOverwrite && entry.reservedResourceID != "" && entry.BaseRev > 0 {
+		return entry.BaseRev, entry.reservedResourceID, entry.reservedMode, entry.reservedLayout, true
+	}
+	return 0, "", nil, "", false
 }
 
 // CommitSuccessFunc is called after a commit queue entry is successfully
@@ -1785,7 +1797,12 @@ func (cq *CommitQueue) pendingEntry(path string, recovering bool) *CommitEntry {
 		entry.createdAttemptSize, entry.createdAttemptSum, entry.createdAttemptValid = meta.CreatedAttempt()
 	} else if id := meta.ReservedOverwriteResource(); id != "" {
 		entry.reservedResourceID = id
+		entry.reservedLayout = meta.CreatedLayout
+		if meta.CreatedMode != nil {
+			entry.reservedMode = new(*meta.CreatedMode)
+		}
 		entry.DisableAutoResolveLWW = true
+		entry.createdAttemptSize, entry.createdAttemptSum, entry.createdAttemptValid = meta.CreatedAttempt()
 	}
 	if cq.shadows != nil && !cq.shadows.Has(path) {
 		// Shadow file missing — prune orphaned pending index entry so
@@ -2466,6 +2483,9 @@ func (cq *CommitQueue) commitOne(entry *CommitEntry) {
 func (cq *CommitQueue) entrySHA256(ctx context.Context, entry *CommitEntry) ([sha256.Size]byte, error) {
 	// Hash the exact upload image. Drop the shadow lock before network I/O
 	// and success cleanup, including on a spilled upload.
+	if entry.Size == 0 {
+		return sha256.Sum256(nil), nil
+	}
 	if entry.payloadBound {
 		if int64(len(entry.payload)) != entry.Size {
 			return [sha256.Size]byte{}, errCommitPayloadStale
@@ -2488,12 +2508,12 @@ func (cq *CommitQueue) entrySHA256(ctx context.Context, entry *CommitEntry) ([sh
 	return [sha256.Size]byte(d.Sum(nil)), nil
 }
 
-func (cq *CommitQueue) verifyReservedUpload(ctx context.Context, entry *CommitEntry) (int64, error) {
+func (cq *CommitQueue) verifyReservedUpload(ctx context.Context, entry *CommitEntry, baseRev int64, baseRes string, baseMode *uint32) (int64, error) {
 	sum, err := cq.entrySHA256(ctx, entry)
 	if err != nil {
 		return 0, err
 	}
-	return verifySelfLanding(ctx, cq.client, cq.remotePath(entry.Path), entry.Size, sum, entry.created.Revision, entry.created.ResourceID, entry.created.Mode)
+	return verifySelfLanding(ctx, cq.client, cq.remotePath(entry.Path), entry.Size, sum, baseRev, baseRes, baseMode)
 }
 
 func (cq *CommitQueue) batchConfigSnapshot() commitBatchConfig {
@@ -3178,7 +3198,7 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 
 	var selfSum [sha256.Size]byte
 	var selfSumValid bool
-	if entry.created.Revision > 0 && entry.created.Mode != nil && entry.createdAttemptValid && !entry.createdAttemptMatchesSelf {
+	if baseRev, baseRes, baseMode, baseLayout, ok := entry.reservedBase(); ok && baseMode != nil && entry.createdAttemptValid && !entry.createdAttemptMatchesSelf {
 		differs := entry.Size != entry.createdAttemptSize
 		if !differs {
 			sum, err := cq.entrySHA256(ctx, entry)
@@ -3191,30 +3211,30 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		if !differs {
 			entry.createdAttemptMatchesSelf = true
 		} else {
-			if entry.created.ResourceID == "" {
+			if baseRes == "" {
 				return 0, client.ErrResourceMismatch
 			}
-			rev, verr := verifySelfLanding(ctx, cq.client, apiPath, entry.createdAttemptSize, entry.createdAttemptSum, entry.created.Revision, entry.created.ResourceID, entry.created.Mode)
-			if verr != nil {
+			rev, verr := verifySelfLanding(ctx, cq.client, apiPath, entry.createdAttemptSize, entry.createdAttemptSum, baseRev, baseRes, baseMode)
+			if verr != nil && (entry.Size <= 0 || !client.IsForbidden(verr)) {
 				return 0, verr
 			}
-			if rev > 0 {
+			if verr == nil && rev > 0 {
 				if cq.index != nil && entry.putGen() != 0 {
-					if err := cq.index.RebaseCreatedLandingIfGeneration(entry.Path, entry.putGen(), rev, entry.created.ResourceID); err != nil {
+					if err := cq.index.RebaseCreatedLandingIfGeneration(entry.Path, entry.putGen(), rev, baseRes); err != nil {
 						return 0, err
 					}
 				}
-				rebasedID := entry.created.ResourceID
-				if entry.HasMode && entry.created.Mode != nil &&
-					remoteChmodMode(entry.Mode) == remoteChmodMode(*entry.created.Mode) {
+				if entry.HasMode && remoteChmodMode(entry.Mode) == remoteChmodMode(*baseMode) {
 					entry.Mode = 0
 					entry.HasMode = false
 				}
 				entry.Kind = staging.PendingOverwrite
 				entry.BaseRev = rev
-				entry.BaseResourceID = rebasedID
-				entry.reservedResourceID = rebasedID
-				entry.LandedResourceID = rebasedID
+				entry.BaseResourceID = baseRes
+				entry.reservedResourceID = baseRes
+				entry.reservedLayout = baseLayout
+				entry.reservedMode = new(*baseMode)
+				entry.LandedResourceID = baseRes
 				entry.createID = ""
 				entry.created = client.CreateFileResult{}
 				entry.createdAttemptSize = 0
@@ -3248,24 +3268,25 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 			return entry.created.Revision, nil
 		}
 		expectedRevision = entry.created.Revision
-		if entry.created.ResourceID != "" && !entry.createdAttemptMatchesSelf {
-			if !selfSumValid {
-				sum, err := cq.entrySHA256(ctx, entry)
-				if err != nil {
-					return 0, err
-				}
-				selfSum = sum
+	}
+
+	if _, baseRes, _, _, ok := entry.reservedBase(); ok && baseRes != "" && !entry.createdAttemptMatchesSelf {
+		if !selfSumValid {
+			sum, err := cq.entrySHA256(ctx, entry)
+			if err != nil {
+				return 0, err
 			}
-			if cq.index != nil && entry.putGen() != 0 {
-				if err := cq.index.RecordCreateAttemptIfGeneration(entry.Path, entry.putGen(), entry.Size, selfSum); err != nil {
-					return 0, err
-				}
-			}
-			entry.createdAttemptSize = entry.Size
-			entry.createdAttemptSum = selfSum
-			entry.createdAttemptValid = true
-			entry.createdAttemptMatchesSelf = true
+			selfSum = sum
 		}
+		if cq.index != nil && entry.putGen() != 0 {
+			if err := cq.index.RecordCreateAttemptIfGeneration(entry.Path, entry.putGen(), entry.Size, selfSum); err != nil {
+				return 0, err
+			}
+		}
+		entry.createdAttemptSize = entry.Size
+		entry.createdAttemptSum = selfSum
+		entry.createdAttemptValid = true
+		entry.createdAttemptMatchesSelf = true
 	}
 
 	expectedRes, err := cq.overwriteModeResource(entry)
@@ -3284,12 +3305,12 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 	if err == nil && expectedRes != "" && entry.LandedResourceID != expectedRes {
 		return 0, client.ErrResourceMismatch
 	}
-	if entry.created.Revision > 0 && errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) {
-		// A lost response leaves the next PUT fenced at the empty revision.
+	if baseRev, baseRes, baseMode, baseLayout, ok := entry.reservedBase(); ok && errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) {
+		// A lost response leaves the next PUT fenced at the prior revision.
 		// Both workers and CommitNow must prove equality before settling it.
-		if landed, verifyErr := cq.verifyReservedUpload(ctx, entry); landed > 0 {
+		if landed, verifyErr := cq.verifyReservedUpload(ctx, entry, baseRev, baseRes, baseMode); landed > 0 {
 			entry.ClassicObsEpoch = 0
-			entry.ExtentCommitted = entry.created.ContentLayout == client.ContentLayoutExtent
+			entry.ExtentCommitted = baseLayout == client.ContentLayoutExtent
 			entry.modeRetryRev = &landed
 			return landed, nil
 		} else if client.IsTransientWriteError(verifyErr) {

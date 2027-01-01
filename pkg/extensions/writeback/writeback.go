@@ -12030,10 +12030,10 @@ func (h *bufferingHandle) commitReaderOptHook(
 		// establish a new conditional base.
 		if resID := create.created.ResourceID; create.sentValid && (size != create.sentSize || streamSum != create.sentSum) {
 			rev, err := verifySelfLanding(ctx, w.opts.Client, rp, create.sentSize, create.sentSum, create.created.Revision, resID, &create.mode)
-			if err != nil {
+			if err != nil && (size <= 0 || !client.IsForbidden(err)) {
 				return 0, err
 			}
-			if rev > 0 {
+			if err == nil && rev > 0 {
 				h.mu.Lock()
 				h.baseRev, h.resourceID = rev, resID
 				h.isNew, h.create = false, nil
@@ -12833,6 +12833,9 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 				pendingMeta.BaseResourceID = resourceID
 				if cacheMeta.CreatedMode != nil {
 					pendingMeta.CreatedMode = new(*cacheMeta.CreatedMode)
+					pendingMeta.CreatedLayout = cacheMeta.CreatedLayout
+					pendingMeta.CreatedSentSize = cacheMeta.CreatedSentSize
+					pendingMeta.CreatedSentSHA256 = cacheMeta.CreatedSentSHA256
 					if defaultModeOnly || (pendingMeta.HasMode && pendingMeta.Mode&posixPermissionModeMask == *cacheMeta.CreatedMode&posixPermissionModeMask) {
 						pendingMeta.Mode = 0
 						pendingMeta.HasMode = false
@@ -12904,7 +12907,12 @@ func (h *bufferingHandle) stageAndEnqueueOpt(ctx context.Context, durable, journ
 				entry.BaseRev = meta.BaseRev
 				entry.BaseResourceID = id
 				entry.reservedResourceID = id
+				entry.reservedLayout = meta.CreatedLayout
+				if meta.CreatedMode != nil {
+					entry.reservedMode = new(*meta.CreatedMode)
+				}
 				entry.DisableAutoResolveLWW = true
+				entry.createdAttemptSize, entry.createdAttemptSum, entry.createdAttemptValid = meta.CreatedAttempt()
 			} else if entry.Kind == staging.PendingNew && meta.Kind == staging.PendingOverwrite && meta.BaseRev > 0 {
 				entry.Kind = meta.Kind
 				entry.BaseRev = meta.BaseRev
