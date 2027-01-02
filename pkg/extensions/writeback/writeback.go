@@ -495,9 +495,14 @@ type inlineCreate struct {
 	seq       uint64
 	createID  string
 	created   client.CreateFileResult
+	rebased   bool
 	sentSize  int64
 	sentSum   [sha256.Size]byte
 	sentValid bool
+}
+
+func (c *inlineCreate) ownsReservation() bool {
+	return c != nil && (c.createID != "" || c.rebased)
 }
 
 type bufferingHandle struct {
@@ -7008,7 +7013,7 @@ func (h *bufferingHandle) flushOwnState(ctx context.Context) (err error) {
 		dirty, unlinked, truncPending := h.dirty, h.unlinked, h.trunc && h.buf == nil
 		conflictErr := h.unresolvedConflictErrLocked()
 		retryMode, retryCreate := h.retryMode, h.isNew && h.stagedToCache
-		reserved := h.create != nil && h.create.createID != ""
+		reserved := h.create.ownsReservation()
 		commitSize := h.syncWaitDeadlineSizeLocked()
 		large := h.buf != nil && h.buf.Size() >= commitInlineStreamThreshold
 		h.mu.Unlock()
@@ -11686,11 +11691,11 @@ func (r *bufferReader) ReadAt(p []byte, off int64) (int, error) {
 // inlineCreateLocked snapshots creation permissions independently of later
 // explicit chmods. Only a missing file has an absence precondition.
 func (h *bufferingHandle) inlineCreateLocked() *inlineCreate {
-	if !h.isNew || h.baseRev != 0 {
-		return nil
-	}
 	if h.create != nil {
 		return new(*h.create)
+	}
+	if !h.isNew || h.baseRev != 0 {
+		return nil
 	}
 	if h.modeSeq != 0 || !shouldApplyRemoteMode(staging.PendingNew, h.hasPendingMode, h.pendingMode) {
 		return nil
@@ -12019,6 +12024,7 @@ func (h *bufferingHandle) commitReaderOptHook(
 	verifyCreate := func() (int64, error) {
 		return verifySelfLanding(ctx, w.opts.Client, rp, size, streamSum, create.created.Revision, create.created.ResourceID, &create.mode)
 	}
+	var priorReadErr error
 	if create != nil && create.created.Revision > 0 && create.created.ModeApplied(remoteChmodMode(create.mode)) {
 		if create.created.ResourceID == "" {
 			// Without a reserved inode identity, a replacement carrying the
@@ -12026,27 +12032,33 @@ func (h *bufferingHandle) commitReaderOptHook(
 			return 0, client.ErrResourceMismatch
 		}
 		// If the buffer changed after a lost PUT reply (including a truncate
-		// to zero), only the attempted image on the reserved inode can
-		// establish a new conditional base.
+		// to zero or a second lost reply after a rebase), only the attempted
+		// image on the reserved inode can establish a new conditional base.
 		if resID := create.created.ResourceID; create.sentValid && (size != create.sentSize || streamSum != create.sentSum) {
 			rev, err := verifySelfLanding(ctx, w.opts.Client, rp, create.sentSize, create.sentSum, create.created.Revision, resID, &create.mode)
-			if err != nil && (size <= 0 || !client.IsForbidden(err)) {
-				return 0, err
-			}
-			if err == nil && rev > 0 {
+			if err != nil {
+				if size <= 0 || !client.IsForbidden(err) {
+					return 0, mapErr(err)
+				}
+				priorReadErr = err
+			} else if rev > 0 {
+				create.created.Revision = rev
+				create.createID = ""
+				create.rebased = true
+				create.sentSize, create.sentSum, create.sentValid = 0, [sha256.Size]byte{}, false
 				h.mu.Lock()
 				h.baseRev, h.resourceID = rev, resID
-				h.isNew, h.create = false, nil
+				h.isNew = false
+				h.create = new(*create)
 				if h.modeSeq == create.seq {
 					h.pendingMode, h.hasPendingMode, h.retryMode = 0, false, false
 				}
 				h.mu.Unlock()
-				create = nil
 				emptyCreate = false
 				expectedRev = rev
 				ctx = client.WithExpectedResource(ctx, resID)
 			}
-		} else if size > 0 {
+		} else if size > 0 || create.rebased {
 			if rev, err := verifyCreate(); rev > 0 || errors.Is(err, client.ErrResourceMismatch) || errors.Is(err, client.ErrConflict) {
 				return rev, err
 			}
@@ -12064,20 +12076,22 @@ func (h *bufferingHandle) commitReaderOptHook(
 			}
 			h.mu.Unlock()
 		}
-		err := createForUpload(ctx, w.opts.Client, rp, client.ContentLayoutSingle, create.mode, size == 0, &create.createID, &create.created, func() error {
-			saveCreate()
-			return nil
-		})
-		if err != nil {
-			return 0, mapErr(err)
-		}
-		if size == 0 {
-			w.bumpUnlinkWatchSeq(path)
-			return create.created.Revision, nil
+		if !create.rebased {
+			err := createForUpload(ctx, w.opts.Client, rp, client.ContentLayoutSingle, create.mode, size == 0, &create.createID, &create.created, func() error {
+				saveCreate()
+				return nil
+			})
+			if err != nil {
+				return 0, mapErr(err)
+			}
+			if size == 0 {
+				w.bumpUnlinkWatchSeq(path)
+				return create.created.Revision, nil
+			}
 		}
 		expectedRev = create.created.Revision
 		ctx = client.WithExpectedResource(ctx, create.created.ResourceID)
-		if create.created.ResourceID != "" {
+		if create.created.ResourceID != "" && priorReadErr == nil {
 			create.sentSize, create.sentSum, create.sentValid = size, streamSum, true
 			saveCreate()
 		}
@@ -12146,10 +12160,13 @@ func (h *bufferingHandle) commitReaderOptHook(
 		if werr != nil {
 			if errors.Is(werr, client.ErrConflict) {
 				if create != nil {
+					if priorReadErr != nil {
+						return 0, mapErr(priorReadErr)
+					}
 					// A stale preflight can miss a committed PUT. Never rebase
 					// a reservation onto a newer revision and write over it.
-					if rev, err := verifyCreate(); rev > 0 || errors.Is(err, client.ErrResourceMismatch) {
-						return rev, err
+					if rev, err := verifyCreate(); rev > 0 || errors.Is(err, client.ErrResourceMismatch) || client.IsForbidden(err) {
+						return rev, mapErr(err)
 					}
 					return 0, mapErr(werr)
 				}
@@ -13233,7 +13250,7 @@ func (h *bufferingHandle) commitLocked(ctx context.Context) error {
 		}
 		return nil
 	}
-	reserved := h.create != nil && h.create.createID != ""
+	reserved := h.create.ownsReservation()
 	h.mu.Unlock()
 	if err := h.finishStreaming(ctx); err != nil {
 		return err

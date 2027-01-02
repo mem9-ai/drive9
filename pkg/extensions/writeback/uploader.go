@@ -923,22 +923,27 @@ func (u *WriteBackUploader) overwriteModeResource(meta *staging.WriteBackMeta) (
 func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteBackMeta, data []byte, expectedRevision int64, created *client.CreateFileResult) (int64, error) {
 	path := u.remotePath(meta.Path)
 	sum := sha256.Sum256(data)
+	var priorReadErr error
 	if baseRev, baseRes, baseMode, ok := meta.ReservedBase(); ok && baseMode != nil {
 		// If the payload changed after an ambiguous reserved PUT (including a
 		// truncate to zero or a lost reply on a rebased successor), verify
 		// whether the previously attempted image landed on the reserved inode
 		// and rebase onto it before uploading. Under a write-only grant where
-		// HEAD is 403, still attempt a nonempty conditional PUT with the
-		// original preconditions so an uncommitted reservation stays writable.
+		// HEAD is 403, keep the earlier attempted digest intact and still
+		// attempt a nonempty conditional PUT with the original preconditions
+		// so an uncommitted reservation stays writable without discarding edits
+		// if the server answers 409.
 		if sentSize, sentSum, hasAttempt := meta.CreatedAttempt(); hasAttempt && (int64(len(data)) != sentSize || sum != sentSum) {
 			if baseRes == "" {
 				return 0, client.ErrResourceMismatch
 			}
 			rev, verr := verifySelfLanding(ctx, u.client, path, sentSize, sentSum, baseRev, baseRes, baseMode)
-			if verr != nil && (len(data) == 0 || !client.IsForbidden(verr)) {
-				return 0, verr
-			}
-			if verr == nil && rev > 0 {
+			if verr != nil {
+				if len(data) == 0 || !client.IsForbidden(verr) {
+					return 0, verr
+				}
+				priorReadErr = verr
+			} else if rev > 0 {
 				if err := u.cache.RebaseCreatedLandingIfGeneration(meta.Path, meta.PutGen(), rev, baseRes); err != nil {
 					return 0, err
 				}
@@ -968,12 +973,14 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 			meta.CreatedMode = new(*created.Mode)
 		}
 	}
-	if _, baseRes, _, ok := meta.ReservedBase(); ok && baseRes != "" {
-		if err := u.cache.RecordCreateAttemptIfGeneration(meta.Path, meta.PutGen(), int64(len(data)), sum); err != nil {
-			return 0, err
+	if priorReadErr == nil {
+		if _, baseRes, _, ok := meta.ReservedBase(); ok && baseRes != "" {
+			if err := u.cache.RecordCreateAttemptIfGeneration(meta.Path, meta.PutGen(), int64(len(data)), sum); err != nil {
+				return 0, err
+			}
+			meta.CreatedSentSize = int64(len(data))
+			meta.CreatedSentSHA256 = hex.EncodeToString(sum[:])
 		}
-		meta.CreatedSentSize = int64(len(data))
-		meta.CreatedSentSHA256 = hex.EncodeToString(sum[:])
 	}
 	expectedRes, err := u.overwriteModeResource(meta)
 	if err != nil {
@@ -988,10 +995,16 @@ func (u *WriteBackUploader) uploadData(ctx context.Context, meta *staging.WriteB
 		return 0, client.ErrResourceMismatch
 	}
 	if baseRev, baseRes, baseMode, ok := meta.ReservedBase(); ok && errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) {
+		if priorReadErr != nil {
+			// The earlier PUT's outcome could not be verified under a
+			// write-only grant; report the read refusal instead of a conflict
+			// so close-sync preserves the staged image and prior digest.
+			return 0, priorReadErr
+		}
 		// A lost reply can only be settled by reading back this exact
 		// image. Never rebase a reserved upload onto the conflict.
 		rev, verr := verifySelfLanding(ctx, u.client, path, int64(len(data)), sum, baseRev, baseRes, baseMode)
-		if client.IsTransientWriteError(verr) {
+		if client.IsTransientWriteError(verr) || client.IsForbidden(verr) {
 			return 0, verr
 		}
 		if verr == nil && rev > 0 {

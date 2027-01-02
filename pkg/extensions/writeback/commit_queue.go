@@ -3198,6 +3198,7 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 
 	var selfSum [sha256.Size]byte
 	var selfSumValid bool
+	var priorReadErr error
 	if baseRev, baseRes, baseMode, baseLayout, ok := entry.reservedBase(); ok && baseMode != nil && entry.createdAttemptValid && !entry.createdAttemptMatchesSelf {
 		differs := entry.Size != entry.createdAttemptSize
 		if !differs {
@@ -3215,10 +3216,12 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 				return 0, client.ErrResourceMismatch
 			}
 			rev, verr := verifySelfLanding(ctx, cq.client, apiPath, entry.createdAttemptSize, entry.createdAttemptSum, baseRev, baseRes, baseMode)
-			if verr != nil && (entry.Size <= 0 || !client.IsForbidden(verr)) {
-				return 0, verr
-			}
-			if verr == nil && rev > 0 {
+			if verr != nil {
+				if entry.Size <= 0 || !client.IsForbidden(verr) {
+					return 0, verr
+				}
+				priorReadErr = verr
+			} else if rev > 0 {
 				if cq.index != nil && entry.putGen() != 0 {
 					if err := cq.index.RebaseCreatedLandingIfGeneration(entry.Path, entry.putGen(), rev, baseRes); err != nil {
 						return 0, err
@@ -3270,23 +3273,25 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		expectedRevision = entry.created.Revision
 	}
 
-	if _, baseRes, _, _, ok := entry.reservedBase(); ok && baseRes != "" && !entry.createdAttemptMatchesSelf {
-		if !selfSumValid {
-			sum, err := cq.entrySHA256(ctx, entry)
-			if err != nil {
-				return 0, err
+	if priorReadErr == nil {
+		if _, baseRes, _, _, ok := entry.reservedBase(); ok && baseRes != "" && !entry.createdAttemptMatchesSelf {
+			if !selfSumValid {
+				sum, err := cq.entrySHA256(ctx, entry)
+				if err != nil {
+					return 0, err
+				}
+				selfSum = sum
 			}
-			selfSum = sum
-		}
-		if cq.index != nil && entry.putGen() != 0 {
-			if err := cq.index.RecordCreateAttemptIfGeneration(entry.Path, entry.putGen(), entry.Size, selfSum); err != nil {
-				return 0, err
+			if cq.index != nil && entry.putGen() != 0 {
+				if err := cq.index.RecordCreateAttemptIfGeneration(entry.Path, entry.putGen(), entry.Size, selfSum); err != nil {
+					return 0, err
+				}
 			}
+			entry.createdAttemptSize = entry.Size
+			entry.createdAttemptSum = selfSum
+			entry.createdAttemptValid = true
+			entry.createdAttemptMatchesSelf = true
 		}
-		entry.createdAttemptSize = entry.Size
-		entry.createdAttemptSum = selfSum
-		entry.createdAttemptValid = true
-		entry.createdAttemptMatchesSelf = true
 	}
 
 	expectedRes, err := cq.overwriteModeResource(entry)
@@ -3306,6 +3311,9 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 		return 0, client.ErrResourceMismatch
 	}
 	if baseRev, baseRes, baseMode, baseLayout, ok := entry.reservedBase(); ok && errors.Is(err, client.ErrConflict) && !errors.Is(err, client.ErrResourceMismatch) {
+		if priorReadErr != nil {
+			return 0, priorReadErr
+		}
 		// A lost response leaves the next PUT fenced at the prior revision.
 		// Both workers and CommitNow must prove equality before settling it.
 		if landed, verifyErr := cq.verifyReservedUpload(ctx, entry, baseRev, baseRes, baseMode); landed > 0 {
@@ -3313,7 +3321,7 @@ func (cq *CommitQueue) uploadEntry(ctx context.Context, entry *CommitEntry) (int
 			entry.ExtentCommitted = baseLayout == client.ContentLayoutExtent
 			entry.modeRetryRev = &landed
 			return landed, nil
-		} else if client.IsTransientWriteError(verifyErr) {
+		} else if client.IsTransientWriteError(verifyErr) || client.IsForbidden(verifyErr) {
 			return 0, verifyErr
 		}
 	}
