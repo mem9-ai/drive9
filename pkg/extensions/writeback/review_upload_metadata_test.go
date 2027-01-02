@@ -281,10 +281,20 @@ func TestCreateChmodRetrySyncDoesNotRepublishContent(t *testing.T) {
 			}
 			chain, wb := newUploadStack(t, handler, Options{Policy: policy, WriteCache: cache})
 			stopSSETestWriteback(t, wb)
+			// Close-sync sets a fresh file's mode at create. Exercise a
+			// post-upload chmod there by editing an existing file instead.
+			if policy == PolicyCloseSync {
+				b.Seed("/f", nil)
+			}
 			h := createModeFile(t, chain, "/f", 0o600)
 			want := []byte("content survives chmod retry")
 			if err := h.Write(ctx, 0, want); err != nil {
 				t.Fatal(err)
+			}
+			if policy == PolicyCloseSync {
+				if _, err := chain.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/f", Mode: 0o600, HasMode: true}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			firstErr := h.Flush(ctx)
 			if policy == PolicyWriteBack {

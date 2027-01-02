@@ -78,6 +78,10 @@ type StorageCapabilities struct {
 	// BatchWriteModeV1 promises atomic content+mode create, owner-only mode
 	// authorization, and the definite-rejection contract on BatchWriteResult.
 	BatchWriteModeV1 bool `json:"batch_write_mode_v1"`
+	// CreateModeV1 means POST ?create=1&mode= applies the requested mode
+	// on main and layer views, echoes mode and resource_id, and replays
+	// idempotently by X-Dat9-Create-Id.
+	CreateModeV1 bool `json:"create_mode_v1"`
 	// CompletionIdentityV1 promises that create and V2 upload-complete
 	// responses echo `resource_id` — the identity of the object the operation
 	// actually published. A caller that must bind later writes to that object
@@ -291,6 +295,13 @@ func isTransientHTTP2Error(err error) bool {
 func IsNotFound(err error) bool {
 	var se *StatusError
 	return errors.As(err, &se) && se.StatusCode == http.StatusNotFound
+}
+
+// IsPathNotFound reports a server-confirmed absence (HTTP 404 with code
+// PATH_NOT_FOUND), as returned by kind=file-if-match and kind=file-if-match-revision.
+func IsPathNotFound(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se.StatusCode == http.StatusNotFound && se.Code == "PATH_NOT_FOUND"
 }
 
 // IsForbidden reports whether err is an HTTP 403 StatusError.
@@ -785,6 +796,33 @@ func (c *Client) CachedCompletionIdentitySupported() bool {
 	return body != nil && body.StorageCapabilities != nil && body.StorageCapabilities.CompletionIdentityV1
 }
 
+// CheckCreateModeSupport reports whether the server advertises native
+// creation-time mode support (storage_capabilities.create_mode_v1).
+// Callers check this before publishing a non-default create so older servers
+// cannot leave behind a default-mode placeholder when a post-create chmod is
+// unsupported or denied.
+func (c *Client) CheckCreateModeSupport(ctx context.Context) error {
+	if c == nil {
+		return syscall.EOPNOTSUPP
+	}
+	body, err := c.tenantStatus(ctx)
+	if err != nil {
+		var se *StatusError
+		if errors.As(err, &se) {
+			switch se.StatusCode {
+			case http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed:
+				// Older servers may restrict status to owners or lack it entirely.
+				return syscall.EOPNOTSUPP
+			}
+		}
+		return err
+	}
+	if body.StorageCapabilities == nil || !body.StorageCapabilities.CreateModeV1 {
+		return syscall.EOPNOTSUPP
+	}
+	return nil
+}
+
 // ensureTenantStatus is the compatibility warm path. Legacy getters
 // intentionally ignore the concrete error and keep their zero-value fallback;
 // Migration preflight uses tenantStatus directly and never ignores failures.
@@ -1047,29 +1085,8 @@ func (c *Client) CreateFileCtx(ctx context.Context, path string) (int64, error) 
 // between, so binding its answer would let this descriptor write into a
 // stranger's file. Servers that predate the echo leave it empty.
 func (c *Client) CreateFileCreatedCtx(ctx context.Context, path string) (int64, string, error) {
-	req, err := c.newFSRequest(ctx, http.MethodPost, path, "?create=1", nil)
-	if err != nil {
-		return 0, "", err
-	}
-	resp, err := c.do(req)
-	if err != nil {
-		return 0, "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 300 {
-		return 0, "", readError(resp)
-	}
-	var result struct {
-		Revision   int64  `json:"revision"`
-		ResourceID string `json:"resource_id"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		if errors.Is(err, io.EOF) {
-			return 0, "", nil
-		}
-		return 0, "", fmt.Errorf("decode create file response: %w", err)
-	}
-	return result.Revision, result.ResourceID, nil
+	result, err := c.CreateFileWithModeCtx(ctx, path, ContentLayoutSingle, nil)
+	return result.Revision, result.ResourceID, err
 }
 
 // CreateExtentFileCreatedCtx creates an empty file requesting native extent
@@ -1079,34 +1096,77 @@ func (c *Client) CreateFileCreatedCtx(ctx context.Context, path string) (int64, 
 // falls back to `?create=1` with nativeExtent=false so the caller can track a
 // 0-byte placeholder and upgrade it on first write.
 func (c *Client) CreateExtentFileCreatedCtx(ctx context.Context, path string) (rev int64, resourceID string, nativeExtent bool, err error) {
-	req, err := c.newFSRequest(ctx, http.MethodPost, path, "?create=1&layout=extent", nil)
+	result, err := c.CreateFileWithModeCtx(ctx, path, ContentLayoutExtent, nil)
+	return result.Revision, result.ResourceID, result.ContentLayout == ContentLayoutExtent, err
+}
+
+// CreateFileResult describes the file created by this request. Older servers
+// may omit the identity, layout or applied mode.
+type CreateFileResult struct {
+	Revision      int64         `json:"revision"`
+	ResourceID    string        `json:"resource_id"`
+	ContentLayout ContentLayout `json:"content_layout"`
+	Mode          *uint32       `json:"mode"`
+}
+
+// ModeApplied reports whether the create response confirmed the requested permissions.
+func (r CreateFileResult) ModeApplied(mode uint32) bool {
+	return r.Mode != nil && *r.Mode == mode
+}
+
+type createIDKey struct{}
+
+// WithCreateID lets retries of the same file creation reuse its server-side identity.
+func WithCreateID(ctx context.Context, createID string) context.Context {
+	if createID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, createIDKey{}, createID)
+}
+
+// CreateFileWithModeCtx sets an optional initial mode, including explicit zero.
+// When mode is non-nil, it uses the must-understand ?create_mode=1 selector so
+// older servers reject the request before creating a default-mode placeholder.
+// An extent request without mode can fall back to a single-layout placeholder on old servers.
+func (c *Client) CreateFileWithModeCtx(ctx context.Context, path string, layout ContentLayout, mode *uint32) (CreateFileResult, error) {
+	query := "?create=1"
+	if mode != nil {
+		query = "?create_mode=1"
+	}
+	if layout == ContentLayoutExtent {
+		query += "&layout=extent"
+	}
+	if mode != nil {
+		query += "&mode=" + strconv.FormatUint(uint64(*mode), 10)
+	}
+	req, err := c.newFSRequest(ctx, http.MethodPost, path, query, nil)
 	if err != nil {
-		return 0, "", false, err
+		return CreateFileResult{}, err
+	}
+	if id, _ := ctx.Value(createIDKey{}).(string); id != "" {
+		req.Header.Set("X-Dat9-Create-Id", id)
 	}
 	resp, err := c.do(req)
 	if err != nil {
-		return 0, "", false, err
+		return CreateFileResult{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden {
-		rev, id, ferr := c.CreateFileCreatedCtx(ctx, path)
-		return rev, id, false, ferr
+	if layout == ContentLayoutExtent && mode == nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden) {
+		return c.CreateFileWithModeCtx(ctx, path, ContentLayoutSingle, mode)
 	}
 	if resp.StatusCode >= 300 {
-		return 0, "", false, readError(resp)
+		return CreateFileResult{}, readError(resp)
 	}
-	var result struct {
-		Revision      int64  `json:"revision"`
-		ResourceID    string `json:"resource_id"`
-		ContentLayout string `json:"content_layout"`
+	var result CreateFileResult
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil && !errors.Is(err, io.EOF) {
+		return CreateFileResult{}, fmt.Errorf("decode create file response: %w", err)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		if errors.Is(err, io.EOF) {
-			return 0, "", false, nil
+	if result.ResourceID != "" {
+		if out := completedResourceSinkOf(ctx); out != nil {
+			*out = result.ResourceID
 		}
-		return 0, "", false, fmt.Errorf("decode create extent file response: %w", err)
 	}
-	return result.Revision, result.ResourceID, ContentLayout(result.ContentLayout) == ContentLayoutExtent, nil
+	return result, nil
 }
 
 // Symlink creates a symbolic link at linkPath pointing to target.
@@ -1692,6 +1752,32 @@ func (c *Client) DeleteFileConditionalCtx(ctx context.Context, path string, expe
 	if expectedResourceID != "" {
 		req.Header.Set("X-Dat9-Expected-Resource", expectedResourceID)
 	}
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		return readError(resp)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDeleteSuccessBodyBytes))
+	return nil
+}
+
+// DeleteFileIfMatchRevisionCtx atomically unlinks a Main regular file only if
+// both its resource identity and revision still match (?kind=file-if-match-revision).
+// Servers that do not recognize this selector reject it with 400 rather than
+// dropping the preconditions.
+func (c *Client) DeleteFileIfMatchRevisionCtx(ctx context.Context, path string, expectedRev int64, expectedResourceID string) error {
+	if expectedRev <= 0 || expectedResourceID == "" {
+		return fmt.Errorf("conditional delete %s: expected revision and resource ID are required", path)
+	}
+	req, err := c.newFSRequest(ctx, http.MethodDelete, path, "?kind=file-if-match-revision", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Dat9-Expected-Revision", strconv.FormatInt(expectedRev, 10))
+	req.Header.Set("X-Dat9-Expected-Resource", expectedResourceID)
 	resp, err := c.do(req)
 	if err != nil {
 		return err

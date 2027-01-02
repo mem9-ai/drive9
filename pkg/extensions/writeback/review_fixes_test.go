@@ -87,6 +87,28 @@ func TestRetargetUpdatesLiveByPathAndPromotesSurvivingSibling(t *testing.T) {
 	}
 }
 
+func newMigratedModeWriteback(t *testing.T, apply func(uint32) int) *Writeback {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req client.V2MetaSetAttrRequest
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/meta/setattr" ||
+			json.NewDecoder(r.Body).Decode(&req) != nil || req.NodeID != "original" || req.Mode == nil {
+			t.Errorf("unexpected migrated chmod: %s %s %+v", r.Method, r.URL, req)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(apply(*req.Mode))
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	wb, err := New(Options{Policy: PolicyWriteBack, Client: client.New(srv.URL, "")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = wb.Stop(context.Background()) })
+	return wb
+}
+
 // Finding #6: Failed post-adoption chmod retains pendingMode and retries on
 // migrated Sync/Flush/Release until it succeeds.
 func TestPostAdoptionChmodFailureRetainedUntilMigratedSync(t *testing.T) {
@@ -94,29 +116,18 @@ func TestPostAdoptionChmodFailureRetainedUntilMigratedSync(t *testing.T) {
 	failChmod.Store(true)
 	var appliedMode atomic.Uint32
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := r.URL.Query()["chmod"]; ok {
-			if failChmod.Load() {
-				http.Error(w, "chmod unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			appliedMode.Store(0o755)
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
-			return
+	wb := newMigratedModeWriteback(t, func(mode uint32) int {
+		if failChmod.Load() {
+			return http.StatusServiceUnavailable
 		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	cl := client.New(srv.URL, "")
-	wb, err := New(Options{Policy: PolicyWriteBack, Client: cl})
-	if err != nil {
-		t.Fatal(err)
-	}
+		appliedMode.Store(mode)
+		return http.StatusOK
+	})
 	h := &bufferingHandle{
 		w:              wb,
 		path:           "/migrated.bin",
+		resourceID:     "original",
+		extent:         &noopExtentHandle{},
 		landed:         true,
 		pendingMode:    0o755,
 		hasPendingMode: true,
@@ -124,17 +135,7 @@ func TestPostAdoptionChmodFailureRetainedUntilMigratedSync(t *testing.T) {
 	wb.track(h)
 	defer wb.untrack(h)
 
-	stubExt := &noopExtentHandle{}
-	// Make retryPostUploadMode fail fast by canceling after initial attempts?
-	// Instead, arm pendingMode directly on an already-adopted handle or let
-	// flushMigratedMode run against failChmod=true then false.
-	h.mu.Lock()
-	h.extent = stubExt
-	h.mu.Unlock()
-
-	cctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if serr := h.Sync(cctx); serr == nil {
+	if serr := h.Sync(t.Context()); serr == nil {
 		t.Fatal("migrated Sync with failing deferred chmod must return error")
 	}
 	h.mu.Lock()
@@ -235,30 +236,14 @@ func TestReclaimEmptyOccupantFencesAgainstCompetingWriterAndDirs(t *testing.T) {
 
 // Finding #6 (ordering): Adoption-time deferred chmod (0644) must never
 // overwrite a newer acknowledged chmod (0600), whether adoption pauses before
-// entering flushMigratedMode or mid-flight inside ChmodCtx.
+// entering flushMigratedMode or mid-flight inside V2MetaSetAttr.
 func TestAdoptExtentHandleDoesNotOverwriteNewerAcknowledgedChmod(t *testing.T) {
 	t.Run("adoption-paused-before-flush", func(t *testing.T) {
 		var remoteMode atomic.Uint32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if _, ok := r.URL.Query()["chmod"]; ok {
-				var body struct {
-					Mode uint32 `json:"mode"`
-				}
-				_ = json.NewDecoder(r.Body).Decode(&body)
-				remoteMode.Store(body.Mode)
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{"status":"ok"}`))
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-
-		cl := client.New(srv.URL, "")
-		wb, err := New(Options{Policy: PolicyWriteBack, Client: cl})
-		if err != nil {
-			t.Fatal(err)
-		}
+		wb := newMigratedModeWriteback(t, func(mode uint32) int {
+			remoteMode.Store(mode)
+			return http.StatusOK
+		})
 		paused := make(chan struct{})
 		resume := make(chan struct{})
 		wb.testBeforeAdoptModeFlush = func() {
@@ -278,7 +263,7 @@ func TestAdoptExtentHandleDoesNotOverwriteNewerAcknowledgedChmod(t *testing.T) {
 
 		adoptDone := make(chan bool, 1)
 		go func() {
-			adoptDone <- wb.adoptExtentHandle(h, &noopExtentHandle{})
+			adoptDone <- wb.adoptExtentHandle(h, &noopExtentHandle{}, "original")
 		}()
 		<-paused
 
@@ -308,32 +293,16 @@ func TestAdoptExtentHandleDoesNotOverwriteNewerAcknowledgedChmod(t *testing.T) {
 		releaseFirst := make(chan struct{})
 		var once sync.Once
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if _, ok := r.URL.Query()["chmod"]; ok {
-				var body struct {
-					Mode uint32 `json:"mode"`
-				}
-				_ = json.NewDecoder(r.Body).Decode(&body)
-				if body.Mode == 0o644 {
-					once.Do(func() {
-						close(firstEntered)
-						<-releaseFirst
-					})
-				}
-				remoteMode.Store(body.Mode)
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{"status":"ok"}`))
-				return
+		wb := newMigratedModeWriteback(t, func(mode uint32) int {
+			if mode == 0o644 {
+				once.Do(func() {
+					close(firstEntered)
+					<-releaseFirst
+				})
 			}
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-
-		cl := client.New(srv.URL, "")
-		wb, err := New(Options{Policy: PolicyWriteBack, Client: cl})
-		if err != nil {
-			t.Fatal(err)
-		}
+			remoteMode.Store(mode)
+			return http.StatusOK
+		})
 		h := &bufferingHandle{
 			w:              wb,
 			path:           "/order2.bin",
@@ -346,9 +315,13 @@ func TestAdoptExtentHandleDoesNotOverwriteNewerAcknowledgedChmod(t *testing.T) {
 
 		adoptDone := make(chan bool, 1)
 		go func() {
-			adoptDone <- wb.adoptExtentHandle(h, &noopExtentHandle{})
+			adoptDone <- wb.adoptExtentHandle(h, &noopExtentHandle{}, "original")
 		}()
-		<-firstEntered
+		select {
+		case <-firstEntered:
+		case <-adoptDone:
+			t.Fatal("adoption finished without applying the deferred mode")
+		}
 
 		chmodDone := make(chan error, 1)
 		go func() {
@@ -358,7 +331,7 @@ func TestAdoptExtentHandleDoesNotOverwriteNewerAcknowledgedChmod(t *testing.T) {
 			}, nil)
 			chmodDone <- cerr
 		}()
-		// Give OpSetattr a moment to record modeSeq=2 and queue on modeMu.
+		// Give OpSetattr a moment to increment modeSeq and queue on modeMu.
 		time.Sleep(20 * time.Millisecond)
 		close(releaseFirst)
 
@@ -377,20 +350,11 @@ func TestAdoptExtentHandleDoesNotOverwriteNewerAcknowledgedChmod(t *testing.T) {
 // than claiming 0600 succeeded, while still clearing any impossible deferred
 // obligation so subsequent Sync/Release is not stranded.
 func TestMigratedExplicitChmodForbiddenPropagatesError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := r.URL.Query()["chmod"]; ok {
-			http.Error(w, `{"error":"chmod is owner-only"}`, http.StatusForbidden)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	cl := client.New(srv.URL, "")
-	wb, err := New(Options{Policy: PolicyWriteBack, Client: cl})
-	if err != nil {
-		t.Fatal(err)
-	}
+	var calls atomic.Int32
+	wb := newMigratedModeWriteback(t, func(uint32) int {
+		calls.Add(1)
+		return http.StatusForbidden
+	})
 	h := &bufferingHandle{
 		w:              wb,
 		path:           "/forbidden-migrated.bin",
@@ -402,7 +366,7 @@ func TestMigratedExplicitChmodForbiddenPropagatesError(t *testing.T) {
 	defer wb.untrack(h)
 
 	// Adoption drops the unapplyable pre-migration deferred mode without failing adoption.
-	if !wb.adoptExtentHandle(h, &noopExtentHandle{}) {
+	if !wb.adoptExtentHandle(h, &noopExtentHandle{}, "original") {
 		t.Fatal("adoptExtentHandle returned false")
 	}
 
@@ -411,7 +375,7 @@ func TestMigratedExplicitChmodForbiddenPropagatesError(t *testing.T) {
 		Kind: fs.OpSetAttr, Path: "/forbidden-migrated.bin", Handle: h,
 		HasMode: true, Mode: 0o600,
 	}, nil)
-	if cerr == nil || !client.IsForbidden(cerr) {
+	if fs.StatusOf(cerr) != gofuse.EACCES {
 		t.Fatalf("explicit forbidden chmod returned (res=%+v, err=%v), want 403 Forbidden error", res, cerr)
 	}
 	if res.Attr != nil {
@@ -421,6 +385,9 @@ func TestMigratedExplicitChmodForbiddenPropagatesError(t *testing.T) {
 	// Subsequent Sync must not be stranded by the rejected explicit chmod.
 	if serr := h.Sync(context.Background()); serr != nil {
 		t.Fatalf("Sync after denied explicit chmod: %v", serr)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("setattr calls = %d, want one deferred and one explicit", got)
 	}
 }
 

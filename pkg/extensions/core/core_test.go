@@ -204,7 +204,7 @@ func (b *fakeBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusOK)
 
-	case q.Has("create"):
+	case q.Has("create") || q.Has("create_mode"):
 		b.mu.Lock()
 		if b.files[p] != nil {
 			b.mu.Unlock()
@@ -714,6 +714,275 @@ func TestRootGetAttrFallsBackToListWhenStatForbidden(t *testing.T) {
 				t.Fatalf("non-root GetAttr err = nil, want EACCES")
 			}
 			srv.Close()
+		}
+	}
+}
+
+func TestCreateModeConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		mode         uint32
+		query, reply string
+		wantSetattrs int
+	}{
+		{"native", 0o600, "create_mode=1&mode=384", `{"revision":1,"resource_id":"id-1","mode":384}`, 0},
+		{"zero", 0, "create_mode=1&mode=0", `{"revision":1,"resource_id":"id-1","mode":0}`, 0},
+		{"default", 0o644, "create=1", `{"revision":1,"resource_id":"id-1"}`, 0},
+		{"unconfirmed-inode", 0o4755, "create_mode=1&mode=493", `{"revision":1,"resource_id":"id-1"}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var setattrs, creates int
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/status":
+					_, _ = io.WriteString(w, `{"storage_capabilities":{"create_mode_v1":true,"completion_identity_v1":true}}`)
+				case r.URL.RawQuery == tc.query:
+					creates++
+					_, _ = io.WriteString(w, tc.reply)
+				case r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr":
+					setattrs++
+					var req client.V2MetaSetAttrRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.NodeID != "id-1" ||
+						req.ExpectedRevision != 1 || req.Mode == nil || *req.Mode != tc.mode&0o777 {
+						t.Errorf("setattr = %+v, err = %v", req, err)
+					}
+					_, _ = io.WriteString(w, `{"attr":{"node_id":"id-1","revision":1}}`)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					http.Error(w, "unexpected", 400)
+				}
+			}))
+			t.Cleanup(ts.Close)
+			c, err := New(client.New(ts.URL, ""), Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := dispatch(t, c, &fs.Op{Kind: fs.OpCreate, Path: "/tmp", Kernel: &gofuse.CreateIn{},
+				Flags: syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, Mode: tc.mode, HasMode: true})
+			if err != nil || res.Attr == nil || res.Attr.Mode != tc.mode || creates != 1 || setattrs != tc.wantSetattrs {
+				t.Fatalf("create = %+v err=%v, creates=%d setattrs=%d", res.Attr, err, creates, setattrs)
+			}
+		})
+	}
+}
+
+func TestCreateModeFallbackPreservesInodeAndRollsBackDenied(t *testing.T) {
+	for _, kind := range []fs.OpKind{fs.OpCreate, fs.OpMknod} {
+		for _, tc := range []struct {
+			name       string
+			wantStatus gofuse.Status
+		}{
+			{"replaced-before-setattr", gofuse.Status(syscall.ESTALE)},
+			{"modified-before-setattr", gofuse.EIO},
+			{"setattr-denied-rollback", gofuse.EACCES},
+		} {
+			t.Run(fmt.Sprintf("%v/%s", kind, tc.name), func(t *testing.T) {
+				b := testbackend.NewBackend()
+				var chmodCalls, setattrs, matchRevDeletes int
+				var createdID string
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Query().Has("chmod"):
+						chmodCalls++
+						t.Errorf("unexpected pathname chmod: %s", r.URL)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					case r.Method == http.MethodDelete:
+						if r.URL.Query().Get("kind") != "file-if-match-revision" {
+							// Match real server contract: kind=file ignores preconditions.
+							t.Errorf("rollback used unsafe delete selector: %s", r.URL)
+							b.Remove("/file")
+							w.WriteHeader(http.StatusOK)
+							return
+						}
+						matchRevDeletes++
+					case r.URL.Query().Has("create") || r.URL.Query().Has("create_mode"):
+						// Advertise create_mode_v1, yet omit mode echo to force inode fallback.
+						b.Seed("/file", nil)
+						createdID = b.ObjectID("/file")
+						_ = json.NewEncoder(w).Encode(map[string]any{"revision": 1, "resource_id": createdID})
+						switch tc.name {
+						case "replaced-before-setattr":
+							// Remove and replace /file with a new 0644 inode before setattr arrives.
+							b.Remove("/file")
+							b.Seed("/file", []byte("foreign"))
+							b.SetNodeMode("/file", 0o644)
+						case "modified-before-setattr":
+							// Mutate the same inode in place (rev 1 -> 2) before setattr arrives.
+							putReq, _ := http.NewRequest(http.MethodPut, "/v1/fs/file", strings.NewReader("modified"))
+							putW := httptest.NewRecorder()
+							b.ServeHTTP(putW, putReq)
+						}
+						return
+					case r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr":
+						setattrs++
+						if tc.name == "setattr-denied-rollback" {
+							w.WriteHeader(http.StatusForbidden)
+							_, _ = io.WriteString(w, `{"code":"ACCESS_DENIED","errno":13,"message":"denied"}`)
+							return
+						}
+					}
+					b.ServeHTTP(w, r)
+				}))
+				t.Cleanup(ts.Close)
+				c, err := New(client.New(ts.URL, ""), Options{RemoteRoot: "/"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				op := &fs.Op{Kind: kind, Path: "/file", Mode: 0o600, HasMode: true}
+				if kind == fs.OpCreate {
+					op.Kernel = &gofuse.CreateIn{}
+					op.Flags = syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR
+				}
+				_, err = dispatch(t, c, op)
+				if fs.StatusOf(err) != tc.wantStatus || chmodCalls != 0 || setattrs != 1 || matchRevDeletes != 1 {
+					t.Fatalf("err=%v (status=%v want %v), chmods=%d setattrs=%d matchRevDeletes=%d", err, fs.StatusOf(err), tc.wantStatus, chmodCalls, setattrs, matchRevDeletes)
+				}
+				n, exists := b.Node("/file")
+				switch tc.name {
+				case "replaced-before-setattr":
+					if !exists || n.ResourceID == createdID || n.Mode != 0o644 || string(n.Data) != "foreign" {
+						t.Fatalf("replacement mutated or deleted: exists=%t node=%+v createdID=%q", exists, n, createdID)
+					}
+				case "modified-before-setattr":
+					if !exists || n.ResourceID != createdID || n.Rev <= 1 || string(n.Data) != "modified" {
+						t.Fatalf("in-place modified original lost: exists=%t node=%+v createdID=%q", exists, n, createdID)
+					}
+				default:
+					if exists {
+						t.Fatalf("denied create left default-mode placeholder behind: %+v", n)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestCreateModeLegacyMainRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		mode           uint32
+		hasMode, owner bool
+		wantStatus     gofuse.Status
+	}{
+		{"scoped-default", 0o644, true, false, gofuse.OK},
+		{"scoped-synthesized", 0, false, false, gofuse.OK},
+		{"scoped-local-setuid", 0o4644, true, false, gofuse.OK},
+		{"scoped-private", 0o600, true, false, gofuse.Status(syscall.EOPNOTSUPP)},
+		{"scoped-zero", 0, true, false, gofuse.Status(syscall.EOPNOTSUPP)},
+		{"owner-private", 0o600, true, true, gofuse.Status(syscall.EOPNOTSUPP)},
+		{"owner-zero", 0, true, true, gofuse.Status(syscall.EOPNOTSUPP)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := testbackend.NewBackend()
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/status" {
+					if r.Header.Get("Authorization") == "Bearer scoped" {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					_, _ = io.WriteString(w, `{"status":"ok","storage_capabilities":{"completion_identity_v1":true}}`)
+					return
+				}
+				if r.URL.Query().Has("create") {
+					// Old servers reject or ignore mode; non-default creates must not reach POST.
+					if r.URL.Query().Has("mode") {
+						t.Errorf("legacy create received mode: %s", r.URL.RawQuery)
+					}
+					r.URL.RawQuery = "create=1"
+				}
+				b.ServeHTTP(w, r)
+			}))
+			t.Cleanup(ts.Close)
+			cl := client.NewWithToken(ts.URL, "scoped")
+			if tc.owner {
+				cl = client.New(ts.URL, "owner")
+			}
+			c, err := New(cl, Options{RemoteRoot: "/"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := dispatch(t, c, &fs.Op{Kind: fs.OpCreate, Path: "/file", Kernel: &gofuse.CreateIn{},
+				Flags: syscall.O_CREAT | syscall.O_RDWR, Mode: tc.mode, HasMode: tc.hasMode})
+			if fs.StatusOf(err) != tc.wantStatus {
+				t.Fatalf("create err=%v, want status %v", err, tc.wantStatus)
+			}
+			n, exists := b.Node("/file")
+			posts := b.Requests()["POST /v1/fs/file"]
+			if tc.wantStatus != gofuse.OK {
+				if exists || posts != 0 {
+					t.Fatalf("refused create reached legacy handler: exists=%t posts=%d", exists, posts)
+				}
+			} else if !exists || n.Mode != 0o644 || posts != 1 || res.Attr == nil || res.Attr.Mode&0o777 != 0o644 {
+				t.Fatalf("create attr=%+v node=%+v posts=%d, want 0644 and 1 post", res.Attr, n, posts)
+			}
+		})
+	}
+}
+
+func TestCreateModeRollbackWriteOnlyLeavesNoFile(t *testing.T) {
+	for _, kind := range []fs.OpKind{fs.OpCreate, fs.OpMknod} {
+		for _, tc := range []struct {
+			name         string
+			rejectStatus int
+			wantStatus   gofuse.Status
+		}{
+			{"older-owner-400", http.StatusBadRequest, gofuse.Status(syscall.EOPNOTSUPP)},
+			{"older-scoped-403", http.StatusForbidden, gofuse.EACCES},
+		} {
+			t.Run(fmt.Sprintf("%v/%s", kind, tc.name), func(t *testing.T) {
+				b := testbackend.NewBackend()
+				var rolledBack bool
+				var setattrs, deletes int
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Path == "/v1/status":
+						// Warm before rollback: caches create_mode_v1: true.
+						_, _ = io.WriteString(w, `{"status":"ok","storage_capabilities":{"create_mode_v1":true,"completion_identity_v1":true}}`)
+						return
+					case rolledBack && r.Method == http.MethodPost && r.URL.Query().Has("create_mode"):
+						http.Error(w, `{"error":"unknown POST action"}`, tc.rejectStatus)
+						return
+					case r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr":
+						setattrs++
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, `{"code":"ACCESS_DENIED","errno":13,"message":"denied"}`)
+						return
+					case r.Method == http.MethodDelete:
+						deletes++
+						http.Error(w, `{"error":"delete denied"}`, http.StatusForbidden)
+						return
+					}
+					b.ServeHTTP(w, r)
+				}))
+				t.Cleanup(ts.Close)
+				cl := client.NewWithToken(ts.URL, "write-only")
+				if err := cl.CheckCreateModeSupport(t.Context()); err != nil {
+					t.Fatalf("warm status: %v", err)
+				}
+				rolledBack = true
+				c, err := New(cl, Options{RemoteRoot: "/"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, mode := range []uint32{0o600, 0} {
+					op := &fs.Op{Kind: kind, Path: fmt.Sprintf("/secret-%04o", mode), Mode: mode, HasMode: true}
+					if kind == fs.OpCreate {
+						op.Kernel = &gofuse.CreateIn{}
+						op.Flags = syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR
+					}
+					_, err = dispatch(t, c, op)
+					if fs.StatusOf(err) != tc.wantStatus {
+						t.Fatalf("mode %04o err=%v (status=%v want %v)", mode, err, fs.StatusOf(err), tc.wantStatus)
+					}
+					if _, exists := b.Node(op.Path); exists {
+						t.Fatalf("rolled-back write-only create left file %s", op.Path)
+					}
+				}
+				if setattrs != 0 || deletes != 0 {
+					t.Fatalf("unexpected setattrs=%d deletes=%d", setattrs, deletes)
+				}
+			})
 		}
 	}
 }

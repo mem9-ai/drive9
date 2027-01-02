@@ -48,7 +48,10 @@ func (b *Bridge) ShutdownCtx(ctx context.Context) error {
 }
 
 func (b *Bridge) hasUncommittedLocked(ino meta.Ino) bool {
-	if len(b.pending[ino]) > 0 || b.commitErr[ino] != nil {
+	if len(b.pending[ino]) > 0 || b.commitErr[ino] != nil || b.createIDs[ino] != "" {
+		return true
+	}
+	if _, ok := b.reservedCreate[ino]; ok {
 		return true
 	}
 	if _, ok := b.truncs[ino]; ok {
@@ -226,7 +229,7 @@ func (b *Bridge) ForgetInvalidatedPath(local string) {
 			continue
 		}
 		if strings.HasPrefix(p, prefix) && !b.isRetainedOrUncommittedLocked(i) {
-			delete(b.paths, i)
+			b.forgetInoLocked(i)
 		}
 	}
 }
@@ -303,7 +306,7 @@ func (b *Bridge) Drain(ctx context.Context) error {
 		if b.needsFreshIdentity(ino) {
 			unlock := b.lockCommit(ino)
 			if b.needsFreshIdentity(ino) {
-				if err := b.MaterializeEmpty(ctx, ino); err != nil && firstErr == nil {
+				if err := b.materializeEmptyLocked(ctx, ino); err != nil && firstErr == nil {
 					firstErr = err
 				}
 			}

@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/mem9-ai/drive9/internal/testbackend"
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/extent"
 	"github.com/mem9-ai/drive9/pkg/fs"
@@ -19,17 +23,23 @@ import (
 )
 
 func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
+	const total = 24
+	expected := make(map[string]string, total)
+	for i := range total {
+		expected[fmt.Sprintf("/uz/f%03d.txt", i)] = fmt.Sprintf("payload-%d", i)
+	}
 	var (
 		batchCalls atomic.Int32
 		chmodCalls atomic.Int32
 		mu         sync.Mutex
+		reserved   = make(map[string]uint32)
 		committed  = make(map[string]client.BatchWriteItem)
 	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+			_, _ = w.Write([]byte(`{"inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true,"create_mode_v1":true}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/fs:batch-write":
 			batchCalls.Add(1)
 			var req struct {
@@ -52,14 +62,39 @@ func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
-		case r.Method == http.MethodPost && r.URL.RawQuery == "chmod":
+		case r.Method == http.MethodPost && (r.URL.Query().Has("create") || r.URL.Query().Has("create_mode")):
+			// A singleton left outside the batch reserves its mode before PUT.
+			path := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			mode, err := strconv.ParseUint(r.URL.Query().Get("mode"), 10, 32)
+			if err != nil || mode > 0o777 {
+				t.Errorf("create %s: invalid mode %q", path, r.URL.Query().Get("mode"))
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			perm := uint32(mode)
+			mu.Lock()
+			reserved[path] = perm
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(client.CreateFileResult{Revision: 1, ResourceID: path, Mode: &perm})
+		case r.Method == http.MethodPost && r.URL.Query().Has("chmod"):
 			chmodCalls.Add(1)
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPut:
+			path := strings.TrimPrefix(r.URL.Path, "/v1/fs")
+			want, known := expected[path]
+			data, err := io.ReadAll(r.Body)
 			mu.Lock()
-			committed[r.URL.Path[len("/v1/fs"):]] = client.BatchWriteItem{Path: r.URL.Path[len("/v1/fs"):]}
+			mode, ok := reserved[path]
+			if !ok || !known || err != nil || string(data) != want {
+				mu.Unlock()
+				t.Errorf("PUT %s: reserved=%t data=%q err=%v, want %q", path, ok, data, err, want)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			delete(reserved, path)
+			committed[path] = client.BatchWriteItem{Path: path, Mode: mode, HasMode: true, Data: data}
 			mu.Unlock()
-			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]int{"revision": 2})
 		default:
 			w.WriteHeader(http.StatusOK)
 		}
@@ -79,19 +114,16 @@ func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
 		t.Fatal("expected CachedBatchWriteModeSupported() == true")
 	}
 
-	const total = 24
-	for i := 0; i < total; i++ {
-		p := fmt.Sprintf("/uz/f%03d.txt", i)
-		payload := []byte(fmt.Sprintf("payload-%d", i))
-		if _, _, err := cache.PutWithBaseRevAndModeAndLineageTimingsNoSync(p, payload, int64(len(payload)), staging.PendingNew, 0, 0o755, true, "", "", false); err != nil {
+	for p, payload := range expected {
+		if _, _, err := cache.PutWithBaseRevAndModeAndLineageTimingsNoSync(p, []byte(payload), int64(len(payload)), staging.PendingNew, 0, 0o755, true, "", "", false); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	uploader := NewWriteBackUploader(cl, cache, 1)
 	uploader.ConfigureBatchWrite(25*time.Millisecond, 64, client.MaxBatchWriteBytes)
-	for i := 0; i < total; i++ {
-		uploader.Submit(fmt.Sprintf("/uz/f%03d.txt", i))
+	for p := range expected {
+		uploader.Submit(p)
 	}
 	uploader.DrainAll()
 
@@ -102,10 +134,14 @@ func TestWriteBackUploader_AutoBatchWriteWithAtomicMode(t *testing.T) {
 		t.Fatalf("chmodCalls = %d, want 0 (mode committed atomically in batch-write)", chmodCalls.Load())
 	}
 	mu.Lock()
-	if len(committed) != total {
-		t.Fatalf("committed %d files, want %d", len(committed), total)
+	if len(committed) != total || len(reserved) != 0 {
+		t.Fatalf("committed %d files, want %d, outstanding reservations = %v", len(committed), total, reserved)
 	}
-	for p, it := range committed {
+	for p, want := range expected {
+		it := committed[p]
+		if string(it.Data) != want {
+			t.Errorf("%s committed with data %q, want %q", p, it.Data, want)
+		}
 		if !it.HasMode || it.Mode&0o777 != 0o755 {
 			t.Fatalf("%s committed with HasMode=%v Mode=%o, want true/0755", p, it.HasMode, it.Mode)
 		}
@@ -245,34 +281,22 @@ func TestLargeSequentialWriteEvictsLivePartsBeforeFlush(t *testing.T) {
 // foreign payload bytes as proof that this mount's create-only 0600 item or CAS
 // overwrite succeeded.
 func TestAmbiguousBatchDoesNotAcknowledgeForeignIdenticalBytes(t *testing.T) {
-	var foreignMode atomic.Uint32
-	foreignMode.Store(0o644)
+	b := testbackend.NewBackend()
+	b.Seed("/foreign.txt", []byte("same"))
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true}}`))
+			_, _ = w.Write([]byte(`{"inline_threshold":51200,"storage_capabilities":{"batch_write_mode_v1":true,"create_mode_v1":true}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/fs:batch-write":
 			// Simulate truncated/malformed reply before batch executed.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"results":[`))
-		case r.Method == http.MethodPut && r.URL.Path == "/v1/fs/foreign.txt":
-			// Create-only PUT against existing foreign 0644 file must conflict!
-			if r.Header.Get("X-Dat9-Expected-Revision") == "0" {
-				http.Error(w, `{"error":"already exists"}`, http.StatusConflict)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPut && r.URL.Path == "/v1/fs/fresh.txt":
-			w.Header().Set("X-Dat9-Revision", "1")
-			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodPost && r.URL.RawQuery != "":
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		default:
-			w.WriteHeader(http.StatusOK)
+			// Individual creates must conflict on the foreign file only.
+			b.ServeHTTP(w, r)
 		}
 	}))
 	defer ts.Close()
@@ -315,7 +339,10 @@ func TestAmbiguousBatchDoesNotAcknowledgeForeignIdenticalBytes(t *testing.T) {
 	if recordedForeign.Load() {
 		t.Fatal("foreign file revision was falsely recorded via RecordLanding")
 	}
-	if foreignMode.Load() != 0o644 {
-		t.Fatalf("foreignMode mutated to %o", foreignMode.Load())
+	if n, ok := b.Node("/foreign.txt"); !ok || n.Mode != 0o644 || string(n.Data) != "same" {
+		t.Fatalf("foreign file changed: %+v", n)
+	}
+	if n, ok := b.Node("/fresh.txt"); !ok || n.Mode != 0o600 || string(n.Data) != "ok" {
+		t.Fatalf("individual create failed: %+v", n)
 	}
 }

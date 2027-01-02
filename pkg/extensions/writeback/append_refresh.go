@@ -343,6 +343,14 @@ func (w *Writeback) fenceRefreshAppendBase(ctx context.Context, h *bufferingHand
 		epochBefore := w.landedClearEpoch.Load()
 		allChecked := true
 		for _, path := range w.appendCandidatePaths(h) {
+			// Do not adopt this mount's own unlanded create reservation (or a
+			// rebased reserved overwrite) as a landed base; staging must carry
+			// the checkpoint into the successor snapshot instead.
+			if baseRev == 0 {
+				if pm, ok := w.pendingMeta(path); ok && (pm.HasCreate() || pm.ReservedOverwriteResource() != "") {
+					continue
+				}
+			}
 			st, err := w.opts.Client.StatCtx(ctx, w.remotePath(path))
 			if err != nil {
 				if !client.IsNotFound(err) {

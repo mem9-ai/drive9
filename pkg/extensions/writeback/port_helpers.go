@@ -131,10 +131,25 @@ func remoteChmodMode(mode uint32) uint32 {
 
 var errPendingChmodUnavailable = errors.New("cannot address uploaded inode for pending chmod")
 
+type postUploadModePolicy uint8
+
+const (
+	chmodRetry postUploadModePolicy = iota
+	chmodAfterReservation
+	chmodAfterUpload
+)
+
+func initialChmodPolicy(created client.CreateFileResult) postUploadModePolicy {
+	if created.Revision > 0 {
+		return chmodAfterReservation
+	}
+	return chmodAfterUpload
+}
+
 // applyPostUploadMode permits a legacy pathname chmod only immediately after
-// publication, including short retries for replica lag. Deferred retries must
-// target the original inode even if the name and revision have both been reused.
-func applyPostUploadMode(ctx context.Context, cl *client.Client, perf *fusePerfCounters, path, resourceID string, mode uint32, allowPath bool) error {
+// an unreserved upload. A reservation or deferred retry must target the original
+// inode even if the name and revision have both been reused.
+func applyPostUploadMode(ctx context.Context, cl *client.Client, perf *fusePerfCounters, path, resourceID string, mode uint32, policy postUploadModePolicy) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	remoteMode := remoteChmodMode(mode)
@@ -148,7 +163,7 @@ func applyPostUploadMode(ctx context.Context, cl *client.Client, perf *fusePerfC
 			perf.recordRemoteOp(perfRemoteMutation, err, time.Since(start), 0)
 			return err
 		}
-		if allowPath {
+		if policy != chmodRetry {
 			err = retryPostUploadMode(ctx, setAttr)
 		} else {
 			err = setAttr()
@@ -162,7 +177,7 @@ func applyPostUploadMode(ctx context.Context, cl *client.Client, perf *fusePerfC
 		}
 	}
 	if usePath {
-		if !allowPath {
+		if policy != chmodAfterUpload {
 			if err != nil {
 				return fmt.Errorf("%w on %s: %v", errPendingChmodUnavailable, path, err)
 			}
@@ -195,6 +210,21 @@ func setAttrUnsupported(me *client.V2MetaError) bool {
 		return me.Code == client.V2MetaErrCodeViewNotImplemented
 	}
 	return me.StatusCode == http.StatusNotFound || me.StatusCode == http.StatusMethodNotAllowed || me.StatusCode == http.StatusNotImplemented
+}
+
+// uploadedMode describes what publication already established. Compare it
+// with the latest requested mode, including an explicit change back to 0644.
+func uploadedMode(kind staging.PendingKind, mode uint32, created client.CreateFileResult, batchMode bool) *uint32 {
+	switch {
+	case batchMode || created.Revision > 0 && created.ModeApplied(remoteChmodMode(mode)):
+		return &mode
+	case created.Revision > 0:
+		return created.Mode
+	case kind == staging.PendingNew:
+		return new(defaultRegularFileMode)
+	default:
+		return nil
+	}
 }
 
 func shouldApplyRemoteMode(kind staging.PendingKind, hasMode bool, mode uint32) bool {

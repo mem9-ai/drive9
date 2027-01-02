@@ -28,6 +28,7 @@ import (
 	"github.com/mem9-ai/drive9/pkg/datastore"
 	"github.com/mem9-ai/drive9/pkg/s3client"
 	"github.com/mem9-ai/drive9/pkg/server"
+	"github.com/mem9-ai/drive9/pkg/viewprotocol"
 )
 
 func TestIsTransientWriteErrorPresignedPut(t *testing.T) {
@@ -1598,5 +1599,108 @@ func TestGetTenantStatusBypassesLifetimeStatusCache(t *testing.T) {
 	}
 	if got := hits.Load(); got != 2 {
 		t.Fatalf("cached status unexpectedly refetched: hits=%d", got)
+	}
+}
+
+func TestCreateFileWithModeCtx(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		layout       ContentLayout
+		mode         uint32
+		query, reply string
+		applied      bool
+	}{
+		{"private", ContentLayoutSingle, 0o600, "create_mode=1&mode=384", `{"revision":1,"resource_id":"id","mode":384}`, true},
+		{"zero", ContentLayoutExtent, 0, "create_mode=1&layout=extent&mode=0", `{"revision":1,"resource_id":"id","content_layout":"extent","mode":0}`, true},
+		{"legacy", ContentLayoutSingle, 0, "create_mode=1&mode=0", `{"revision":1,"resource_id":"id"}`, false},
+		{"mismatch", ContentLayoutSingle, 0o600, "create_mode=1&mode=384", `{"revision":1,"resource_id":"id","mode":420}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "POST" || r.URL.RawQuery != tc.query {
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+				}
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			t.Cleanup(ts.Close)
+			got, err := New(ts.URL, "").CreateFileWithModeCtx(t.Context(), "/tmp", tc.layout, &tc.mode)
+			if err != nil || got.Revision != 1 || got.ResourceID != "id" || got.ModeApplied(tc.mode) != tc.applied ||
+				(got.ContentLayout == ContentLayoutExtent) != (tc.layout == ContentLayoutExtent) {
+				t.Fatalf("create = %+v, err = %v", got, err)
+			}
+		})
+	}
+}
+
+func TestCreateFileWithModeCtxBoundView(t *testing.T) {
+	const layerID = "layer_01j8z4r9w3m5n7p9q2s4t6v8xz"
+	for _, tc := range []struct {
+		layout ContentLayout
+		mode   uint32
+		query  string
+	}{
+		{ContentLayoutSingle, 0o600, "create_mode=1&mode=384"},
+		{ContentLayoutSingle, 0o000, "create_mode=1&mode=0"},
+		{ContentLayoutExtent, 0o600, "create_mode=1&layout=extent&mode=384"},
+		{ContentLayoutExtent, 0o000, "create_mode=1&layout=extent&mode=0"},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/views/"+layerID+"/v1/fs/tmp" ||
+					r.URL.RawQuery != tc.query || r.Header.Get(viewprotocol.FenceHeader) != "3" {
+					t.Errorf("unexpected view create %s %s, fence %q", r.Method, r.URL, r.Header.Get(viewprotocol.FenceHeader))
+				}
+				_ = json.NewEncoder(w).Encode(CreateFileResult{Revision: 1, ContentLayout: tc.layout, Mode: &tc.mode})
+			}))
+			t.Cleanup(ts.Close)
+			c, err := New(ts.URL, "").WithView(ViewBinding{LayerID: layerID, Fence: 3})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := c.CreateFileWithModeCtx(t.Context(), "/tmp", tc.layout, &tc.mode)
+			if err != nil || got.ContentLayout != tc.layout || !got.ModeApplied(tc.mode) {
+				t.Fatalf("view create = %+v, err = %v", got, err)
+			}
+		})
+	}
+}
+
+func TestDeleteFileIfMatchRevisionCtx(t *testing.T) {
+	var gotQuery, gotRes, gotRev string
+	var status int
+	var reply string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodDelete || r.URL.Path != "/v1/fs/tmp" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+		}
+		gotQuery = r.URL.RawQuery
+		gotRes = r.Header.Get("X-Dat9-Expected-Resource")
+		gotRev = r.Header.Get("X-Dat9-Expected-Revision")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, reply)
+	}))
+	t.Cleanup(ts.Close)
+	c := New(ts.URL, "")
+	if err := c.DeleteFileIfMatchRevisionCtx(t.Context(), "/tmp", 0, "id-1"); err == nil {
+		t.Fatal("expected error for zero revision")
+	}
+	if err := c.DeleteFileIfMatchRevisionCtx(t.Context(), "/tmp", 1, ""); err == nil {
+		t.Fatal("expected error for empty resource ID")
+	}
+	status, reply = http.StatusOK, `{"status":"ok"}`
+	if err := c.DeleteFileIfMatchRevisionCtx(t.Context(), "/tmp", 1, "id-1"); err != nil {
+		t.Fatalf("delete = %v", err)
+	}
+	if gotQuery != "kind=file-if-match-revision" || gotRes != "id-1" || gotRev != "1" {
+		t.Fatalf("query=%q res=%q rev=%q", gotQuery, gotRes, gotRev)
+	}
+	status, reply = http.StatusNotFound, `{"error":"path not found","code":"PATH_NOT_FOUND"}`
+	if err := c.DeleteFileIfMatchRevisionCtx(t.Context(), "/tmp", 1, "id-1"); !IsPathNotFound(err) {
+		t.Fatalf("expected IsPathNotFound, got %v", err)
+	}
+	status, reply = http.StatusNotFound, `{"error":"route missing"}`
+	if err := c.DeleteFileIfMatchRevisionCtx(t.Context(), "/tmp", 1, "id-1"); IsPathNotFound(err) || !IsNotFound(err) {
+		t.Fatalf("plain 404 must not satisfy IsPathNotFound, got %v", err)
 	}
 }

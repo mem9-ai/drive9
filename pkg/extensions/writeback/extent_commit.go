@@ -2,6 +2,7 @@ package writeback
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -67,14 +68,33 @@ func dirtyPartRanges(wb *writebuffer.WriteBuffer, size int64) []ByteRange {
 //
 // handled=false falls through to the classic direct-PUT/multipart routing.
 func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry, apiPath string, expectedRevision int64) (int64, bool, error) {
-	if !cq.extentTakeover {
+	// A reservation fixed the target's layout before the first upload.
+	// A changed cutoff, mount configuration, or shrunk successor cannot reroute
+	// a replay away from the inode's sticky layout.
+	reservedLayout := entry.created.ContentLayout
+	if entry.created.Revision <= 0 {
+		reservedLayout = entry.reservedLayout
+	}
+	reserved := entry.created.Revision > 0 || reservedLayout != ""
+	if reserved {
+		if reservedLayout != client.ContentLayoutExtent {
+			return 0, false, nil
+		}
+	} else if !cq.extentTakeoverEnabled() {
 		return 0, false, nil
 	}
 	// Overwrites reduced to zero bytes must still check whether the remote target
 	// already uses extent layout — classic 0-byte PUT is rejected on extent files.
 	if entry.Kind == staging.PendingOverwrite && entry.Size <= 0 && expectedRevision > 0 && cq.client != nil {
-		st, statErr := cq.client.StatCtx(ctx, apiPath)
-		if statErr == nil && st != nil && st.ContentLayout == client.ContentLayoutExtent {
+		isExtent := reservedLayout == client.ContentLayoutExtent
+		if !isExtent {
+			st, statErr := cq.client.StatCtx(ctx, apiPath)
+			if id, err := cq.overwriteModeResource(entry); err != nil || overwriteTargetChanged(id, st, statErr) {
+				return 0, true, client.ErrResourceMismatch
+			}
+			isExtent = statErr == nil && st != nil && st.ContentLayout == client.ContentLayoutExtent
+		}
+		if isExtent {
 			var landedRev int64
 			landedID := ""
 			ectx := client.WithCompletedRevisionSink(ctx, &landedRev)
@@ -96,7 +116,7 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	if entry.Size <= 0 || (entry.Kind == staging.PendingOverwrite && expectedRevision == 0) {
 		return 0, false, nil
 	}
-	if entry.Size <= 0 || !cq.extentRouteFor(entry.Path, entry.Size) {
+	if !reserved && !cq.extentRouteFor(entry.Path, entry.Size) {
 		// Below the promotion line, or the pattern-owned layout says this
 		// path stays classic — never converted through the extent plane.
 		return 0, false, nil
@@ -104,7 +124,23 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	if cq.client == nil {
 		return 0, false, nil
 	}
-	st, statErr := cq.client.StatCtx(ctx, apiPath)
+	var st *client.StatResult
+	var statErr error
+	if reserved {
+		// A write-only create already identified the target and sticky layout.
+		// A separate HEAD would require a read grant.
+		st = &client.StatResult{
+			ContentLayout: reservedLayout,
+			Revision:      expectedRevision,
+			ResourceID:    cmp.Or(entry.created.ResourceID, entry.reservedResourceID),
+		}
+	} else {
+		st, statErr = cq.client.StatCtx(ctx, apiPath)
+	}
+	expectedRes, err := cq.overwriteModeResource(entry)
+	if err != nil || overwriteTargetChanged(expectedRes, st, statErr) {
+		return 0, true, client.ErrResourceMismatch
+	}
 	replacedEmpty := false
 	if statErr == nil && st.ContentLayout != client.ContentLayoutExtent {
 		// A 0-byte classic occupant has no content any writer could be
@@ -112,10 +148,9 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 		// as the fresh extent create it semantically is. Two descriptors
 		// may hold that attribution: this queue's own O_CREAT
 		// materialization (PendingNew), and a descriptor that OPENED the
-		// empty occupant (its BaseRev is exactly the occupant's revision —
-		// the tie proves nothing replaced it since). Anything else is an
-		// existing classic target: never converted.
-		openedThisEmpty := entry.Kind == staging.PendingOverwrite &&
+		// empty occupant. Promotion replaces the inode, so an inode-bound
+		// chmod must keep even a matching empty target in classic layout.
+		openedThisEmpty := expectedRes == "" && entry.Kind == staging.PendingOverwrite &&
 			entry.BaseRev > 0 && entry.BaseRev == st.Revision
 		if !st.IsDir && st.Size == 0 && openedThisEmpty {
 			if err := cq.client.DeleteFileConditionalCtx(ctx, apiPath, st.Revision, st.ResourceID); err != nil {
@@ -152,8 +187,8 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 	ectx = client.WithCompletedResourceSink(ectx, &landedID)
 	start := time.Now()
 	var upErr error
-	if extentTarget && len(entry.DirtyRanges) > 0 {
-		upErr = cq.commitExtentPatch(ectx, apiPath, entry, ra, st.Size)
+	if extentTarget && !reserved && len(entry.DirtyRanges) > 0 {
+		upErr = cq.commitExtentPatch(ectx, apiPath, entry, ra, st.Size, expectedRevision)
 	} else if replacedEmpty {
 		// The removal above leaves the path absent: publish as a create
 		// (absent expected_revision — the server requires the target to
@@ -180,7 +215,7 @@ func (cq *CommitQueue) uploadExtentEntry(ctx context.Context, entry *CommitEntry
 
 // commitExtentPatch uploads the entry's dirty ranges as extent blocks and
 // commits with a revision CAS.
-func (cq *CommitQueue) commitExtentPatch(ctx context.Context, apiPath string, entry *CommitEntry, ra io.ReaderAt, remoteSize int64) error {
+func (cq *CommitQueue) commitExtentPatch(ctx context.Context, apiPath string, entry *CommitEntry, ra io.ReaderAt, remoteSize, expectedRevision int64) error {
 	blocks, err := extentDirtyBlocks(ra, entry.DirtyRanges, entry.Size)
 	if err != nil {
 		return err
@@ -194,7 +229,7 @@ func (cq *CommitQueue) commitExtentPatch(ctx context.Context, apiPath string, en
 	if len(blocks) == 0 {
 		return fmt.Errorf("extent patch for %s has no dirty blocks", entry.Path)
 	}
-	return cq.client.CommitExtentPatch(ctx, apiPath, entry.Size, blocks, entry.BaseRev)
+	return cq.client.CommitExtentPatch(ctx, apiPath, entry.Size, blocks, expectedRevision)
 }
 
 // extentDirtyBlocks cuts dirty ranges into extent blocks read from the

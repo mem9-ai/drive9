@@ -9,10 +9,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
-
-	"syscall"
 
 	"github.com/mem9-ai/drive9/pkg/client"
 	"github.com/mem9-ai/drive9/pkg/extensions/core"
@@ -55,26 +54,44 @@ func newMigrationServer(t *testing.T) *migrationServer {
 	mux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"inline_threshold":1,"storage_capabilities":{"completion_identity_v1":true}}`))
 	})
+	mux.HandleFunc("POST /v2/meta/setattr", func(w http.ResponseWriter, r *http.Request) {
+		var req client.V2MetaSetAttrRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Mode == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if req.NodeID == "" || req.NodeID != s.resourceID {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"NOT_FOUND"}`))
+			return
+		}
+		s.lastChmod = *req.Mode
+		_, _ = w.Write([]byte(`{}`))
+	})
 	mux.HandleFunc("/v1/fs/", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodHead:
 			s.mu.Lock()
 			layout, rev, size := s.layout, s.revision, s.size
+			exists, resourceID := s.exists, s.resourceID
 			s.mu.Unlock()
 			// An EXISTING object always answers, whatever its revision: a
 			// 0-byte file created and never rewritten is real, and the
 			// revision it reports may legitimately be 0. Answering 404 for
 			// it made "empty but present" indistinguishable from "absent",
 			// which hid the whole empty-occupant case.
-			if size == 0 && rev == 0 && !s.exists {
+			if size == 0 && rev == 0 && !exists {
 				http.Error(w, "not found", http.StatusNotFound)
 				return
 			}
 			if layout == "extent" {
 				w.Header().Set("X-Dat9-Content-Layout", "extent")
 			}
-			if s.resourceID != "" {
-				w.Header().Set("X-Dat9-Resource-ID", s.resourceID)
+			if resourceID != "" {
+				w.Header().Set("X-Dat9-Resource-ID", resourceID)
 			}
 			w.Header().Set("X-Dat9-Revision", fmt.Sprint(rev))
 			w.Header().Set("Content-Length", fmt.Sprint(size))
@@ -196,11 +213,9 @@ func newMigrationServer(t *testing.T) *migrationServer {
 		for _, p := range s.parts {
 			s.size += int64(len(p))
 		}
-		s.mu.Unlock()
 		// Echo the identity the completion actually published
 		// (completion_identity_v1): the migration uses it to prove the
 		// object it opens is the one this commit produced.
-		s.mu.Lock()
 		s.resourceID = fmt.Sprintf("res-%d", s.revision)
 		id := s.resourceID
 		s.mu.Unlock()

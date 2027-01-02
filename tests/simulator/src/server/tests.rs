@@ -4126,3 +4126,267 @@ fn v2_meta_commit_write_mtime_ms_and_validation() {
     drop(server2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn create_mode_v1_applies_mode_and_replays_create_id() {
+    let dir = tmpdir("create-mode-v1");
+    let server = Server::start(&dir).unwrap();
+    let addr = server.addr();
+    let auth = provision(&addr);
+
+    let (st, _, b) = http(&addr, req("GET", "/v1/status", Some(&auth), &[], &[]), &[]);
+    assert_eq!(st, 200);
+    let status: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(status["storage_capabilities"]["create_mode_v1"], true);
+
+    let cid = "create-id-0123456789abcdef";
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "POST",
+            "/v1/fs/priv.txt?create=1&mode=384",
+            Some(&auth),
+            &[("X-Dat9-Create-Id", cid)],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let c1: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(c1["revision"], 1);
+    assert_eq!(c1["mode"], 0o600);
+    assert_eq!(c1["content_layout"], "single");
+    let res_id = c1["resource_id"].as_str().unwrap().to_string();
+
+    // Idempotent replay with matching key, layout, and mode succeeds with same resource_id.
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "POST",
+            "/v1/fs/priv.txt?create=1&mode=384",
+            Some(&auth),
+            &[("X-Dat9-Create-Id", cid)],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let c2: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(c2["resource_id"].as_str(), Some(res_id.as_str()));
+    assert_eq!(c2["mode"], 0o600);
+
+    // Mismatched mode or layout with same key conflicts.
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "POST",
+            "/v1/fs/priv.txt?create=1&mode=420",
+            Some(&auth),
+            &[("X-Dat9-Create-Id", cid)],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 409);
+
+    // Mode 0000 and extent layout work; invalid mode is 400.
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "POST",
+            "/v1/fs/zero.ext?create=1&layout=extent&mode=0",
+            Some(&auth),
+            &[],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let cz: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(cz["mode"], 0);
+    assert_eq!(cz["content_layout"], "extent");
+
+    let (st, _, _) = http(
+        &addr,
+        req("POST", "/v1/fs/bad?create=1&mode=4096", Some(&auth), &[], &[]),
+        &[],
+    );
+    assert_eq!(st, 400);
+
+    // Must-understand ?create_mode=1 selector requires mode and supports replay.
+    let cm_cid = "create-mode-id-0123456789abcdef";
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "POST",
+            "/v1/fs/strict.txt?create_mode=1&mode=384",
+            Some(&auth),
+            &[("X-Dat9-Create-Id", cm_cid)],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+    let cm: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(cm["revision"], 1);
+    assert_eq!(cm["mode"], 0o600);
+    let strict_id = cm["resource_id"].as_str().unwrap().to_string();
+
+    let (st, _, _) = http(
+        &addr,
+        req("POST", "/v1/fs/nomode?create_mode=1", Some(&auth), &[], &[]),
+        &[],
+    );
+    assert_eq!(st, 400);
+
+    // Conditional delete ?kind=file-if-match-revision checks both resource ID and revision.
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "DELETE",
+            "/v1/fs/strict.txt?kind=file-if-match-revision",
+            Some(&auth),
+            &[
+                ("X-Dat9-Expected-Resource", "wrong-id"),
+                ("X-Dat9-Expected-Revision", "1"),
+            ],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 409);
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["code"], "RESOURCE_MISMATCH");
+
+    let (st, _, _) = http(
+        &addr,
+        req("PUT", "/v1/fs/strict.txt", Some(&auth), &[], b"edited"),
+        b"edited",
+    );
+    assert_eq!(st, 200);
+
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "DELETE",
+            "/v1/fs/strict.txt?kind=file-if-match-revision",
+            Some(&auth),
+            &[
+                ("X-Dat9-Expected-Resource", &strict_id),
+                ("X-Dat9-Expected-Revision", "1"),
+            ],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 409);
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["code"], "REVISION_CONFLICT");
+
+    let (st, _, _) = http(
+        &addr,
+        req(
+            "DELETE",
+            "/v1/fs/strict.txt?kind=file-if-match-revision",
+            Some(&auth),
+            &[
+                ("X-Dat9-Expected-Resource", &strict_id),
+                ("X-Dat9-Expected-Revision", "2"),
+            ],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 200);
+
+    let (st, _, b) = http(
+        &addr,
+        req(
+            "DELETE",
+            "/v1/fs/strict.txt?kind=file-if-match-revision",
+            Some(&auth),
+            &[
+                ("X-Dat9-Expected-Resource", &strict_id),
+                ("X-Dat9-Expected-Revision", "2"),
+            ],
+            &[],
+        ),
+        &[],
+    );
+    assert_eq!(st, 404);
+    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["code"], "PATH_NOT_FOUND");
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn conditional_unlink_atomic_against_intervening_write_and_replacement() {
+    let (_state, t, dir) = test_app("cond-unlink-atomic", "tcu", "drive9_cu_key");
+
+    // 1. Intervening write bumps revision from 1 to 2 while DELETE waits on the DB lock.
+    let (rev1, id1, _, _) = t
+        .create_empty_file_with_options("/write-race.txt", "single", 0o600, None)
+        .unwrap();
+    assert_eq!(rev1, 1);
+    {
+        let conn = t.db.lock().unwrap();
+        let t_bg = t.clone();
+        let id_bg = id1.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(());
+            t_bg.delete_file_if_match("/write-race.txt", &id_bg, Some(1))
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        conn.execute(
+            "UPDATE file_nodes SET revision = 2, size = 6, data = ?1 WHERE path = '/write-race.txt'",
+            rusqlite::params![b"edited".to_vec()],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(matches!(
+            handle.join().unwrap(),
+            Err(store::ConditionalUnlinkError::RevisionConflict)
+        ));
+    }
+    let after_write = t.get_node("/write-race.txt").unwrap();
+    assert_eq!(after_write.wire_node_id(), id1);
+    assert_eq!(after_write.revision, 2);
+    assert_eq!(t.file_inline("/write-race.txt"), b"edited");
+
+    // 2. Intervening replacement swaps the inode while DELETE waits on the DB lock.
+    let (_, id2, _, _) = t
+        .create_empty_file_with_options("/replace-race.txt", "single", 0o600, None)
+        .unwrap();
+    {
+        let conn = t.db.lock().unwrap();
+        let t_bg = t.clone();
+        let id_bg = id2.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(());
+            t_bg.delete_file_if_match("/replace-race.txt", &id_bg, Some(1))
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        conn.execute("DELETE FROM file_nodes WHERE path = '/replace-race.txt'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO file_nodes (path, kind, size, revision, mode, mtime_ns, btime_ns, inode, content_type, data)
+             VALUES ('/replace-race.txt', 'file', 7, 1, 420, 1, 1, 'replacement-inode', 'text/plain', ?1)",
+            rusqlite::params![b"foreign".to_vec()],
+        )
+        .unwrap();
+        drop(conn);
+        assert!(matches!(
+            handle.join().unwrap(),
+            Err(store::ConditionalUnlinkError::ResourceMismatch)
+        ));
+    }
+    let after_replace = t.get_node("/replace-race.txt").unwrap();
+    assert_eq!(after_replace.wire_node_id(), "replacement-inode");
+    assert_eq!(after_replace.revision, 1);
+    assert_eq!(t.file_inline("/replace-race.txt"), b"foreign");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

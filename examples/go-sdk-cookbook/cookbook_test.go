@@ -120,6 +120,25 @@ func ExampleClient_filesystemCRUDAndMetadata() {
 
 	_, _ = c.CreateFile("/workspace/empty.txt")
 	_, _ = c.CreateFileCtx(ctx, "/workspace/empty-ctx.txt")
+	if err := c.CheckCreateModeSupport(ctx); err != nil {
+		return
+	}
+	mode := uint32(0o600)
+	created, err := c.CreateFileWithModeCtx(ctx, "/workspace/private.txt", drive9.ContentLayoutSingle, &mode)
+	if err != nil {
+		return
+	}
+	if !created.ModeApplied(mode) {
+		// This main-view server needs inode-bound setattr before any data write.
+		if created.ResourceID == "" || created.Revision <= 0 {
+			return
+		}
+		if _, err := c.V2MetaSetAttr(ctx, drive9.V2MetaSetAttrRequest{
+			NodeID: created.ResourceID, ExpectedRevision: created.Revision, Mode: &mode,
+		}); err != nil {
+			return
+		}
+	}
 	// The identity echo is optional: a server that reports it lets a caller
 	// bind later writes to the object THIS create produced.
 	_, _, _ = c.CreateFileCreatedCtx(ctx, "/workspace/empty-created.txt")
@@ -1006,6 +1025,9 @@ func ExampleClient_extentBlockDataPlane() {
 				_ = body.Close()
 			}
 		}
+		if pinned, perr := c.ReadExtentPinned(ctx, "/workspace/large.bin", plan.ResourceID, plan.Revision, plan.Size); perr == nil {
+			_ = pinned.Close()
+		}
 	}
 
 	// Patch: declare one dirty block, upload it, and commit in one call.
@@ -1049,6 +1071,7 @@ func ExampleClient_extentBlockDataPlane() {
 	rev, resID, _, _ := c.CreateExtentFileCreatedCtx(ctx, "/workspace/empty-extent.bin")
 	_, _ = c.TruncateExtentConditional(ctx, "/workspace/empty-extent.bin", &drive9.StatResult{Revision: rev, ResourceID: resID}, 0)
 	_ = c.DeleteFileConditionalCtx(ctx, "/workspace/empty-extent.bin", rev, resID)
+	_ = c.DeleteFileIfMatchRevisionCtx(ctx, "/workspace/empty-extent.bin", rev, resID)
 }
 
 func ExampleClient_layerTransaction() {
@@ -1158,6 +1181,7 @@ var coveredClientMethods = map[string]bool{
 	"CachedBatchWriteModeSupported":          true,
 	"CachedSmallFileThreshold":               true,
 	"CancelRuntimeExecution":                 true,
+	"CheckCreateModeSupport":                 true,
 	"Chmod":                                  true,
 	"ChmodCtx":                               true,
 	"Copy":                                   true,
@@ -1165,6 +1189,7 @@ var coveredClientMethods = map[string]bool{
 	"CreateFile":                             true,
 	"CreateFileCtx":                          true,
 	"CreateFileCreatedCtx":                   true,
+	"CreateFileWithModeCtx":                  true,
 	"CachedCompletionIdentitySupported":      true,
 	"WarmCompletionIdentity":                 true,
 	"CreateLayer":                            true,
@@ -1176,6 +1201,7 @@ var coveredClientMethods = map[string]bool{
 	"DeleteCtx":                              true,
 	"DeleteDirCtx":                           true,
 	"DeleteFileConditionalCtx":               true,
+	"DeleteFileIfMatchRevisionCtx":           true,
 	"DeleteFileCtx":                          true,
 	"DeleteGitWorkspace":                     true,
 	"DeleteVaultSecret":                      true,
@@ -1238,6 +1264,7 @@ var coveredClientMethods = map[string]bool{
 	"RawDelete":                              true,
 	"RawGet":                                 true,
 	"RawPost":                                true,
+	"ReadExtentPinned":                       true,
 	"ReadGitWorkspaceIndex":                  true,
 	"Read":                                   true,
 	"ReadAt":                                 true,

@@ -47,56 +47,22 @@ func (idx *PendingIndex) fenceFile(remotePath string) string {
 // fence for it. Callers that can surface an error (replay, disk recovery)
 // return it and abort instead of continuing with a hole in the fence set.
 func (idx *PendingIndex) loadCommittedFences() error {
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	return idx.loadCommittedFencesLocked()
-}
+	idx.fenceLoadMu.Lock()
+	defer idx.fenceLoadMu.Unlock()
 
-// ensureCommittedFencesLoaded is the best-effort variant for readers that
-// cannot return an error. The mask recorded by a failed scan still keeps their
-// answers fail-closed.
-func (idx *PendingIndex) ensureCommittedFencesLoaded() {
-	if idx == nil {
-		return
-	}
 	idx.mu.RLock()
-	loaded := idx.fencesLoaded
+	loaded, scanErr := idx.fencesLoaded, idx.fencesErr
 	idx.mu.RUnlock()
 	if loaded {
-		return
-	}
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	_ = idx.loadCommittedFencesLocked()
-}
-
-// ensureCommittedFencesLoadedLocked is the best-effort scan for callers that
-// already hold idx.mu.
-func (idx *PendingIndex) ensureCommittedFencesLoadedLocked() {
-	_ = idx.loadCommittedFencesLocked()
-}
-
-// loadCommittedFencesLocked is the scan itself. The caller holds idx.mu.
-func (idx *PendingIndex) loadCommittedFencesLocked() error {
-	if idx.fencesLoaded {
-		return idx.fencesErr
-	}
-	if idx.fences == nil {
-		idx.fences = make(map[string]CommittedFence)
-	}
-	if idx.fenceMask == nil {
-		idx.fenceMask = make(map[string]struct{})
+		return scanErr
 	}
 	entries, err := os.ReadDir(idx.dir)
 	if err != nil {
-		// A transient scan failure must not be cached as "no fences": retry on
-		// the next call instead of failing open for the rest of the mount.
-		idx.fencesErr = fmt.Errorf("pending index read committed fences: %w", err)
-		return idx.fencesErr
+		// Leave the scan retryable. Until it succeeds readers mask all paths.
+		return fmt.Errorf("pending index read committed fences: %w", err)
 	}
-	idx.fencesLoaded = true
-	// A successful retry clears the error the earlier failed scan reported.
-	idx.fencesErr = nil
+	fences := make(map[string]CommittedFence)
+	mask := make(map[string]struct{})
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasSuffix(name, ".fence") {
@@ -105,31 +71,52 @@ func (idx *PendingIndex) loadCommittedFencesLocked() error {
 		hash := strings.TrimSuffix(name, ".fence")
 		raw, err := os.ReadFile(filepath.Join(idx.dir, name))
 		if err != nil {
-			idx.fenceMask[hash] = struct{}{}
-			if idx.fencesErr == nil {
-				idx.fencesErr = fmt.Errorf("pending index read committed fence %s: %w", name, err)
+			mask[hash] = struct{}{}
+			if scanErr == nil {
+				scanErr = fmt.Errorf("pending index read committed fence %s: %w", name, err)
 			}
 			continue
 		}
 		var fence CommittedFence
 		if err := json.Unmarshal(raw, &fence); err != nil {
-			idx.fenceMask[hash] = struct{}{}
-			if idx.fencesErr == nil {
-				idx.fencesErr = fmt.Errorf("pending index decode committed fence %s: %w", name, err)
+			mask[hash] = struct{}{}
+			if scanErr == nil {
+				scanErr = fmt.Errorf("pending index decode committed fence %s: %w", name, err)
 			}
 			continue
 		}
 		if fence.Path == "" {
-			idx.fenceMask[hash] = struct{}{}
-			if idx.fencesErr == nil {
-				idx.fencesErr = fmt.Errorf("pending index decode committed fence %s: empty path", name)
+			mask[hash] = struct{}{}
+			if scanErr == nil {
+				scanErr = fmt.Errorf("pending index decode committed fence %s: empty path", name)
 			}
 			continue
 		}
-		idx.fences[fence.Path] = fence
+		fences[fence.Path] = fence
 		idx.advanceNextGen(fence.Generation)
 	}
-	return idx.fencesErr
+
+	idx.mu.Lock()
+	for path, fence := range fences {
+		idx.fences[path] = fence
+	}
+	idx.fenceMask = mask
+	idx.fencesLoaded = true
+	idx.fencesErr = scanErr
+	idx.mu.Unlock()
+	return scanErr
+}
+
+// ensureCommittedFencesLoaded is the best-effort variant for readers that
+// cannot return an error. The mask recorded by a failed scan still keeps their
+// answers fail-closed.
+func (idx *PendingIndex) ensureCommittedFencesLoaded() {
+	idx.mu.RLock()
+	loaded := idx.fencesLoaded
+	idx.mu.RUnlock()
+	if !loaded {
+		_ = idx.loadCommittedFences()
+	}
 }
 
 // CommittedFence returns the replay fence for a path, if one is on record. A
@@ -221,7 +208,6 @@ func (idx *PendingIndex) clearCommittedFenceLocked(remotePath string) bool {
 // returns the ones whose file must be unlinked after idx.mu is released. The caller
 // holds idx.mu.
 func (idx *PendingIndex) clearCommittedFencesLocked(paths ...string) []string {
-	idx.ensureCommittedFencesLoadedLocked()
 	var cleared []string
 	for _, path := range paths {
 		if idx.clearCommittedFenceLocked(path) {

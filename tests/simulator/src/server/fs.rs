@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 
 use super::events::{EventMeta, RichEvent};
 use super::store::{
-    base_name, canonicalize, matches_etag, now_secs, read_etag, Node, StoreError, TenantDb,
-    BLOCK_PART_SIZE, MAX_UPLOAD_BYTES,
+    base_name, canonicalize, matches_etag, now_secs, read_etag, ConditionalUnlinkError, Node,
+    StoreError, TenantDb, BLOCK_PART_SIZE, MAX_UPLOAD_BYTES,
 };
 use super::{err_code_resp, err_resp, json_resp, percent_decode, AppState};
 
@@ -733,20 +733,106 @@ async fn fs_put(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response 
 }
 
 async fn fs_delete(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response {
+    let kind_count = req.query.iter().filter(|(k, _)| k == "kind").count();
     let kind_q = req.sel("kind");
+    let is_if_match = matches!(
+        kind_q.as_deref(),
+        Some("file-if-match") | Some("file-if-match-revision")
+    );
+    let is_if_match_rev = kind_q.as_deref() == Some("file-if-match-revision");
+    if kind_count > 1 || (is_if_match && req.has("recursive")) {
+        return err_resp(400, "invalid delete selector");
+    }
     if let Some(k) = kind_q.as_deref()
         && !k.is_empty()
         && k != "file"
         && k != "dir"
+        && k != "file-if-match"
+        && k != "file-if-match-revision"
     {
-        return err_resp(400, "invalid delete kind (expected file or dir)");
+        return err_resp(400, "invalid delete kind");
     }
+    let expected_res = if is_if_match {
+        let vals: Vec<_> = req.headers.get_all("x-dat9-expected-resource").iter().collect();
+        if vals.len() != 1 {
+            return err_code_resp(
+                400,
+                "invalid_expected_resource",
+                "one X-Dat9-Expected-Resource header is required",
+            );
+        }
+        match vals[0].to_str().ok().map(str::trim) {
+            Some(v) if !v.is_empty() && !v.contains(',') => Some(v.to_string()),
+            _ => {
+                return err_code_resp(
+                    400,
+                    "invalid_expected_resource",
+                    "one X-Dat9-Expected-Resource header is required",
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let expected_rev = if is_if_match_rev {
+        let vals: Vec<_> = req.headers.get_all("x-dat9-expected-revision").iter().collect();
+        if vals.len() != 1 {
+            return err_code_resp(
+                400,
+                "invalid_expected_revision",
+                "one positive X-Dat9-Expected-Revision header is required",
+            );
+        }
+        match vals[0]
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        {
+            Some(v) if v > 0 => Some(v),
+            _ => {
+                return err_code_resp(
+                    400,
+                    "invalid_expected_revision",
+                    "one positive X-Dat9-Expected-Revision header is required",
+                );
+            }
+        }
+    } else {
+        None
+    };
     let p0 = match fs_path(&req, false) {
         Ok(p) => p,
         Err(r) => return r,
     };
     if p0 == "/" {
         return err_resp(400, "cannot delete root directory");
+    }
+    if let Some(want_res) = expected_res.as_deref() {
+        let (p, removed_node_id, parent_node_id) =
+            match t.delete_file_if_match(&p0, want_res, expected_rev) {
+                Ok(v) => v,
+                Err(ConditionalUnlinkError::PathNotFound) => {
+                    return err_code_resp(404, "PATH_NOT_FOUND", "path not found");
+                }
+                Err(ConditionalUnlinkError::ResourceMismatch) => {
+                    return err_code_resp(409, "RESOURCE_MISMATCH", "path names a different resource");
+                }
+                Err(ConditionalUnlinkError::RevisionConflict) => {
+                    return err_code_resp(409, "REVISION_CONFLICT", "revision conflict");
+                }
+                Err(ConditionalUnlinkError::Store(e)) => return store_err(e),
+            };
+        let src_name = base_name(&p);
+        state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+            path: p,
+            op: "delete".into(),
+            actor: req.actor(),
+            node_id: Some(removed_node_id),
+            parent_node_id,
+            event_meta: EventMeta::src_name(src_name),
+        });
+        super::extent::gc_sweep(state, t).await;
+        return json_resp(200, json!({ "status": "ok" }));
     }
     let (p, n) = match lookup(&t, &p0) {
         Ok(v) => v,
@@ -1044,6 +1130,7 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
     const ACTIONS: &[&str] = &[
         "mkdir",
         "create",
+        "create_mode",
         "copy",
         "rename",
         "hardlink",
@@ -1096,7 +1183,7 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
                 Err(e) => store_err(e),
             }
         }
-        "create" => {
+        "create" | "create_mode" => {
             let p = match fs_path(&req, false) {
                 Ok(p) if p != "/" => p,
                 _ => return err_resp(400, "invalid file path"),
@@ -1105,28 +1192,52 @@ async fn fs_post(state: Arc<AppState>, t: Arc<TenantDb>, req: FsReq) -> Response
             if !layout.is_empty() && layout != "single" && layout != "extent" {
                 return err_resp(400, "layout must be single or extent");
             }
-            if t.get_node(&p).is_ok() || t.get_node(&format!("{p}/")).is_ok() {
-                return err_code_resp(409, "path_conflict", "path conflict");
+            let has_mode = req.has("mode");
+            if present[0] == "create_mode" && !has_mode {
+                return err_resp(400, "mode query parameter is required for create_mode");
             }
-            let created = if layout == "extent" {
-                t.create_empty_extent(&p, 0o644)
+            let mode: i64 = if has_mode {
+                match req.sel("mode").as_deref().and_then(|s| s.parse::<u32>().ok()) {
+                    Some(v) if v <= 0o7777 => v as i64,
+                    _ => return err_resp(400, "invalid mode parameter"),
+                }
             } else {
-                t.put_file(&p, b"", 0)
+                0o644
             };
-            match created {
-                Ok((rev, inode)) => {
-                    let parent_node_id = t.parent_node_id_for_path(&p);
-                    state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
-                        path: p.clone(),
-                        op: "create".into(),
-                        actor,
-                        node_id: Some(inode.clone()),
-                        parent_node_id,
-                        event_meta: EventMeta::src_name(base_name(&p)),
-                    });
+            let create_id = req.header("x-dat9-create-id").filter(|s| !s.is_empty());
+            if let Some(cid) = create_id {
+                let valid = (16..=128).contains(&cid.len())
+                    && cid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                if !valid {
+                    return err_resp(400, "X-Dat9-Create-Id must match [A-Za-z0-9._-]{16,128}");
+                }
+            }
+            let target_layout = if layout == "extent" {
+                "extent"
+            } else {
+                "single"
+            };
+            match t.create_empty_file_with_options(&p, target_layout, mode, create_id) {
+                Ok((rev, inode, eff_mode, replayed)) => {
+                    if !replayed {
+                        let parent_node_id = t.parent_node_id_for_path(&p);
+                        state.hubs.for_tenant(&t.id).publish_rich(RichEvent {
+                            path: p.clone(),
+                            op: "create".into(),
+                            actor,
+                            node_id: Some(inode.clone()),
+                            parent_node_id,
+                            event_meta: EventMeta::src_name(base_name(&p)),
+                        });
+                    }
                     let mut resp = json!({ "status": "ok", "revision": rev, "resource_id": inode });
-                    if layout == "extent" {
-                        resp["content_layout"] = json!("extent");
+                    if has_mode || create_id.is_some() {
+                        resp["mode"] = json!(eff_mode);
+                    }
+                    if target_layout == "extent" || create_id.is_some() {
+                        resp["content_layout"] = json!(target_layout);
                     }
                     json_resp(200, resp)
                 }

@@ -59,7 +59,7 @@ func testReadDirPlusReplacedInodeKernel(t *testing.T, mode string, oldSize, newS
 		p := strings.TrimPrefix(req.URL.Path, "/v1/fs")
 		switch {
 		case req.URL.Path == "/v1/status":
-			_, _ = w.Write([]byte(`{"inline_threshold":1048576}`))
+			_, _ = w.Write([]byte(`{"inline_threshold":1048576,"storage_capabilities":{"create_mode_v1":true,"completion_identity_v1":true}}`))
 		case req.Method == http.MethodGet && req.URL.Query().Has("list"):
 			mu.Lock()
 			names := make([]string, 0, len(remote))
@@ -87,7 +87,7 @@ func testReadDirPlusReplacedInodeKernel(t *testing.T, mode string, oldSize, newS
 			}
 			b.WriteString(`]}`)
 			_, _ = w.Write([]byte(b.String()))
-		case req.Method == http.MethodPost && req.URL.Query().Has("create"):
+		case req.Method == http.MethodPost && (req.URL.Query().Has("create") || req.URL.Query().Has("create_mode")):
 			mu.Lock()
 			if _, exists := remote[p]; !exists {
 				remote[p] = []byte{}
@@ -96,8 +96,15 @@ func testReadDirPlusReplacedInodeKernel(t *testing.T, mode string, oldSize, newS
 					resourceIDs[p] = fmt.Sprintf("resource-%d", nextResourceID)
 				}
 			}
+			id := resourceIDs[p]
 			mu.Unlock()
-			_, _ = w.Write([]byte(`{"revision":1}`))
+			if rawMode := req.URL.Query().Get("mode"); rawMode != "" {
+				if parsed, perr := strconv.ParseUint(rawMode, 10, 12); perr == nil {
+					_, _ = fmt.Fprintf(w, `{"revision":1,"resource_id":%q,"mode":%d}`, id, parsed)
+					return
+				}
+			}
+			_, _ = fmt.Fprintf(w, `{"revision":1,"resource_id":%q}`, id)
 		case req.Method == http.MethodPut:
 			data, err := io.ReadAll(req.Body)
 			if err != nil {
@@ -111,8 +118,10 @@ func testReadDirPlusReplacedInodeKernel(t *testing.T, mode string, oldSize, newS
 				nextResourceID++
 				resourceIDs[p] = fmt.Sprintf("resource-%d", nextResourceID)
 			}
+			id := resourceIDs[p]
 			mu.Unlock()
-			_, _ = w.Write([]byte(`{"revision":1}`))
+			w.Header().Set("X-Dat9-Resource-ID", id)
+			_, _ = fmt.Fprintf(w, `{"revision":1,"resource_id":%q}`, id)
 		case req.Method == http.MethodHead || req.Method == http.MethodGet:
 			mu.Lock()
 			data, found := remote[p]

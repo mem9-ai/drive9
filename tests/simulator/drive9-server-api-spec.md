@@ -98,6 +98,7 @@ Every endpoint in this specification carries one of two contract tags:
     },
     "storage_capabilities": {
       "batch_write_mode_v1": true,
+      "create_mode_v1": true,
       "completion_identity_v1": true,
       "batch_upload_presigned_v1": true
     }
@@ -270,7 +271,7 @@ Because `resource_id` is the inode UUID/hex identity, the `ETag` changes on ever
 | Selector | Request Headers / Query / Body | Success Response & Semantics |
 |---|---|---|
 | `?mkdir` | Optional `?mode=<decimal uint32>` (default `493` = `0755`) | `200 {"status": "ok"}`. Auto-creates missing parents; `409` if path already exists. |
-| `?create` | Empty body | `200 {"status": "ok", "revision": 1, "resource_id": "<inode>"}`. Creates 0-byte file (`mode=420`); `409` if path exists. |
+| `?create` / `?create_mode` | Empty body; optional `?layout=single\|extent`, `?mode=<0..4095>` (required for `?create_mode`), optional `X-Dat9-Create-Id` | `200 {"status": "ok", "revision": 1, "resource_id": "<inode>", "mode"?: <mode>, "content_layout"?: <layout>}`. Creates 0-byte file (`mode=420` by default); `409` if path exists unless `X-Dat9-Create-Id` matches the existing create. |
 | `?chmod` | JSON `{"mode": <uint32>}` | `200 {"status": "ok"}`. Updates low 12 permission bits (`mode & 07777`) on file or dir **without** bumping `revision`. `404` if missing; `403` for scoped tokens. |
 | `?setmeta` | JSON `{"tags"?: {...}, "description"?: "..."}` | `200 {"status": "ok"}`. File-only (`400` on dir, `404` if missing). At least one field required (`{}` -> `400`). `description > 2000` runes -> `400`. Empty `tags: {}` clears tags; empty `description: ""` clears description. |
 | `?copy` | Header `X-Dat9-Copy-Source` (+ optional `X-Dat9-Path-Encoding: base64url`) | `200 {"status": "ok", "revision": <rev>}`. Missing header -> `400`; missing source -> `404`. |
@@ -282,7 +283,8 @@ Because `resource_id` is the inode UUID/hex identity, the `ETag` changes on ever
 ### 4.11 `DELETE /v1/fs/{path}`
 - Query parameters:
   - `?recursive` (`?recursive=1`): recursively deletes a directory subtree (`200 {"status": "ok"}`).
-  - `?kind=file` or `?kind=dir`: optional type assertion; any other `kind` value returns `400`. `?kind=file` on a directory or `?kind=dir` on a non-directory returns `400`/`409`.
+  - `?kind=file` or `?kind=dir`: optional type assertion; any other unknown `kind` value returns `400`. `?kind=file` on a directory or `?kind=dir` on a non-directory returns `400`/`409`.
+  - `?kind=file-if-match` / `?kind=file-if-match-revision`: Main-only conditional file unlinks (must omit `?recursive`). Require single `X-Dat9-Expected-Resource`; `file-if-match-revision` also requires single positive `X-Dat9-Expected-Revision`. Return `404 PATH_NOT_FOUND` when absent, `409 RESOURCE_MISMATCH` on directory/different resource, or `409 REVISION_CONFLICT` on revision mismatch.
 - Deleting a non-empty directory without `?recursive` returns `409` (`directory_not_empty`).
 - Deleting a non-existent path returns `404`.
 

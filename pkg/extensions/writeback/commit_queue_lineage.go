@@ -82,7 +82,7 @@ func entryCanRebaseOntoLandedParent(entry *CommitEntry, proof pathCommitLandmark
 		entry.ParentSnapshotID == "" || proof.snapshotID == "" {
 		return false
 	}
-	if entry.recovered {
+	if entry.recovered || entry.createID != "" || entry.created.Revision > 0 {
 		return false
 	}
 	if entry.ParentSnapshotID != proof.snapshotID && !slices.Contains(entry.liveAncestors, proof.snapshotID) {
@@ -127,13 +127,13 @@ func (cq *CommitQueue) landedLimitLocked() int {
 }
 
 func (cq *CommitQueue) reparentQueuedSnapshotLocked(entry *CommitEntry, oldParentID, newParentID string) bool {
-	if cq == nil || entry == nil || cq.index == nil || entry.PendingIndexGen == 0 {
+	if cq == nil || entry == nil || cq.index == nil || entry.putGen() == 0 {
 		return false
 	}
 	// Lineage is intentionally process-local: mutable staging.ShadowStore bytes and
 	// their JSON metadata are not atomically replaced across a crash. Recovery
 	// therefore loses this proof and fails closed rather than trusting it.
-	ok, err := cq.index.ReparentSnapshotIfGeneration(entry.Path, entry.PendingIndexGen, entry.SnapshotID, oldParentID, newParentID)
+	ok, err := cq.index.ReparentSnapshotIfGeneration(entry.Path, entry.putGen(), entry.SnapshotID, oldParentID, newParentID)
 	if err != nil {
 		safeLogPrintf("commit queue: direct-parent compression failed for %s: %v", entry.Path, err)
 		return false
@@ -456,7 +456,8 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 	}
 	// ShadowSpill payloads stream from the shadow file instead of being held
 	// in memory, so the whole-payload comparison below does not apply.
-	if entry.ShadowSpill {
+	if entry.ShadowSpill || entry.createID != "" || entry.created.Revision > 0 {
+		// A reserved upload needs verifySelfLanding's inode and revision proof.
 		return false, nil
 	}
 	// A replaced generation means a newer writer superseded this entry: its
@@ -529,7 +530,7 @@ func (cq *CommitQueue) resolveStalePayloadAsIdempotent(ctx context.Context, entr
 	}
 	safeLogPrintf("commit queue: stale payload for %s is byte-identical to durable rev %d; resolving the rejected entry as an already-landed duplicate", entry.Path, stat.Revision)
 	// A concurrent UpdateMode still needs an upload identity on this duplicate.
-	entry.LandedResourceID = stat.ResourceID
+	entry.LandedResourceID = confirm.ResourceID
 	entry.modeRetryRev = &stat.Revision
 	if err := cq.onCommitSuccessWithOptions(entry, stat.Revision, stat.Revision, remoteModeApplied); err != nil {
 		cq.onCommitPostUploadFailure(entry, err)

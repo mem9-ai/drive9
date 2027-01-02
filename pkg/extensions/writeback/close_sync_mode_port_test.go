@@ -13,9 +13,8 @@ package writeback
 //     write as fallback when create fails);
 //   - large files commit through the shadow-spill staging path and the flush
 //     waits for the path's own landing (B4);
-//   - a deferred mode (pendingMode) applies only after the content it
-//     describes has landed, as a separate remote chmod when the server has
-//     not advertised the combined contract (testbackend does not).
+//   - non-default creation permissions are established before content,
+//     while a deferred explicit chmod applies after the image lands.
 //
 // Not ported from v1:
 //   - TestCloseSyncCombinedModeLogsFallbackOncePerCooldown and
@@ -40,6 +39,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,7 +55,7 @@ import (
 )
 
 // methodRecorder tags the wire-level operations a flush produced, in order:
-// CREATE (POST ?create), CHMOD (POST ?chmod or /v2/meta/setattr), PUT, INITIATE/PART/COMPLETE
+// CREATE (POST ?create), CHMOD (POST ?chmod), SETATTR (POST /v2/meta/setattr), PUT, INITIATE/PART/COMPLETE
 // (multipart), everything else by method.
 type methodRecorder struct {
 	mu     sync.Mutex
@@ -64,10 +64,12 @@ type methodRecorder struct {
 
 func (m *methodRecorder) tag(r *http.Request) string {
 	switch {
-	case r.URL.Query().Has("create"):
+	case r.URL.Query().Has("create") || r.URL.Query().Has("create_mode"):
 		return "CREATE"
-	case r.URL.Query().Has("chmod") || r.URL.Path == "/v2/meta/setattr":
+	case r.URL.Query().Has("chmod"):
 		return "CHMOD"
+	case r.URL.Path == "/v2/meta/setattr":
+		return "SETATTR"
 	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/v1/fs/"):
 		return "PUT"
 	case r.Method == http.MethodPost && r.URL.Path == "/v2/uploads/initiate":
@@ -147,8 +149,7 @@ func createModeFile(t *testing.T, ch *fs.Chain, path string, mode uint32) fs.Han
 // v1 TestCloseSyncCombinedModeCommitsContentAndMode: create modes ride the
 // commit boundary — content and mode both land at close, the remote mode is
 // the permission slice (mode&0o777), and a repeated flush does not re-upload.
-// A create mode of exactly 0 is legitimate but the remote create keeps the
-// server default and no chmod is issued (applyPendingMode skips mode 0).
+// This helper omits HasMode, so a synthesized zero keeps the server default.
 func TestPortCloseSyncCreateModeCommitsContentAndMode(t *testing.T) {
 	for _, mode := range []uint32{0o755, 0, 0o4755} {
 		t.Run(fmt.Sprintf("%o", mode), func(t *testing.T) {
@@ -174,16 +175,12 @@ func TestPortCloseSyncCreateModeCommitsContentAndMode(t *testing.T) {
 			if n.Mode&0o777 != wantMode {
 				t.Fatalf("remote mode = %o, want %o", n.Mode&0o777, wantMode)
 			}
-			puts, chmods := rec.count("PUT"), rec.count("CHMOD")
+			puts, chmods := rec.count("PUT"), rec.count("CHMOD")+rec.count("SETATTR")
 			if puts != 1 {
 				t.Fatalf("PUT count = %d, want 1", puts)
 			}
-			wantChmods := 1
-			if mode == 0 {
-				wantChmods = 0
-			}
-			if chmods != wantChmods {
-				t.Fatalf("CHMOD count = %d, want %d", chmods, wantChmods)
+			if chmods != 0 {
+				t.Fatalf("CHMOD count = %d, want 0", chmods)
 			}
 			// Release of the already-committed handle must not re-upload.
 			if err := h.Release(ctx); err != nil {
@@ -196,13 +193,8 @@ func TestPortCloseSyncCreateModeCommitsContentAndMode(t *testing.T) {
 	}
 }
 
-// v1 TestCloseSyncCombinedModeRequiresAdvertisedContract (fs-level half):
-// without the advertised combined contract the commit is content-only and
-// the mode follows as a separate chmod — ordered strictly after the content
-// upload so a mode can never describe bytes that are not durable yet. The
-// queue-level capability matrix is commit_queue_mode_port_test.go's
-// TestCommitQueueBatchModeRequiresCapability.
-func TestPortCloseSyncUnadvertisedModeAppliesChmodAfterContent(t *testing.T) {
+// The create endpoint can confirm mode even without batch mode support.
+func TestPortCloseSyncUnadvertisedModeCreatesBeforeContent(t *testing.T) {
 	rec := &methodRecorder{}
 	ch, b := newModeStack(t, rec)
 	ctx := context.Background()
@@ -219,28 +211,14 @@ func TestPortCloseSyncUnadvertisedModeAppliesChmodAfterContent(t *testing.T) {
 		t.Fatalf("remote = %q mode=%o", n.Data, n.Mode&0o777)
 	}
 	events := rec.snapshot()
-	putAt, chmodAt := -1, -1
-	for i, e := range events {
-		switch e {
-		case "PUT":
-			if putAt < 0 {
-				putAt = i
-			}
-		case "CHMOD":
-			if chmodAt < 0 {
-				chmodAt = i
-			}
-		}
-	}
-	if putAt < 0 || chmodAt < 0 || chmodAt < putAt {
-		t.Fatalf("event order = %v, want content PUT before mode CHMOD", events)
+	createAt, putAt := slices.Index(events, "CREATE"), slices.Index(events, "PUT")
+	if createAt < 0 || putAt <= createAt || slices.Contains(events, "CHMOD") || slices.Contains(events, "SETATTR") {
+		t.Fatalf("event order = %v, want CREATE before PUT without CHMOD", events)
 	}
 }
 
-// B10.4 (v1 TestCloseSyncCombinedModeFallsBackForUnsupportedEndpoint's new
-// shape): an empty creation prefers the CreateFileCtx endpoint; when that
-// endpoint fails, the conditional write lands the file instead. A create
-// mode other than the default applies as a chmod after either route.
+// An empty create prefers the create endpoint. A default-mode create can
+// fall back to a conditional write if that endpoint fails.
 func TestPortCloseSyncEmptyCreatePrefersCreateEndpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -250,13 +228,13 @@ func TestPortCloseSyncEmptyCreatePrefersCreateEndpoint(t *testing.T) {
 	}{
 		{"create-endpoint", false, 0o644, []string{"CREATE"}},
 		{"create-fallback", true, 0o644, []string{"CREATE", "PUT"}},
-		{"create-mode", false, 0o755, []string{"CREATE", "CHMOD"}},
+		{"create-mode", false, 0o755, []string{"CREATE"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := &methodRecorder{}
 			b := testbackend.NewBackend()
 			ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Query().Has("create") && tc.createFails {
+				if (r.URL.Query().Has("create") || r.URL.Query().Has("create_mode")) && tc.createFails {
 					http.Error(w, `{"error":"create unavailable"}`, http.StatusInternalServerError)
 					return
 				}
@@ -307,16 +285,12 @@ func TestPortCloseSyncEmptyCreatePrefersCreateEndpoint(t *testing.T) {
 	}
 }
 
-// v1 TestCloseSyncCombinedModeForbiddenFallsBackWithoutBypassingPermissions,
-// adapted to the new plane: a chmod denied after the content commit fails the
-// flush while the content stays durably committed; the new inline path
-// consumes the deferred mode at that boundary, so a retry neither re-uploads
-// the content nor re-applies the denied mode.
+// A transient failure of an explicit chmod must retry only the metadata.
 func TestPortCloseSyncModeFailureKeepsCommittedContent(t *testing.T) {
 	rec := &methodRecorder{}
 	b := testbackend.NewBackend()
 	ts := httptest.NewServer(rec.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Has("chmod") {
+		if r.URL.Query().Has("chmod") && rec.count("CHMOD") == 1 {
 			http.Error(w, `{"error":"transient chmod failure"}`, http.StatusInternalServerError)
 			return
 		}
@@ -362,8 +336,11 @@ func TestPortCloseSyncModeFailureKeepsCommittedContent(t *testing.T) {
 	if got := rec.count("PUT"); got != 1 {
 		t.Fatalf("retry re-uploaded content: PUTs=%d", got)
 	}
-	if got := rec.count("CHMOD"); got != 1 {
-		t.Fatalf("retry re-applied denied mode: CHMODs=%d", got)
+	if got := rec.count("CHMOD"); got != 2 {
+		t.Fatalf("CHMODs=%d, want original and retry", got)
+	}
+	if n, _ := b.Node("/scoped.txt"); n.Mode != 0o755 {
+		t.Fatalf("mode after retry = %o, want 0755", n.Mode)
 	}
 	if err := h.Release(ctx); err != nil {
 		t.Fatal(err)
@@ -378,12 +355,14 @@ func TestPortCloseSyncModeFailureKeepsCommittedContent(t *testing.T) {
 func TestPortCloseSyncConcurrentChmodDuringUpload(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		byHandle   bool
 		chmodFails bool
 		wantMode   uint32
-		wantErr    bool
 	}{
-		{"newer-mode-wins", false, 0o600, false},
-		{"newer-mode-failure-keeps-content", true, 0o644, true},
+		{"newer-mode-wins", false, false, 0o600},
+		{"newer-mode-failure-keeps-content", false, true, 0o640},
+		{"fchmod-wins", true, false, 0o600},
+		{"fchmod-failure-keeps-content", true, true, 0o640},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			entered, release := make(chan struct{}), make(chan struct{})
@@ -395,7 +374,7 @@ func TestPortCloseSyncConcurrentChmodDuringUpload(t *testing.T) {
 					once.Do(func() { close(entered) })
 					<-release
 				}
-				if r.URL.Query().Has("chmod") && tc.chmodFails {
+				if tc.chmodFails && (r.URL.Query().Has("chmod") || r.URL.Path == "/v2/meta/setattr") {
 					http.Error(w, `{"error":"transient chmod failure"}`, http.StatusInternalServerError)
 					return
 				}
@@ -424,7 +403,7 @@ func TestPortCloseSyncConcurrentChmodDuringUpload(t *testing.T) {
 			})
 			ctx := context.Background()
 
-			h := createModeFile(t, ch, "/race.txt", 0o644)
+			h := createModeFile(t, ch, "/race.txt", 0o640)
 			if err := h.Write(ctx, 0, []byte("close-sync content")); err != nil {
 				t.Fatal(err)
 			}
@@ -435,16 +414,20 @@ func TestPortCloseSyncConcurrentChmodDuringUpload(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("upload did not start")
 			}
-			if _, err := ch.Dispatch(ctx, &fs.Op{Kind: fs.OpSetAttr, Path: "/race.txt", Mode: 0o600}); err != nil {
+			op := &fs.Op{Kind: fs.OpSetAttr, Path: "/race.txt", Mode: 0o600, HasMode: true}
+			if tc.byHandle {
+				op.Handle = h
+			}
+			if _, err := ch.Dispatch(ctx, op); err != nil {
 				t.Fatalf("concurrent chmod: %v", err)
 			}
 			close(release)
 			select {
 			case err := <-done:
-				if tc.wantErr && err == nil {
+				if tc.chmodFails && err == nil {
 					t.Fatal("failed newer chmod returned success")
 				}
-				if !tc.wantErr && err != nil {
+				if !tc.chmodFails && err != nil {
 					t.Fatalf("flush: %v", err)
 				}
 			case <-time.After(5 * time.Second):

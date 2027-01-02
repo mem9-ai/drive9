@@ -207,6 +207,121 @@ func TestExtentV2ReadStreamServesPlan(t *testing.T) {
 	}
 }
 
+func TestReadExtentPinned(t *testing.T) {
+	for _, page := range []string{"initial", "continuation", "refresh"} {
+		for _, tc := range []struct {
+			name, id, rev string
+			size          int64
+			want          error
+		}{
+			{"intact", "res", "4", 2, nil},
+			{"lagging", "res", "3", 2, ErrConflict},
+			{"newer", "res", "5", 2, ErrConflict},
+			{"missing-revision", "res", "", 2, ErrConflict},
+			{"wrong-size", "res", "4", 3, ErrConflict},
+			{"wrong-resource", "other", "4", 2, ErrResourceMismatch},
+			{"missing-resource", "", "4", 2, ErrResourceMismatch},
+			{"classic", "", "", 0, ErrExtentNotServed},
+			{"not-found", "", "", 0, ErrResourceMismatch},
+		} {
+			t.Run(page+"/"+tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/expired":
+						w.WriteHeader(http.StatusForbidden)
+						return
+					case "/data":
+						_, _ = io.WriteString(w, "ab")
+						return
+					}
+					id, rev := tc.id, tc.rev
+					plan := ExtentReadPlan{Size: tc.size}
+					block := ExtentReadPlanBlock{Length: 2, URL: "http://" + r.Host + "/data"}
+					if page != "initial" && r.Header.Get("Range") == "" {
+						// Start with a valid plan that forces a second GET.
+						id, rev, plan.Size = "res", "4", 2
+						if page == "continuation" {
+							block.Length, plan.NextOffset = 1, 1
+						} else {
+							block.URL = "http://" + r.Host + "/expired"
+						}
+					} else if tc.name == "not-found" {
+						http.NotFound(w, r)
+						return
+					} else if tc.name == "classic" {
+						_, _ = io.WriteString(w, "ab")
+						return
+					} else if page == "continuation" {
+						block.FileOffset, block.BlockOffset, block.Length = 1, 1, 1
+					}
+					w.Header().Set("X-Dat9-Content-Layout", "extent")
+					if id != "" {
+						w.Header().Set("X-Dat9-Resource-ID", id)
+					}
+					if rev != "" {
+						w.Header().Set("X-Dat9-Revision", rev)
+					}
+					plan.Blocks = []ExtentReadPlanBlock{block}
+					_ = json.NewEncoder(w).Encode(plan)
+				}))
+				t.Cleanup(srv.Close)
+
+				rc, err := New(srv.URL, "").ReadExtentPinned(t.Context(), "/file", "res", 4, 2)
+				if page == "initial" && tc.name == "not-found" {
+					if !IsNotFound(err) {
+						t.Errorf("open = %v, want HTTP 404", err)
+					}
+					return
+				}
+				if page == "initial" && tc.want != nil {
+					if !errors.Is(err, tc.want) {
+						t.Errorf("open = %v, want %v", err, tc.want)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(rc)
+				_ = rc.Close()
+				var want string
+				if tc.want == nil {
+					want = "ab"
+				} else if page == "continuation" {
+					want = "a" // Only the verified first page may be returned.
+				}
+				if !errors.Is(err, tc.want) || string(got) != want {
+					t.Errorf("read = %q, %v, want %q, %v", got, err, want, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestReadExtentPinnedEmpty(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		w.Header().Set("X-Dat9-Content-Layout", "extent")
+		w.Header().Set("X-Dat9-Resource-ID", "res")
+		w.Header().Set("X-Dat9-Revision", "4")
+		_ = json.NewEncoder(w).Encode(ExtentReadPlan{Size: 0})
+	}))
+	t.Cleanup(srv.Close)
+
+	rc, err := New(srv.URL, "").ReadExtentPinned(t.Context(), "/empty", "res", 4, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || len(got) != 0 {
+		t.Errorf("empty read = %q, %v", got, err)
+	}
+}
+
 func TestExtentV2GetExtentReadPlan(t *testing.T) {
 	ts := newExtentV2TestServer(t)
 	cl := New(ts.URL, "")

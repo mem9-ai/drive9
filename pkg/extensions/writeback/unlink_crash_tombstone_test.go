@@ -203,7 +203,7 @@ func TestUnlinkOfOpenFileInsideFsyncWindowDoesNotResurrectAfterCrash(t *testing.
 	if err := h.Write(ctx, 0, []byte("doomed-by-unlink\n")); err != nil {
 		t.Fatal(err)
 	}
-	// Interactive fsync: shadow + JournalPendingMeta + JournalFsync, async enqueue.
+	// Interactive fsync syncs the shadow and JournalPendingMeta before enqueue.
 	if err := h.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -370,9 +370,7 @@ func TestUnlinkMarkerFailureDropsPreservedState(t *testing.T) {
 		t.Fatal("marker failure must drop the retained pending entry")
 	}
 
-	// Full recovery-mount shape: replay + queue RecoverPending. The replayed
-	// fsync frame re-adds an index entry, but the missing shadow makes
-	// recoveredEntry prune it — nothing re-uploads.
+	// Replay and queue recovery must reject a pending image with no shadow.
 	s.hold.Store(false)
 	recovered, err := staging.NewStaging(s.dir)
 	if err != nil {

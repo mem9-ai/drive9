@@ -41,6 +41,8 @@ func TestParseTokenOpsPseudorootDirective(t *testing.T) {
 	}{
 		{name: "directive only", raw: "pseudoroot", want: "pseudoroot"},
 		{name: "canonical order", raw: "write,pseudoroot,list,read", want: "pseudoroot,read,list,write"},
+		{name: "chmod only", raw: "chmod", want: "chmod"},
+		{name: "chmod last", raw: "chmod,delete,write,chmod", want: "write,delete,chmod"},
 		{name: "duplicate directive", raw: "pseudoroot,pseudoroot", want: "pseudoroot"},
 		{name: "search still requires read", raw: "pseudoroot,search", wantErr: "search op requires read"},
 		{name: "legacy traverse rejected", raw: "traverse", wantErr: `unknown op "traverse"`},

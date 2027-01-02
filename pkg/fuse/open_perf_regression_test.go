@@ -116,7 +116,7 @@ func newDefaultStackTestRuntime(t *testing.T, b *testbackend.Backend, batchWindo
 			return
 		case r.Method == http.MethodGet && r.URL.Path != "/v1/events":
 			counts.gets.Add(1)
-		case r.Method == http.MethodPost && r.URL.Query().Has("create"):
+		case r.Method == http.MethodPost && (r.URL.Query().Has("create") || r.URL.Query().Has("create_mode")):
 			counts.postCreates.Add(1)
 		case r.Method == http.MethodPut:
 			counts.puts.Add(1)
@@ -529,7 +529,7 @@ func TestNonExclusiveCreateInSessionDirUsesPendingNewAndBatchWrite(t *testing.T)
 			return
 		case r.Method == http.MethodHead:
 			counts.heads.Add(1)
-		case r.Method == http.MethodPost && r.URL.Query().Has("create"):
+		case r.Method == http.MethodPost && (r.URL.Query().Has("create") || r.URL.Query().Has("create_mode")):
 			counts.postCreates.Add(1)
 		case r.Method == http.MethodPut:
 			counts.puts.Add(1)

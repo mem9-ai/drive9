@@ -34,6 +34,7 @@ package extent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"hash/fnv"
 	"os"
@@ -108,6 +109,11 @@ type Bridge struct {
 	// any pathname occupant (an unbound fresh descriptor must not PATCH
 	// whoever happens to hold the name).
 	freshCreate map[meta.Ino]bool
+	// Replay the key only until the empty extent and its mode are confirmed.
+	// The first PATCH stays bound to that reservation across lost replies.
+	createIDs         map[meta.Ino]string
+	reservedCreate    map[meta.Ino]reservedExtentCreate
+	pendingCreateMode map[meta.Ino]createModeRetry
 	// layoutPendingID is the resource identity of OUR landed upload for
 	// an inode, carried forward as X-Dat9-Expected-Resource on PATCH commits.
 	layoutPendingID map[meta.Ino]string
@@ -193,6 +199,33 @@ type pendingWrite struct {
 	size     int64  // visible length
 }
 
+// The digest covers [start, end). The staged block and offset let us
+// recompute a digest when a later truncate or overwrite splits the span.
+type reservedByteSpan struct {
+	start, end int64
+	digest     [sha256.Size]byte
+	blockKey   string
+	blockOff   int64
+}
+
+// Spans are immutable, sorted and disjoint. All gaps up to size are zero.
+type reservedPatchImage struct {
+	size  int64
+	spans []reservedByteSpan
+}
+
+type reservedExtentCreate struct {
+	created   client.CreateFileResult
+	base      reservedPatchImage
+	sent      reservedPatchImage
+	sentValid bool
+}
+
+type createModeRetry struct {
+	target client.CreateFileResult
+	mode   uint32
+}
+
 // NewBridge builds the meta.Meta implementation.
 func NewBridge(cfg Config) *Bridge {
 	if cfg.RemoteRoot == "" {
@@ -238,6 +271,9 @@ func NewBridge(cfg Config) *Bridge {
 		layoutPending:     make(map[meta.Ino]bool),
 		layoutPendingID:   make(map[meta.Ino]string),
 		freshCreate:       make(map[meta.Ino]bool),
+		createIDs:         make(map[meta.Ino]string),
+		reservedCreate:    make(map[meta.Ino]reservedExtentCreate),
+		pendingCreateMode: make(map[meta.Ino]createModeRetry),
 		commitErr:         make(map[meta.Ino]error),
 		closedRetained:    make(map[meta.Ino]struct{}),
 		verifyBase:        make(map[meta.Ino]verifyBase),
@@ -305,6 +341,9 @@ func (b *Bridge) ResetForGeneration(cl *client.Client) {
 	b.layoutPending = make(map[meta.Ino]bool)
 	b.layoutPendingID = make(map[meta.Ino]string)
 	b.freshCreate = make(map[meta.Ino]bool)
+	b.createIDs = make(map[meta.Ino]string)
+	b.reservedCreate = make(map[meta.Ino]reservedExtentCreate)
+	b.pendingCreateMode = make(map[meta.Ino]createModeRetry)
 	b.commitErr = make(map[meta.Ino]error)
 	b.closedRetained = make(map[meta.Ino]struct{})
 	b.onRetireClosed = nil

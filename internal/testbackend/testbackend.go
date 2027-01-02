@@ -7,6 +7,8 @@
 package testbackend
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -79,7 +81,8 @@ type uploadState struct {
 	// (0) is enforced, by complete, facing an existing row with a 409; a
 	// positive revision is recorded and ignored — see the comment at the
 	// enforcement site for why this fake cannot verify one.
-	expected *int64
+	expected         *int64
+	expectedResource string
 }
 
 // partSizeFor returns the byte size of a 1-based part number.
@@ -217,7 +220,7 @@ func (b *Backend) Node(path string) (Node, bool) {
 	if !ok {
 		return Node{}, false
 	}
-	return Node{Data: append([]byte(nil), n.Data...), IsDir: n.IsDir, Mode: n.Mode, Rev: n.Rev, Mtime: n.Mtime, ResourceID: n.ResourceID, Tags: cloneTags(n.Tags)}, true
+	return Node{Data: append([]byte(nil), n.Data...), IsDir: n.IsDir, Mode: n.Mode, Rev: n.Rev, Mtime: n.Mtime, ResourceID: n.ResourceID, ContentLayout: n.ContentLayout, Tags: cloneTags(n.Tags)}, true
 }
 
 // Snapshot returns a deep copy of all entries (path → node).
@@ -367,17 +370,25 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.mu.Unlock()
 	if r.Method == http.MethodPost && r.URL.Path == "/v2/meta/setattr" {
 		var req struct {
-			NodeID string  `json:"node_id"`
-			Mode   *uint32 `json:"mode"`
+			NodeID           string  `json:"node_id"`
+			ExpectedRevision int64   `json:"expected_revision"`
+			Mode             *uint32 `json:"mode"`
+			MtimeMs          *int64  `json:"mtime_ms"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.NodeID == "" || req.Mode == nil {
-			b.writeErr(w, http.StatusBadRequest, "expected node_id and mode")
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.NodeID == "" || req.Mode == nil ||
+			req.ExpectedRevision < 0 || (req.MtimeMs != nil && *req.MtimeMs < 0) {
+			b.writeErrCode(w, http.StatusBadRequest, "invalid setattr arguments", "INVALID_ARGUMENT")
 			return
 		}
 		b.mu.Lock()
 		for _, n := range b.files {
 			if n.ResourceID == req.NodeID {
-				n.Mode = *req.Mode
+				if req.ExpectedRevision > 0 && n.Rev != req.ExpectedRevision {
+					b.mu.Unlock()
+					b.writeErrCode(w, http.StatusConflict, "revision conflict", "REVISION_CONFLICT")
+					return
+				}
+				n.Mode = n.Mode&uint32(syscall.S_IFMT) | (*req.Mode & 0o777)
 				attr := map[string]any{"node_id": n.ResourceID, "mode": n.Mode, "revision": n.Rev}
 				b.mu.Unlock()
 				b.writeJSON(w, map[string]any{"attr": attr})
@@ -400,6 +411,12 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			b.mu.Lock()
+			expectedResource := r.Header.Get("X-Dat9-Expected-Resource")
+			if expectedResource != "" && expectedResource != b.objectIDLocked(b.files[req.Path]) {
+				b.mu.Unlock()
+				b.writeErr(w, http.StatusConflict, "resource mismatch")
+				return
+			}
 			b.uploadSeq++
 			id := fmt.Sprintf("up-%d", b.uploadSeq)
 			partSize := int64(16 << 20)
@@ -409,7 +426,10 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if nParts < 1 {
 				nParts = 1
 			}
-			b.uploads[id] = &uploadState{path: req.Path, parts: map[int][]byte{}, partSize: partSize, totalSize: total, expected: req.ExpectedRevision}
+			b.uploads[id] = &uploadState{
+				path: req.Path, parts: map[int][]byte{}, partSize: partSize, totalSize: total,
+				expected: req.ExpectedRevision, expectedResource: expectedResource,
+			}
 			b.mu.Unlock()
 			w.WriteHeader(http.StatusAccepted)
 			b.writeJSON(w, map[string]any{"upload_id": id, "key": req.Path, "part_size": partSize, "total_parts": nParts, "resumable": false})
@@ -510,6 +530,11 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				// not the server's per-file numbering, so a positive expected
 				// revision is not something it could verify without also
 				// changing the revision space every other suite builds on.
+				if us.expectedResource != "" && us.expectedResource != b.objectIDLocked(b.files[us.path]) {
+					b.mu.Unlock()
+					b.writeErr(w, http.StatusConflict, "resource mismatch")
+					return
+				}
 				if us.expected != nil && *us.expected == 0 && b.files[us.path] != nil {
 					b.mu.Unlock()
 					b.writeErr(w, http.StatusConflict, "already exists")
@@ -789,6 +814,10 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"status":           "ok",
 			"max_upload_bytes": 1 << 30,
 			"inline_threshold": 1 << 20,
+			"storage_capabilities": map[string]any{
+				"completion_identity_v1": true,
+				"create_mode_v1":         true,
+			},
 		})
 		return
 	}
@@ -1039,6 +1068,11 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		expected := r.Header.Get("X-Dat9-Expected-Revision")
 		b.mu.Lock()
 		n := b.files[p]
+		if id := r.Header.Get("X-Dat9-Expected-Resource"); id != "" && id != b.objectIDLocked(n) {
+			b.mu.Unlock()
+			b.writeErr(w, http.StatusConflict, "resource mismatch")
+			return
+		}
 		if expected == "0" && n != nil {
 			b.mu.Unlock()
 			b.writeErr(w, http.StatusConflict, "already exists")
@@ -1072,6 +1106,72 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.writeCompletion(w, rev, resourceID)
 
 	case r.Method == http.MethodDelete:
+		kind := q.Get("kind")
+		if (kind == "file-if-match" || kind == "file-if-match-revision") && q.Has("recursive") {
+			b.writeErr(w, http.StatusBadRequest, "invalid delete selector")
+			return
+		}
+		if kind == "file-if-match" || kind == "file-if-match-revision" {
+			resVals := r.Header.Values("X-Dat9-Expected-Resource")
+			if len(resVals) != 1 || strings.TrimSpace(resVals[0]) == "" || strings.Contains(resVals[0], ",") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":"one X-Dat9-Expected-Resource header is required","code":"invalid_expected_resource"}`)
+				return
+			}
+			expRes := strings.TrimSpace(resVals[0])
+			var expRev int64
+			if kind == "file-if-match-revision" {
+				revVals := r.Header.Values("X-Dat9-Expected-Revision")
+				if len(revVals) != 1 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":"one positive X-Dat9-Expected-Revision header is required","code":"invalid_expected_revision"}`)
+					return
+				}
+				parsedRev, err := strconv.ParseInt(strings.TrimSpace(revVals[0]), 10, 64)
+				if err != nil || parsedRev <= 0 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":"one positive X-Dat9-Expected-Revision header is required","code":"invalid_expected_revision"}`)
+					return
+				}
+				expRev = parsedRev
+			}
+			b.mu.Lock()
+			if b.failDelete[p] > 0 {
+				b.failDelete[p]--
+				b.mu.Unlock()
+				b.writeErr(w, http.StatusServiceUnavailable, "delete unavailable")
+				return
+			}
+			n := b.files[p]
+			if n == nil {
+				b.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":"path not found","code":"PATH_NOT_FOUND"}`)
+				return
+			}
+			if n.IsDir || b.objectIDLocked(n) != expRes {
+				b.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, `{"error":"path names a different resource","code":"RESOURCE_MISMATCH"}`)
+				return
+			}
+			if kind == "file-if-match-revision" && n.Rev != expRev {
+				b.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, `{"error":"revision conflict","code":"REVISION_CONFLICT"}`)
+				return
+			}
+			delete(b.files, p)
+			b.mu.Unlock()
+			b.writeJSON(w, map[string]string{"status": "ok"})
+			return
+		}
 		expRev, _ := strconv.ParseInt(r.Header.Get("X-Dat9-Expected-Revision"), 10, 64)
 		b.mu.Lock()
 		if b.failDelete[p] > 0 {
@@ -1086,7 +1186,7 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			b.writeErr(w, http.StatusNotFound, "not found")
 			return
 		}
-		if q.Get("kind") == "file" && n.IsDir {
+		if kind == "file" && n.IsDir {
 			b.mu.Unlock()
 			b.writeErr(w, http.StatusNotFound, "not found")
 			return
@@ -1100,19 +1200,62 @@ func (b *Backend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 
-	case q.Has("create"):
-		b.mu.Lock()
-		if b.files[p] != nil {
-			b.mu.Unlock()
-			b.writeErr(w, http.StatusConflict, "already exists")
+	case q.Has("create") && q.Has("create_mode"):
+		b.writeErr(w, http.StatusBadRequest, "ambiguous POST action")
+
+	case q.Has("create") || q.Has("create_mode"):
+		if q.Has("create_mode") && !q.Has("mode") {
+			b.writeErr(w, http.StatusBadRequest, "mode query parameter is required for create_mode")
 			return
 		}
-		rev := b.nextRev
-		b.nextRev++
-		b.files[p] = &Node{Mode: 0o644, Rev: rev, Mtime: rev}
-		resourceID := b.objectIDLocked(b.files[p])
+		mode := uint32(0o644)
+		m, modeErr := strconv.ParseUint(q.Get("mode"), 10, 12)
+		if modeErr == nil {
+			mode = uint32(m)
+		}
+		var id, layout string
+		if createID := r.Header.Get("X-Dat9-Create-Id"); createID != "" {
+			sum := sha256.Sum256([]byte("drive9:create-id:v1:" + createID))
+			id = "cr_" + hex.EncodeToString(sum[:16])
+			layout = "single"
+			if q.Get("layout") == "extent" {
+				layout = "extent"
+			}
+		}
+		b.mu.Lock()
+		n := b.files[p]
+		if n != nil {
+			if id == "" || n.ResourceID != id || n.ContentLayout != layout || (n.Rev <= 1 && n.Mode != mode) {
+				b.mu.Unlock()
+				b.writeErr(w, http.StatusConflict, "already exists")
+				return
+			}
+		} else {
+			rev := b.nextRev
+			if id != "" {
+				for _, other := range b.files {
+					if other.ResourceID == id {
+						b.mu.Unlock()
+						b.writeErr(w, http.StatusConflict, "create ID already used")
+						return
+					}
+				}
+				rev = 1
+			} else {
+				b.nextRev++
+			}
+			n = &Node{Mode: mode, Rev: rev, Mtime: rev, ResourceID: id, ContentLayout: layout}
+			b.files[p] = n
+		}
+		reply := map[string]any{"revision": n.Rev, "resource_id": b.objectIDLocked(n)}
+		if id != "" || modeErr == nil {
+			reply["mode"] = n.Mode
+		}
+		if id != "" {
+			reply["content_layout"] = n.ContentLayout
+		}
 		b.mu.Unlock()
-		b.writeCompletion(w, rev, resourceID)
+		b.writeJSON(w, reply)
 
 	case q.Has("mkdir"):
 		mode := uint32(0o755)

@@ -103,6 +103,8 @@ func newExclusiveAsyncNSTestRuntime(
 				"storage_capabilities": map[string]any{
 					"extent_content_layout_v2": true,
 					"batch_write_mode_v1":      true,
+					"completion_identity_v1":   true,
+					"create_mode_v1":           true,
 				},
 			})
 			return
@@ -277,6 +279,7 @@ func TestExclusiveAsyncMkdirAndCpRTree(t *testing.T) {
 		writeFile(sub1Ino, fmt.Sprintf("a%d.txt", i), []byte(fmt.Sprintf("sub1-%d", i)), 0o644)
 		writeFile(sub2Ino, fmt.Sprintf("b%d.txt", i), []byte(fmt.Sprintf("sub2-%d", i)), 0o640)
 	}
+	writeFile(sub2Ino, "no-access.txt", []byte("private"), 0)
 
 	if got := counts.heads.Load(); got != 0 {
 		t.Fatalf("expected 0 HEADs during cp -r tree creation, got %d", got)
@@ -313,6 +316,9 @@ func TestExclusiveAsyncMkdirAndCpRTree(t *testing.T) {
 		if n, ok := b.Node(p2); !ok || string(n.Data) != fmt.Sprintf("sub2-%d", i) || n.Mode&0o777 != 0o640 {
 			t.Fatalf("remote %s mismatch: ok=%v node=%+v", p2, ok, n)
 		}
+	}
+	if n, ok := b.Node("/tree/sub2/no-access.txt"); !ok || n.Mode&0o777 != 0 {
+		t.Fatalf("remote no-access.txt = (ok=%v, node=%+v), want mode 0000", ok, n)
 	}
 	if counts.batchWrite.Load() == 0 {
 		t.Fatalf("expected small files to land via batch-write (batchWrite=%d, puts=%d)", counts.batchWrite.Load(), counts.puts.Load())

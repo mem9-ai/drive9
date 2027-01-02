@@ -1,12 +1,18 @@
 package extent
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -16,6 +22,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/utils"
+
 	"github.com/mem9-ai/drive9/pkg/client"
 )
 
@@ -362,31 +369,13 @@ func (b *Bridge) removeEntry(ctx meta.Context, parent meta.Ino, name string) sys
 	}
 	path := childPath(pp, name)
 	// Fresh, never-committed files have no server-side name yet.
-	st, err := b.client().StatCtx(ctxOf(ctx), path)
+	_, err := b.client().StatCtx(ctxOf(ctx), path)
 	if err == nil || !client.IsNotFound(err) {
 		if err := b.client().RemoveAllCtx(ctxOf(ctx), path); err != nil {
 			return errnoOf(err)
 		}
 	}
-	ino := inoFor(path)
-	b.mu.Lock()
-	delete(b.paths, ino)
-	delete(b.sizes, ino)
-	delete(b.buffered, ino)
-	delete(b.revs, ino)
-	delete(b.pubSizes, ino)
-	delete(b.revAt, ino)
-	delete(b.pending, ino)
-	delete(b.truncs, ino)
-	delete(b.truncSeq, ino)
-	delete(b.modes, ino)
-	for i, e := range b.paths {
-		if strings.HasPrefix(e, path+"/") {
-			delete(b.paths, i)
-		}
-	}
-	b.mu.Unlock()
-	_ = st
+	b.forgetFullPath(path)
 	return 0
 }
 
@@ -1150,14 +1139,15 @@ func (b *Bridge) InvalidateChunkCache(ctx meta.Context, ino meta.Ino, indx uint3
 	return 0
 }
 
-// commit lands the pending slices server-side: PATCH for existing extent
-// files, a sequential extent session for fresh ones.
+// commit uses PATCH for existing extents and mode-bearing creates. Only a
+// fresh file with default permissions can start with a sequential session.
 func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrite, size int64) error {
 	if len(pending) == 0 {
 		return b.flushTruncateOnly(ctx, ino, size)
 	}
 	b.mu.Lock()
 	snapTruncSeq := b.truncSeq[ino]
+	reserved, confirmed := b.reservedCreate[ino]
 	b.mu.Unlock()
 	path, ok := b.remotePath(ino)
 	if !ok {
@@ -1167,6 +1157,9 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 	fresh := err != nil && client.IsNotFound(err)
 	if err != nil && !fresh {
 		return err
+	}
+	if confirmed && (fresh || st.ResourceID != reserved.created.ResourceID) {
+		return client.ErrResourceMismatch
 	}
 	if !fresh && st.IsDir {
 		return fmt.Errorf("target %s is a directory", path)
@@ -1204,17 +1197,28 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 			return fmt.Errorf("target %s no longer holds our upload", path)
 		}
 	}
+	// A successful stat after a lost POST cannot prove ownership. Replay
+	// the same keyed create before deciding whether we may PATCH the name.
+	mode, hasMode := b.ModeOf(ino)
+	reserve := b.hasCreateID(ino) || hasMode && mode != 0o644 && (fresh || b.needsFreshIdentity(ino))
+	if (fresh || reserve) && !b.client().WarmCompletionIdentity(ctx) {
+		return fmt.Errorf("create %s: server does not advertise completion_identity_v1, so the landed object cannot be attributed to this descriptor", path)
+	}
+	if reserve {
+		created, err := b.createEmptyExtent(ctx, ino, path)
+		if err != nil {
+			return err
+		}
+		st = &client.StatResult{Revision: created.Revision, ResourceID: created.ResourceID, ContentLayout: created.ContentLayout}
+		fresh = false
+	}
 	if !fresh && b.needsFreshIdentity(ino) {
 		return fmt.Errorf("fresh create of %s has no attributable identity for the current occupant", path)
 	}
 	if !fresh && st.ContentLayout != client.ContentLayoutExtent {
 		return fmt.Errorf("target %s is not extent layout", path)
 	}
-
 	if fresh {
-		if !b.client().WarmCompletionIdentity(ctx) {
-			return fmt.Errorf("create %s: server does not advertise completion_identity_v1, so the landed object cannot be attributed to this descriptor", path)
-		}
 		landed := ""
 		landedRev := int64(0)
 		upctx := client.WithCompletedResourceSink(ctx, &landed)
@@ -1240,14 +1244,14 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 		}
 	} else {
 		revBefore := b.publishedRevision(ino)
-		if ferr := b.applyTruncateFloor(ctx, ino, path, st, size); ferr != nil {
-			return ferr
+		// A reservation started empty. A larger size on retry could be
+		// somebody else's edit, never a base to truncate before verifying.
+		if !confirmed {
+			if ferr := b.applyTruncateFloor(ctx, ino, path, st, size); ferr != nil {
+				return ferr
+			}
 		}
-		blocks, err := b.assemblePatchBlocks(ctx, path, pending)
-		if err != nil {
-			return err
-		}
-		if _, cerr := b.commitWithRetry(ctx, ino, path, blocks, size, st.Revision); cerr != nil {
+		if _, cerr := b.commitWithRetry(ctx, ino, path, pending, size, st); cerr != nil {
 			return cerr
 		}
 		if b.publishedRevision(ino) <= revBefore {
@@ -1258,11 +1262,9 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 	}
 
 	b.mu.Lock()
-	mode := b.modes[ino]
 	delete(b.commitErr, ino)
 	delete(b.verifyBase, ino)
-	delete(b.layoutPending, ino)
-	delete(b.freshCreate, ino)
+	b.clearFreshCreateLocked(ino)
 	if b.truncSeq[ino] == snapTruncSeq {
 		delete(b.truncs, ino)
 	}
@@ -1270,107 +1272,404 @@ func (b *Bridge) commit(ctx context.Context, ino meta.Ino, pending []pendingWrit
 	b.surgicalDeletePending(ino, pending)
 	b.releaseCommitted(ino, pending)
 	b.clearBufferedLength(ino, size)
-	if fresh && mode != 0 && mode != 0o644 {
-		_ = b.client().ChmodCtx(ctx, path, uint32(mode))
+	return nil
+}
+
+type patchRange struct {
+	start, end int64
+	write      int // index in pending, in write order
+}
+
+// visiblePatchRanges keeps the newest write at each offset. Ordered,
+// disjoint writes need no further work.
+func visiblePatchRanges(pending []pendingWrite, size int64) []patchRange {
+	writes := make([]patchRange, 0, len(pending))
+	lo, hi := size, int64(0)
+	ordered := true
+	for i, p := range pending {
+		start := int64(p.chunk)*meta.ChunkSize + int64(p.off)
+		end := min(start+p.size, size)
+		if start >= end {
+			continue
+		}
+		ordered = ordered && start >= hi
+		lo, hi = min(lo, start), max(hi, end)
+		writes = append(writes, patchRange{start, end, i})
+	}
+	if ordered {
+		return writes
+	}
+	return appendVisibleRanges(make([]patchRange, 0, len(writes)), writes, lo, hi)
+}
+
+// Bisect the offset range in file order, discarding everything before
+// the last write covering each window. At each of at most 63 levels a
+// write can partially cover only the two windows containing its endpoints.
+func appendVisibleRanges(out, writes []patchRange, lo, hi int64) []patchRange {
+	var window []patchRange
+	for _, w := range writes {
+		w.start, w.end = max(w.start, lo), min(w.end, hi)
+		if w.start >= w.end {
+			continue
+		}
+		if w.start == lo && w.end == hi {
+			window = window[:0]
+		}
+		window = append(window, w)
+	}
+	switch len(window) {
+	case 0:
+		return out
+	case 1:
+		w := window[0]
+		// Join adjacent pieces of the same write before hashing or uploading.
+		if n := len(out); n > 0 && out[n-1].write == w.write && out[n-1].end == w.start {
+			out[n-1].end = w.end
+			return out
+		}
+		return append(out, w)
+	default:
+		mid := lo + (hi-lo)/2
+		out = appendVisibleRanges(out, window, lo, mid)
+		return appendVisibleRanges(out, window, mid, hi)
+	}
+}
+
+func (b *Bridge) assemblePatchBlocks(ctx context.Context, path string, pending []pendingWrite) ([]client.ExtentBlockWrite, error) {
+	blocks, _, err := b.assemblePatch(ctx, path, pending, math.MaxInt64, false)
+	return blocks, err
+}
+
+// assemblePatch snapshots the same visible bytes that go on the wire.
+// A staged write can span several wire blocks but needs just one digest.
+func (b *Bridge) assemblePatch(ctx context.Context, path string, pending []pendingWrite, size int64, snapshot bool) ([]client.ExtentBlockWrite, []reservedByteSpan, error) {
+	ranges := visiblePatchRanges(pending, size)
+	blocks := make([]client.ExtentBlockWrite, 0, len(ranges))
+	var spans []reservedByteSpan
+	if snapshot {
+		spans = make([]reservedByteSpan, 0, len(ranges))
+	}
+	for _, w := range ranges {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		p := pending[w.write]
+		data, err := b.blockBytes(ctx, p, path)
+		if err != nil {
+			return nil, nil, err
+		}
+		off := w.start - (int64(p.chunk)*meta.ChunkSize + int64(p.off))
+		end := off + (w.end - w.start)
+		if end > int64(len(data)) {
+			return nil, nil, io.ErrUnexpectedEOF
+		}
+		part := data[off:end]
+		if snapshot {
+			s := reservedByteSpan{start: w.start, end: w.end, blockKey: p.checksum, blockOff: off}
+			whole := len(part) == len(data) && int64(len(data)) == p.size && len(p.checksum) == sha256.Size*2
+			if whole {
+				_, err = hex.Decode(s.digest[:], []byte(p.checksum))
+			}
+			if !whole || err != nil {
+				s.digest = sha256.Sum256(part)
+			}
+			spans = append(spans, s)
+		}
+		for len(part) > 0 {
+			n := min(len(part), int(client.ExtentBlockSize))
+			blocks = append(blocks, client.ExtentBlockWrite{Chunk: p.chunk, Off: p.off + uint32(off), Data: part[:n]})
+			off += int64(n)
+			part = part[n:]
+		}
+	}
+	return blocks, spans, nil
+}
+
+var zeroCheckBuf [32 << 10]byte
+
+type zeroCheckWriter struct{}
+
+func (zeroCheckWriter) Write(p []byte) (int, error) {
+	orig := len(p)
+	for len(p) > 0 {
+		n := min(len(p), len(zeroCheckBuf))
+		if !bytes.Equal(p[:n], zeroCheckBuf[:n]) {
+			return 0, client.ErrConflict
+		}
+		p = p[n:]
+	}
+	return orig, nil
+}
+
+// copyContext consumes exactly one span or hole, checking cancellation
+// between reads even when the client synthesizes zeros without doing I/O.
+func copyContext(ctx context.Context, dst io.Writer, src io.Reader, length int64, buf []byte) error {
+	r := io.LimitReader(src, length)
+	for length > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := r.Read(buf)
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if n > 0 {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			length -= int64(n)
+		}
+		if err == io.EOF && length == 0 {
+			return nil
+		}
+		if err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF) {
+			return client.ErrConflict
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// assemblePatchBlocks composes overlapping/repeated pending writes per chunk in
-// chronological order (so later writes overwrite earlier bytes at the same
-// position without duplicate PATCH offsets) and splits spans into
-// ExtentBlockSize pieces.
-func (b *Bridge) assemblePatchBlocks(ctx context.Context, path string, pending []pendingWrite) ([]client.ExtentBlockWrite, error) {
-	const piece = int64(client.ExtentBlockSize)
-	type byteSpan struct {
-		off  uint32
-		data []byte
-	}
-	var chunkOrder []uint32
-	byChunk := make(map[uint32][]byteSpan)
-	for _, p := range pending {
-		data, err := b.blockBytes(ctx, p, path)
-		if err != nil {
-			return nil, err
-		}
-		if p.size >= 0 && int64(len(data)) > p.size {
-			data = data[:p.size]
-		}
-		if len(data) == 0 {
-			continue
-		}
-		wStart := p.off
-		wEnd := p.off + uint32(len(data))
-		cur, exists := byChunk[p.chunk]
-		if !exists {
-			chunkOrder = append(chunkOrder, p.chunk)
-		}
-		next := make([]byteSpan, 0, len(cur)+2)
-		for _, s := range cur {
-			sEnd := s.off + uint32(len(s.data))
-			if sEnd <= wStart || s.off >= wEnd {
-				next = append(next, s)
-				continue
-			}
-			if s.off < wStart {
-				next = append(next, byteSpan{off: s.off, data: s.data[:wStart-s.off]})
-			}
-			if sEnd > wEnd {
-				next = append(next, byteSpan{off: wEnd, data: s.data[wEnd-s.off:]})
-			}
-		}
-		next = append(next, byteSpan{off: wStart, data: data})
-		sort.Slice(next, func(i, j int) bool { return next[i].off < next[j].off })
-		byChunk[p.chunk] = next
-	}
-	sort.Slice(chunkOrder, func(i, j int) bool { return chunkOrder[i] < chunkOrder[j] })
-	blocks := make([]client.ExtentBlockWrite, 0, len(pending)*2)
-	for _, ch := range chunkOrder {
-		for _, s := range byChunk[ch] {
-			if int64(len(s.data)) <= piece {
-				blocks = append(blocks, client.ExtentBlockWrite{Chunk: ch, Off: s.off, Data: s.data})
-				continue
-			}
-			for off := int64(0); off < int64(len(s.data)); off += piece {
-				end := off + piece
-				if end > int64(len(s.data)) {
-					end = int64(len(s.data))
-				}
-				blocks = append(blocks, client.ExtentBlockWrite{
-					Chunk: ch,
-					Off:   s.off + uint32(off),
-					Data:  s.data[off:end],
-				})
-			}
-		}
-	}
-	return blocks, nil
+func (r reservedExtentCreate) matchesBase(st *client.StatResult) bool {
+	return st.ResourceID == r.created.ResourceID && st.Revision == r.created.Revision && st.Size == r.base.size
 }
 
-func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string, blocks []client.ExtentBlockWrite, size, rev int64) (int64, error) {
+func (r reservedExtentCreate) advance(rev int64, img reservedPatchImage) reservedExtentCreate {
+	next := r.created
+	next.Revision = rev
+	return reservedExtentCreate{created: next, base: img}
+}
+
+func (img reservedPatchImage) equal(other reservedPatchImage) bool {
+	return img.size == other.size && slices.EqualFunc(img.spans, other.spans, func(a, b reservedByteSpan) bool {
+		return a.start == b.start && a.end == b.end && a.digest == b.digest
+	})
+}
+
+func (b *Bridge) statReservedBase(ctx context.Context, path string, r reservedExtentCreate) (*client.StatResult, error) {
+	st, err := b.client().StatCtx(ctx, path)
+	if client.IsNotFound(err) {
+		return nil, client.ErrResourceMismatch
+	}
+	if err != nil {
+		return nil, err
+	}
+	if st.ResourceID != r.created.ResourceID {
+		return nil, client.ErrResourceMismatch
+	}
+	if !r.matchesBase(st) {
+		return nil, client.ErrConflict
+	}
+	return st, nil
+}
+
+// Only a split span needs a new digest. If the staged block was released,
+// read just the surviving range, fenced by the verified base on both sides.
+func (b *Bridge) clipReservedSpan(ctx context.Context, path string, r reservedExtentCreate, s reservedByteSpan, start, end int64) (reservedByteSpan, error) {
+	if start == s.start && end == s.end {
+		return s, nil
+	}
+	s.blockOff += start - s.start
+	s.start, s.end = start, end
+	blockEnd := s.blockOff + (end - start)
+	if data, ok := b.blocks.stagedBytes(s.blockKey); ok && blockEnd <= int64(len(data)) {
+		s.digest = sha256.Sum256(data[s.blockOff:blockEnd])
+		return s, nil
+	}
+
+	if _, err := b.statReservedBase(ctx, path, r); err != nil {
+		return s, err
+	}
+	h := sha256.New()
+	buf := make([]byte, len(zeroCheckBuf))
+	for pos := start; pos < end; {
+		pageStart := pos
+		plan, err := b.client().GetExtentReadPlan(ctx, path, pos, end-1)
+		if client.IsNotFound(err) {
+			return s, client.ErrResourceMismatch
+		}
+		if isRangeNotSatisfiable(err) || errors.Is(err, client.ErrExtentNotServed) {
+			return s, client.ErrConflict
+		}
+		if err != nil {
+			return s, err
+		}
+		if plan.ResourceID != r.created.ResourceID {
+			return s, client.ErrResourceMismatch
+		}
+		if plan.Size != r.base.size || plan.Revision != r.created.Revision {
+			return s, client.ErrConflict
+		}
+		for _, blk := range plan.Blocks {
+			stop := min(end, blk.FileOffset+blk.Length)
+			if stop <= pos {
+				continue
+			}
+			if blk.FileOffset > pos {
+				return s, client.ErrConflict
+			}
+			if blk.Zero {
+				for rem := stop - pos; rem > 0; {
+					if err := ctx.Err(); err != nil {
+						return s, err
+					}
+					n := int(min(rem, int64(len(zeroCheckBuf))))
+					_, _ = h.Write(zeroCheckBuf[:n])
+					rem -= int64(n)
+				}
+				pos = stop
+				continue
+			}
+			off := blk.BlockOffset + (pos - blk.FileOffset)
+			rc, err := b.client().FetchExtentBlockRange(ctx, blk.URL, off, stop-pos)
+			if err != nil {
+				return s, err
+			}
+			err = copyContext(ctx, h, rc, stop-pos, buf)
+			_ = rc.Close()
+			if err != nil {
+				return s, err
+			}
+			pos = stop
+		}
+		if pos == pageStart || pos < end && plan.NextOffset != pos {
+			return s, client.ErrConflict
+		}
+	}
+	if _, err := b.statReservedBase(ctx, path, r); err != nil {
+		return s, err
+	}
+	s.digest = [sha256.Size]byte(h.Sum(nil))
+	return s, nil
+}
+
+// Merge the two ordered lists once. Skip covered base bytes and clip only
+// the fragments that survive both the dirty writes and the new EOF.
+func (b *Bridge) reservedImage(ctx context.Context, path string, r reservedExtentCreate, size int64, dirty []reservedByteSpan) (reservedPatchImage, error) {
+	base := r.base.spans
+	if len(base) == 0 {
+		return reservedPatchImage{size: size, spans: dirty}, nil
+	}
+	img := reservedPatchImage{size: size, spans: make([]reservedByteSpan, 0, len(base)+len(dirty))}
+	var pos int64
+	keepUntil := func(limit int64) error {
+		for len(base) > 0 && base[0].start < limit {
+			s := base[0]
+			start, end := max(pos, s.start), min(limit, s.end)
+			if start < end {
+				part, err := b.clipReservedSpan(ctx, path, r, s, start, end)
+				if err != nil {
+					return err
+				}
+				img.spans = append(img.spans, part)
+			}
+			if s.end > limit {
+				break
+			}
+			base = base[1:]
+		}
+		return nil
+	}
+	for _, s := range dirty {
+		if err := keepUntil(s.start); err != nil {
+			return reservedPatchImage{}, err
+		}
+		img.spans = append(img.spans, s)
+		pos = s.end
+	}
+	if err := keepUntil(size); err != nil {
+		return reservedPatchImage{}, err
+	}
+	return img, nil
+}
+
+func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string, pending []pendingWrite, size int64, base *client.StatResult) (int64, error) {
+	b.mu.Lock()
+	reserved, firstPatch := b.reservedCreate[ino]
+	b.mu.Unlock()
 	expRes := b.publicationIdentity(ino)
+	recovered := firstPatch && !reserved.matchesBase(base)
+	if firstPatch {
+		expRes = reserved.created.ResourceID
+		if recovered {
+			after, _, err := b.verifyReservedPatch(ctx, ino, path, reserved, base)
+			if err != nil {
+				return 0, err
+			}
+			base = after
+		}
+		// A failed floor can leave the reservation already at the verified
+		// revision. Always retry it before deciding the image is complete.
+		// Applying a floor sets base.Size strictly below the final size.
+		if err := b.applyTruncateFloor(ctx, ino, path, base, size); err != nil {
+			return 0, err
+		}
+		b.mu.Lock()
+		reserved = b.reservedCreate[ino]
+		b.mu.Unlock()
+		if recovered && size == base.Size && len(pending) == 0 {
+			return base.Revision, nil
+		}
+	}
+	blocks, dirty, err := b.assemblePatch(ctx, path, pending, size, firstPatch)
+	if err != nil {
+		return 0, err
+	}
+	if firstPatch {
+		desired, err := b.reservedImage(ctx, path, reserved, size, dirty)
+		if err != nil {
+			return 0, err
+		}
+		if recovered && desired.equal(reserved.base) {
+			return base.Revision, nil
+		}
+		reserved.sent, reserved.sentValid = desired, true
+		b.mu.Lock()
+		b.reservedCreate[ino] = reserved
+		b.mu.Unlock()
+	}
 	// Capture the revision the completion echoes for THIS publication. It is
 	// the only revision a later read may treat as already-published here:
 	// without it, a read can fetch a plan served by a lagging replica and
 	// hand the caller an image OLDER than one this mount already wrote.
 	var landedRev int64
 	pctx := client.WithCompletedRevisionSink(ctx, &landedRev)
-	err := b.client().CommitExtentPatchExpectedResource(pctx, path, size, blocks, rev, expRes)
+	err = b.client().CommitExtentPatchExpectedResource(pctx, path, size, blocks, base.Revision, expRes)
 	if err == nil {
 		b.recordLandedRevisionWithSize(ino, landedRev, size)
+		if firstPatch && landedRev > 0 {
+			b.mu.Lock()
+			b.reservedCreate[ino] = reserved.advance(landedRev, reserved.sent)
+			b.mu.Unlock()
+		}
 		return landedRev, nil
 	}
 	if errors.Is(err, client.ErrResourceMismatch) {
-		b.abandonIno(ino)
+		if !firstPatch {
+			b.abandonIno(ino)
+		}
 		return 0, err
 	}
-	// Revision conflict: re-base and retry once — blocks are
-	// content-addressed, nothing is re-uploaded. The re-stat is
-	// IDENTITY-CHECKED when a recovery constraint is active: a conflict
-	// against a replacement must never publish the staged data into it.
 	st, serr := b.client().StatCtx(ctx, path)
 	if serr != nil {
+		if firstPatch && client.IsNotFound(serr) {
+			return 0, client.ErrResourceMismatch
+		}
 		return 0, err
+	}
+	// A reserved create's PATCHes may only advance our verified base.
+	// Never rebase onto an intervening edit, even on the same inode.
+	if firstPatch {
+		if reserved.matchesBase(st) {
+			return 0, err
+		}
+		after, _, verr := b.verifyReservedPatch(ctx, ino, path, reserved, st)
+		if verr != nil {
+			return 0, verr
+		}
+		return after.Revision, nil
 	}
 	// The re-stat must still hold OUR object — a layout-pending upload's
 	// captured identity constrains conflict retries exactly like a
@@ -1392,6 +1691,78 @@ func (b *Bridge) commitWithRetry(ctx context.Context, ino meta.Ino, path string,
 	return 0, err2
 }
 
+// Verify all spans and holes in one pass, sharing the buffer across ranges.
+func (img reservedPatchImage) verify(ctx context.Context, rc io.Reader) error {
+	buf := make([]byte, len(zeroCheckBuf))
+	var pos int64
+	h := sha256.New()
+	for _, s := range img.spans {
+		if err := copyContext(ctx, zeroCheckWriter{}, rc, s.start-pos, buf); err != nil {
+			return err
+		}
+		h.Reset()
+		if err := copyContext(ctx, h, rc, s.end-s.start, buf); err != nil {
+			return err
+		}
+		if !bytes.Equal(h.Sum(buf[:0]), s.digest[:]) {
+			return client.ErrConflict
+		}
+		pos = s.end
+	}
+	if err := copyContext(ctx, zeroCheckWriter{}, rc, img.size-pos, buf); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	n, err := rc.Read(buf[:1])
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	if n != 0 || err != io.EOF {
+		return client.ErrConflict
+	}
+	return nil
+}
+
+// Without an echoed PATCH revision, the same inode must hold the entire
+// attempted image, including holes, throughout the read-back.
+func (b *Bridge) verifyReservedPatch(ctx context.Context, ino meta.Ino, path string, reserved reservedExtentCreate, st *client.StatResult) (*client.StatResult, reservedExtentCreate, error) {
+	if st.ResourceID != reserved.created.ResourceID {
+		return nil, reservedExtentCreate{}, client.ErrResourceMismatch
+	}
+	if !reserved.sentValid || st.Revision <= reserved.created.Revision || st.Size != reserved.sent.size {
+		return nil, reservedExtentCreate{}, client.ErrConflict
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, reservedExtentCreate{}, err
+	}
+	rc, err := b.client().ReadExtentPinned(ctx, path, reserved.created.ResourceID, st.Revision, reserved.sent.size)
+	if err == nil {
+		err = reserved.sent.verify(ctx, rc)
+		_ = rc.Close()
+	}
+	if err != nil {
+		switch {
+		case client.IsNotFound(err):
+			err = client.ErrResourceMismatch
+		case errors.Is(err, client.ErrExtentNotServed):
+			err = client.ErrConflict
+		}
+		return nil, reservedExtentCreate{}, err
+	}
+	next := reserved.advance(st.Revision, reserved.sent)
+	after, err := b.statReservedBase(ctx, path, next)
+	if err != nil {
+		return nil, reservedExtentCreate{}, err
+	}
+	b.recordLandedRevisionWithSize(ino, st.Revision, st.Size)
+	b.mu.Lock()
+	b.reservedCreate[ino] = next
+	b.mu.Unlock()
+	return after, next, nil
+}
+
 func (b *Bridge) applyTruncateFloor(ctx context.Context, ino meta.Ino, path string, st *client.StatResult, size int64) error {
 	b.mu.Lock()
 	truncLow, truncating := b.truncs[ino]
@@ -1399,19 +1770,37 @@ func (b *Bridge) applyTruncateFloor(ctx context.Context, ino meta.Ino, path stri
 	if !truncating || truncLow >= st.Size || truncLow >= size {
 		return nil
 	}
-	nextRev, err := b.commitWithRetry(ctx, ino, path, nil, truncLow, st.Revision)
+	nextRev, err := b.commitWithRetry(ctx, ino, path, nil, truncLow, st)
 	if err != nil {
 		return err
 	}
 	if nextRev <= 0 {
+		b.mu.Lock()
+		res, ok := b.reservedCreate[ino]
+		b.mu.Unlock()
 		nst, serr := b.client().StatCtx(ctx, path)
+		if ok && client.IsNotFound(serr) {
+			return client.ErrResourceMismatch
+		}
 		if serr != nil {
 			return serr
 		}
-		nextRev = nst.Revision
+		if ok {
+			// HEAD may already reflect a same-size edit by another writer.
+			after, _, verr := b.verifyReservedPatch(ctx, ino, path, res, nst)
+			if verr != nil {
+				return verr
+			}
+			nextRev = after.Revision
+		} else {
+			nextRev = nst.Revision
+		}
 	}
 	st.Revision = nextRev
 	st.Size = truncLow
+	if v, bounded := b.peekVerifyBase(ino); bounded {
+		b.setVerifyBase(ino, nextRev, v.resID)
+	}
 	b.mu.Lock()
 	if cur, ok := b.truncs[ino]; ok && cur == truncLow {
 		b.truncs[ino] = size
@@ -1552,28 +1941,180 @@ func (b *Bridge) flushPendingLocked(ctx context.Context, ino meta.Ino) error {
 	return nil
 }
 
+func (b *Bridge) createEmptyExtent(ctx context.Context, ino meta.Ino, path string) (client.CreateFileResult, error) {
+	b.mu.Lock()
+	if reserved, ok := b.reservedCreate[ino]; ok {
+		b.mu.Unlock()
+		return reserved.created, nil
+	}
+	id := b.createIDs[ino]
+	freshKey := id == ""
+	retry, pending := b.pendingCreateMode[ino]
+	b.mu.Unlock()
+
+	created := retry.target
+	var requested *uint32
+	if !pending {
+		c := b.client()
+		if mode, ok := b.ModeOf(ino); ok && mode != 0o644 {
+			requested = &mode
+			if err := c.CheckCreateModeSupport(ctx); err != nil {
+				if errors.Is(err, syscall.EOPNOTSUPP) {
+					return created, fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
+				}
+				return created, err
+			}
+		}
+		if freshKey {
+			var key [16]byte
+			_, _ = rand.Read(key[:])
+			id = hex.EncodeToString(key[:])
+			b.mu.Lock()
+			if existing := b.createIDs[ino]; existing != "" {
+				id = existing
+				freshKey = false
+			} else {
+				b.createIDs[ino] = id
+			}
+			b.mu.Unlock()
+		}
+		var err error
+		created, err = c.CreateFileWithModeCtx(client.WithCreateID(ctx, id), path, client.ContentLayoutExtent, requested)
+		if err != nil {
+			var se *client.StatusError
+			if requested != nil && errors.As(err, &se) {
+				switch se.StatusCode {
+				case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
+					if freshKey {
+						b.mu.Lock()
+						delete(b.createIDs, ino)
+						b.mu.Unlock()
+					}
+					return created, fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
+				case http.StatusForbidden:
+					if freshKey {
+						b.mu.Lock()
+						delete(b.createIDs, ino)
+						b.mu.Unlock()
+					}
+				}
+			}
+			return created, err
+		}
+		// A replay returns the current revision. No PATCH has been sent yet.
+		if created.Revision > 1 {
+			return client.CreateFileResult{}, client.ErrConflict
+		}
+		if created.ContentLayout == client.ContentLayoutExtent {
+			if created.ResourceID == "" || created.Revision <= 0 {
+				return created, fmt.Errorf("create %s: missing extent identity or revision", path)
+			}
+			b.mu.Lock()
+			b.layoutPending[ino] = true
+			b.layoutPendingID[ino] = created.ResourceID
+			b.mu.Unlock()
+			b.recordLandedRevisionWithSize(ino, created.Revision, 0)
+		}
+	}
+	// Only an implicit default can go without a mode echo. Recheck the
+	// accepted mode even if the server echoed the original request.
+	if mode, ok := b.ModeOf(ino); ok {
+		implicitDefault := mode == 0o644 && requested == nil && created.Mode == nil
+		pending = pending || !implicitDefault && !created.ModeApplied(mode)
+		retry = createModeRetry{target: created, mode: mode}
+	}
+	if pending {
+		b.mu.Lock()
+		b.pendingCreateMode[ino] = retry
+		b.mu.Unlock()
+		if err := b.applyCreateMode(ctx, ino, path, retry); err != nil {
+			if created.Mode == nil && client.IsV2MetaAccessDenied(err) && created.Revision == 1 && created.ResourceID != "" && b.client().ViewBinding().LayerID == "" {
+				if delErr := b.client().DeleteFileIfMatchRevisionCtx(context.WithoutCancel(ctx), path, created.Revision, created.ResourceID); delErr == nil || client.IsPathNotFound(delErr) {
+					b.mu.Lock()
+					delete(b.pendingCreateMode, ino)
+					delete(b.layoutPending, ino)
+					delete(b.layoutPendingID, ino)
+					delete(b.createIDs, ino)
+					delete(b.revs, ino)
+					delete(b.pubSizes, ino)
+					delete(b.revAt, ino)
+					b.mu.Unlock()
+				}
+			}
+			return created, err
+		}
+		created.Mode = &retry.mode
+	}
+	if created.ContentLayout == client.ContentLayoutExtent {
+		b.mu.Lock()
+		b.reservedCreate[ino] = reservedExtentCreate{created: created}
+		delete(b.createIDs, ino)
+		b.mu.Unlock()
+	}
+	return created, nil
+}
+
+func (b *Bridge) applyCreateMode(ctx context.Context, ino meta.Ino, path string, retry createModeRetry) error {
+	err := retry.apply(ctx, b.client(), path)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err != nil {
+		b.commitErr[ino] = err
+		return err
+	}
+	delete(b.pendingCreateMode, ino)
+	return nil
+}
+
+func (retry createModeRetry) apply(ctx context.Context, c *client.Client, path string) error {
+	target := retry.target
+	// The pathname can change owners between a HEAD and a chmod.
+	if target.ResourceID == "" || c.ViewBinding().LayerID != "" {
+		return fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
+	}
+	_, err := c.V2MetaSetAttr(ctx, client.V2MetaSetAttrRequest{
+		NodeID: target.ResourceID, ExpectedRevision: target.Revision, Mode: &retry.mode,
+	})
+	var me *client.V2MetaError
+	if !errors.As(err, &me) {
+		return err
+	}
+	switch {
+	case me.Code == client.V2MetaErrCodeNotFound:
+		return client.ErrResourceMismatch
+	case me.Code == client.V2MetaErrCodeRevisionConflict:
+		return client.ErrConflict
+	case me.Code == client.V2MetaErrCodeViewNotImplemented ||
+		me.Code == "" && (client.IsV2MetaUnsupported(err) || me.StatusCode == http.StatusMethodNotAllowed):
+		return fmt.Errorf("chmod %s: %w", path, syscall.EOPNOTSUPP)
+	}
+	return err
+}
+
 func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path string, size int64, snapTruncSeq uint64) error {
 	if !b.client().WarmCompletionIdentity(ctx) {
 		return fmt.Errorf("create %s: server does not advertise completion_identity_v1, so the landed object cannot be attributed to this descriptor", path)
 	}
-	rev, createdID, nativeExtent, err := b.client().CreateExtentFileCreatedCtx(ctx, path)
+	created, err := b.createEmptyExtent(ctx, ino, path)
+	rev, createdID := created.Revision, created.ResourceID
+	nativeExtent := created.ContentLayout == client.ContentLayoutExtent
 	if err != nil {
 		return err
 	}
 	if nativeExtent {
 		b.mu.Lock()
-		if createdID != "" {
-			b.layoutPendingID[ino] = createdID
-		}
 		delete(b.verifyBase, ino)
 		b.mu.Unlock()
-		b.recordLandedRevisionWithSize(ino, rev, 0)
 		if size > 0 {
-			if _, perr := b.commitWithRetry(ctx, ino, path, nil, size, rev); perr != nil {
+			base := &client.StatResult{Revision: rev, ResourceID: createdID, ContentLayout: created.ContentLayout}
+			if _, perr := b.commitWithRetry(ctx, ino, path, nil, size, base); perr != nil {
 				return perr
 			}
 		}
 	} else {
+		if mode, ok := b.ModeOf(ino); ok && mode != 0o644 {
+			return fmt.Errorf("create %s: server cannot create an extent with initial permissions", path)
+		}
 		if rmErr := b.client().DeleteFileConditionalCtx(ctx, path, rev, createdID); rmErr != nil {
 			return fmt.Errorf("remove fallback placeholder %s: %w", path, rmErr)
 		}
@@ -1596,11 +2137,14 @@ func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path
 		b.mu.Unlock()
 		b.recordLandedRevisionWithSize(ino, landedRev, size)
 	}
+	b.finishSparseCreate(ino, size, snapTruncSeq)
+	return nil
+}
+
+func (b *Bridge) finishSparseCreate(ino meta.Ino, size int64, snapTruncSeq uint64) {
 	b.mu.Lock()
-	mode := b.modes[ino]
 	delete(b.verifyBase, ino)
-	delete(b.layoutPending, ino)
-	delete(b.freshCreate, ino)
+	b.clearFreshCreateLocked(ino)
 	if b.truncSeq[ino] == snapTruncSeq {
 		delete(b.truncs, ino)
 	}
@@ -1609,10 +2153,6 @@ func (b *Bridge) publishPureSparseExtent(ctx context.Context, ino meta.Ino, path
 	delete(b.mtimes, ino)
 	b.mu.Unlock()
 	b.clearBufferedLength(ino, size)
-	if mode != 0 && mode != 0o644 {
-		_ = b.client().ChmodCtx(ctx, path, uint32(mode))
-	}
-	return nil
 }
 
 // flushTruncateOnly handles a pure truncate whose size changed but no
@@ -1628,13 +2168,20 @@ func (b *Bridge) flushTruncateOnly(ctx context.Context, ino meta.Ino, size int64
 	b.mu.Lock()
 	_, tracked := b.truncs[ino]
 	snapTruncSeq := b.truncSeq[ino]
+	_, confirmed := b.reservedCreate[ino]
 	b.mu.Unlock()
 	if !tracked {
 		return nil
 	}
+	if b.hasCreateID(ino) {
+		return b.publishPureSparseExtent(ctx, ino, path, size, snapTruncSeq)
+	}
 	st, err := b.client().StatCtx(ctx, path)
 	if err != nil {
 		if client.IsNotFound(err) {
+			if confirmed {
+				return client.ErrResourceMismatch
+			}
 			if size > 0 && b.isFreshCreate(ino) {
 				return b.publishPureSparseExtent(ctx, ino, path, size, snapTruncSeq)
 			}
@@ -1650,12 +2197,20 @@ func (b *Bridge) flushTruncateOnly(ctx context.Context, ino meta.Ino, size int64
 		}
 		return err
 	}
+	if confirmed {
+		if _, err := b.commitWithRetry(ctx, ino, path, nil, size, st); err != nil {
+			return err
+		}
+		b.finishSparseCreate(ino, size, snapTruncSeq)
+		return nil
+	}
 	if st.IsDir {
 		return fmt.Errorf("target %s is a directory", path)
 	}
 	// A recovery constraint applies to metadata-only publication too: a
 	// replacement at the saved path must never be truncated with the
 	// staged object's size.
+	remoteRev := st.Revision
 	v, bounded := b.peekVerifyBase(ino)
 	if bounded {
 		if st.ResourceID != v.resID {
@@ -1699,7 +2254,11 @@ func (b *Bridge) flushTruncateOnly(ctx context.Context, ino meta.Ino, size int64
 	if err := b.applyTruncateFloor(ctx, ino, path, st, size); err != nil {
 		return err
 	}
-	if st.Size == size {
+	if st.Size == size && (!bounded || remoteRev == v.rev) {
+		if bounded || b.isFreshCreate(ino) {
+			b.finishSparseCreate(ino, size, snapTruncSeq)
+			return nil
+		}
 		b.mu.Lock()
 		if b.truncSeq[ino] == snapTruncSeq {
 			delete(b.truncs, ino)
@@ -1710,8 +2269,12 @@ func (b *Bridge) flushTruncateOnly(ctx context.Context, ino meta.Ino, size int64
 	}
 	// Metadata-only resize PATCH: empty dirty blocks works for zero, shrink,
 	// and sparse grow without downloading existing content or synthesizing blocks.
-	if _, err := b.commitWithRetry(ctx, ino, path, nil, size, st.Revision); err != nil {
+	if _, err := b.commitWithRetry(ctx, ino, path, nil, size, st); err != nil {
 		return err // marker retained: the truncate has NOT landed
+	}
+	if bounded || b.isFreshCreate(ino) {
+		b.finishSparseCreate(ino, size, snapTruncSeq)
+		return nil
 	}
 	b.mu.Lock()
 	if b.truncSeq[ino] == snapTruncSeq {
@@ -1763,6 +2326,9 @@ type sparseImageAt struct {
 }
 
 func (s *sparseImageAt) ReadAt(p []byte, off int64) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
 	if off >= s.size {
 		return 0, io.EOF
 	}
@@ -1785,16 +2351,17 @@ func (s *sparseImageAt) ReadAt(p []byte, off int64) (int, error) {
 			if pos < wStart || pos >= wStart+w.size {
 				continue
 			}
-			data := blockData(s.bridge, s.ctx, s.path, w)
-			if int64(len(data)) > w.size {
-				data = data[:w.size]
+			data, err := s.bridge.blockBytes(s.ctx, *w, s.path)
+			if err != nil {
+				return int(pos - off), err
 			}
-			if pos >= wStart && pos < wStart+int64(len(data)) {
-				coverIdx = i
-				coverStart = wStart
-				coverData = data
-				break
+			if int64(len(data)) < w.size {
+				return int(pos - off), io.ErrUnexpectedEOF
 			}
+			coverIdx = i
+			coverStart = wStart
+			coverData = data[:w.size]
+			break
 		}
 		if coverIdx < 0 {
 			// Zero gap up to the next write start or the request end.
@@ -1835,18 +2402,6 @@ func (s *sparseImageAt) ReadAt(p []byte, off int64) (int, error) {
 		return int(end - off), io.EOF
 	}
 	return int(end - off), nil
-}
-
-// blockData returns a pending write's bytes (staged cache first).
-func blockData(b *Bridge, ctx context.Context, path string, w *pendingWrite) []byte {
-	if data, ok := b.blocks.stagedBytes(w.checksum); ok {
-		return data
-	}
-	data, err := b.blockBytes(ctx, *w, path)
-	if err != nil {
-		return nil
-	}
-	return data
 }
 
 // ---- deliberately unsupported / server-owned ----
@@ -2030,7 +2585,10 @@ func (b *Bridge) takeEmptyPlaceholderFull(full string) bool {
 // ForgetPath drops every cached mapping for a mount-local path (the name
 // changed or vanished underneath the engine, or its last handle closed).
 func (b *Bridge) ForgetPath(local string) {
-	full := b.fullPath(local)
+	b.forgetFullPath(b.fullPath(local))
+}
+
+func (b *Bridge) forgetFullPath(full string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	// The registered owner of this pathname — a replacement incarnation,
@@ -2054,7 +2612,7 @@ func (b *Bridge) ForgetPath(local string) {
 	b.forgetInoLocked(ino)
 	for i, p := range b.paths {
 		if strings.HasPrefix(p, full+"/") {
-			delete(b.paths, i)
+			b.forgetInoLocked(i)
 		}
 	}
 }
@@ -2173,9 +2731,8 @@ func (b *Bridge) abandonIno(ino meta.Ino) {
 	defer b.mu.Unlock()
 	b.releaseDroppedPendingLocked(ino)
 	delete(b.closedRetained, ino)
-	delete(b.freshCreate, ino)
+	b.clearFreshCreateLocked(ino)
 	delete(b.verifyBase, ino)
-	delete(b.layoutPending, ino)
 	delete(b.layoutPendingID, ino)
 	delete(b.truncs, ino)
 	delete(b.truncSeq, ino)
@@ -2213,6 +2770,20 @@ func (b *Bridge) MarkFreshCreate(ino meta.Ino) {
 	b.mu.Lock()
 	b.freshCreate[ino] = true
 	b.mu.Unlock()
+}
+
+func (b *Bridge) hasCreateID(ino meta.Ino) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.createIDs[ino] != ""
+}
+
+func (b *Bridge) clearFreshCreateLocked(ino meta.Ino) {
+	delete(b.freshCreate, ino)
+	delete(b.createIDs, ino)
+	delete(b.reservedCreate, ino)
+	delete(b.pendingCreateMode, ino)
+	delete(b.layoutPending, ino)
 }
 
 // waitStagedSlice blocks until the store has delivered all blocks of the
@@ -2310,8 +2881,7 @@ func (b *Bridge) forgetInoLocked(ino meta.Ino) {
 	b.releaseDroppedPendingLocked(ino)
 	delete(b.closedRetained, ino)
 	delete(b.layoutPendingID, ino)
-	delete(b.layoutPending, ino)
-	delete(b.freshCreate, ino)
+	b.clearFreshCreateLocked(ino)
 	delete(b.verifyBase, ino)
 	delete(b.commitErr, ino)
 	delete(b.paths, ino)
@@ -2794,53 +3364,54 @@ func (b *Bridge) flushFile(ctx context.Context, ino meta.Ino, finalize bool) err
 	b.mu.Lock()
 	size, has := b.sizes[ino]
 	path, mapped := b.paths[ino]
-	mode, hasMode := b.modes[ino]
 	wasFresh := b.freshCreate[ino]
+	retryCreate := b.createIDs[ino] != ""
 	b.mu.Unlock()
+	if !finalize && has && mapped && size == 0 && retryCreate {
+		return b.materializeEmptyLocked(ctx, ino)
+	}
 	if finalize && has && mapped && size == 0 {
-		_, statErr := b.client().StatCtx(ctx, path)
+		st, statErr := b.client().StatCtx(ctx, path)
 		if statErr != nil && !client.IsNotFound(statErr) {
 			if b.needsFreshIdentity(ino) || b.HasUncommitted(ino) {
 				b.recordCommitErr(ino, statErr)
 			}
 			return statErr
 		}
-		if statErr != nil && client.IsNotFound(statErr) {
-			rev, createdID, nativeExtent, err := b.client().CreateExtentFileCreatedCtx(ctx, path)
+		// A name alone confirms neither a lost create nor a failed chmod.
+		if statErr != nil || retryCreate {
+			created, err := b.createEmptyExtent(ctx, ino, path)
 			if err != nil {
 				b.recordCommitErr(ino, err)
 				return err
 			}
-			if nativeExtent {
-				b.mu.Lock()
-				if createdID != "" {
-					b.layoutPendingID[ino] = createdID
+			if created.ContentLayout != client.ContentLayoutExtent {
+				b.markEmptyPlaceholder(path, created.Revision, created.ResourceID)
+				if created.ResourceID != "" {
+					b.setVerifyBase(ino, created.Revision, created.ResourceID)
 				}
-				delete(b.freshCreate, ino)
-				delete(b.commitErr, ino)
-				delete(b.modes, ino)
-				delete(b.mtimes, ino)
-				b.mu.Unlock()
-				b.recordLandedRevisionWithSize(ino, rev, 0)
-			} else {
-				b.markEmptyPlaceholder(path, rev, createdID)
-				b.mu.Lock()
-				if createdID != "" {
-					b.verifyBase[ino] = verifyBase{rev: rev, resID: createdID}
-				}
-				delete(b.freshCreate, ino)
-				delete(b.commitErr, ino)
-				delete(b.modes, ino)
-				delete(b.mtimes, ino)
-				b.mu.Unlock()
-				b.recordLandedRevisionWithSize(ino, rev, 0)
+				b.recordLandedRevisionWithSize(ino, created.Revision, 0)
 			}
-			if hasMode && mode != 0 && mode != 0o644 {
-				_ = b.client().ChmodCtx(ctx, path, mode)
-			}
-		} else if wasFresh {
 			b.mu.Lock()
-			delete(b.freshCreate, ino)
+			b.clearFreshCreateLocked(ino)
+			delete(b.commitErr, ino)
+			delete(b.modes, ino)
+			delete(b.mtimes, ino)
+			b.mu.Unlock()
+		} else if wasFresh {
+			pubID := b.publicationIdentity(ino)
+			if pubID == "" {
+				err := fmt.Errorf("finalize empty file %s: %w", path, client.ErrConflict)
+				b.recordCommitErr(ino, err)
+				return err
+			}
+			if st.ResourceID != pubID {
+				err := fmt.Errorf("finalize empty file %s: %w", path, client.ErrResourceMismatch)
+				b.recordCommitErr(ino, err)
+				return err
+			}
+			b.mu.Lock()
+			b.clearFreshCreateLocked(ino)
 			delete(b.commitErr, ino)
 			b.mu.Unlock()
 		}
@@ -2881,21 +3452,19 @@ func (b *Bridge) nameMaterialized(ctx context.Context, fullPath string) bool {
 // fsync must not report success while the name exists only locally (or, with
 // no staging directory, nowhere at all).
 //
-// The name is created with an absence-CAS create, and its identity is
-// captured immediately afterward as the publication binding (verifyBase):
-// every later commit this descriptor makes CASes on that identity, so a
-// replacement taking the name is detected and the write is abandoned instead
-// of mutating a foreign object.
-//
-// Residual: the create and the recording Stat are separate requests, so a
-// replacement landing between them would be bound as ours. Closing that
-// window needs the server to echo the created object's resource identity —
-// no client-side observation can attribute an anonymous create.
+// Bind later writes to the identity echoed by the keyed create.
 func (b *Bridge) MaterializeEmpty(ctx context.Context, ino meta.Ino) error {
+	unlock := b.lockCommit(ino)
+	defer unlock()
+	return b.materializeEmptyLocked(ctx, ino)
+}
+
+func (b *Bridge) materializeEmptyLocked(ctx context.Context, ino meta.Ino) error {
 	b.mu.Lock()
 	size, has := b.sizes[ino]
 	path, mapped := b.paths[ino]
 	pending := len(b.pending[ino])
+	retryCreate := b.createIDs[ino] != ""
 	b.mu.Unlock()
 	if !has || !mapped || pending > 0 || size != 0 {
 		return nil
@@ -2912,7 +3481,7 @@ func (b *Bridge) MaterializeEmpty(ctx context.Context, ino meta.Ino) error {
 	//     (Mknod never touches the server, so two clients can race the same
 	//     path). Binding it would make every later write publish against a
 	//     stranger's object, so refuse rather than adopt.
-	if b.nameMaterialized(ctx, path) {
+	if !retryCreate && b.nameMaterialized(ctx, path) {
 		if b.publicationIdentity(ino) != "" || !b.isFreshCreate(ino) {
 			b.mu.Lock()
 			if len(b.pending[ino]) == 0 && !b.needsFreshIdentityLocked(ino) {
@@ -2934,22 +3503,26 @@ func (b *Bridge) MaterializeEmpty(ctx context.Context, ino meta.Ino) error {
 	if !b.client().WarmCompletionIdentity(ctx) {
 		return fmt.Errorf("materialize empty file %s: server does not advertise completion_identity_v1, so the created object cannot be attributed to this descriptor", path)
 	}
-	rev, createdID, nativeExtent, err := b.client().CreateExtentFileCreatedCtx(ctx, path)
+	created, err := b.createEmptyExtent(ctx, ino, path)
+	rev, createdID := created.Revision, created.ResourceID
+	nativeExtent := created.ContentLayout == client.ContentLayoutExtent
 	if err != nil {
+		b.recordCommitErr(ino, err)
 		return fmt.Errorf("materialize empty file %s: %w", path, err)
 	}
 	if createdID == "" {
 		return fmt.Errorf("materialize empty file %s: server did not echo the created object's identity", path)
 	}
 	b.setVerifyBase(ino, rev, createdID)
-	b.recordLandedRevisionWithSize(ino, rev, 0)
 	if !nativeExtent {
+		b.recordLandedRevisionWithSize(ino, rev, 0)
 		b.markEmptyPlaceholder(path, rev, createdID)
 	}
 	b.mu.Lock()
-	mode, hasMode := b.modes[ino]
 	if nativeExtent {
-		delete(b.freshCreate, ino)
+		b.clearFreshCreateLocked(ino)
+	} else {
+		delete(b.createIDs, ino)
 	}
 	if len(b.pending[ino]) == 0 && !b.needsFreshIdentityLocked(ino) {
 		if _, hasTrunc := b.truncs[ino]; !hasTrunc {
@@ -2957,9 +3530,6 @@ func (b *Bridge) MaterializeEmpty(ctx context.Context, ino meta.Ino) error {
 		}
 	}
 	b.mu.Unlock()
-	if hasMode && mode != 0 && mode != 0o644 {
-		_ = b.client().ChmodCtx(ctx, path, mode)
-	}
 	return nil
 }
 
