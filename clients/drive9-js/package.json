@@ -24,7 +24,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "examples/transaction.mjs"
   ],
   "scripts": {
     "build": "tsup src/index.ts src/just-bash.ts src/unkernel.ts --format cjs,esm --dts --clean --platform node --splitting",
