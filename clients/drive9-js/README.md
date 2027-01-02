@@ -1,9 +1,9 @@
 # drive9-js
 
-TypeScript SDK for [drive9](https://github.com/mem9-ai/drive9) — an agent-native filesystem with semantic search.
+TypeScript SDK for [Drive9](https://github.com/mem9-ai/drive9) — a persistent workspace filesystem and unified execution runtime for AI agents, with Copy-on-Write LayerFS branches, atomic multi-file transactions (`client.transaction`), auto-routed remote and in-process execution (`client.exec` & `drive9/just-bash`), live multi-mount SSE change streams, and semantic search.
 
 For the full integration guide, see
-[`docs/guides/typescript-sdk-integration.md`](../../docs/guides/typescript-sdk-integration.md).
+[`docs/guides/typescript-sdk-integration.md`](https://github.com/mem9-ai/drive9/blob/main/docs/guides/typescript-sdk-integration.md).
 
 ## Installation
 
@@ -12,6 +12,12 @@ npm install drive9
 ```
 
 ## Quick start
+
+Provision a free disposable workspace into `~/.drive9/config` (`Client.defaultClient()` reads it automatically, or set `DRIVE9_SERVER` and `DRIVE9_API_KEY` from `drive9 ctx show --json --reveal`; no account or card required):
+
+```bash
+curl -fsSL https://drive9.ai/install.sh | sh && drive9 create
+```
 
 ```typescript
 import { Client } from "drive9";
@@ -59,7 +65,7 @@ npm 10) and `npm run example:just-bash -- --cleanup` with `DRIVE9_SERVER` and
 directory, verifies persistence across fresh runtimes, and removes it with
 `--cleanup`; omit that flag to retain the files.
 
-See the [integration guide](../../docs/guides/just-bash-integration.md) for
+See the [integration guide](https://github.com/mem9-ai/drive9/blob/main/docs/guides/just-bash-integration.md) for
 capabilities, limitations, credentials, and test commands, and the
 [runnable example](examples/just-bash.mjs).
 
@@ -463,7 +469,7 @@ npm run build
 
 The integration suite (`tests/integration.test.ts`) runs against a live
 `drive9-server` (or the simulator's built-in contract server) and is gated by the `DRIVE9_INTEGRATION` env var; run
-`make sdk-integration-tests` (see [`tests/cases/drive9/api/sdk-integration.t`](../../tests/cases/drive9/api/sdk-integration.t))
+`make sdk-integration-tests` (see [`tests/cases/drive9/api/sdk-integration.t`](https://github.com/mem9-ai/drive9/blob/main/tests/cases/drive9/api/sdk-integration.t))
 for the cross-SDK runner.
 
 ## License
