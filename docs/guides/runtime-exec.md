@@ -13,6 +13,35 @@ drive9 exec -e CI=1 -e GITHUB_TOKEN -t 20m -- make -j8 test
 The server must have remote exec enabled. Otherwise the command reports
 `remote exec is not enabled on this server`.
 
+To review files from two workers, [read both results in a fresh sandbox](multi-agent-workspace.md#read-both-results-in-a-fresh-sandbox).
+
+## How does Drive9 choose between just-bash and a sandbox?
+
+You send the same `drive9 exec`, [TypeScript `client.exec`](#typescript-sdk)
+or [Go `c.Exec`](#go-sdk) request either way. On a server with both
+executors enabled, Drive9 checks command support before starting. For a
+project with a small `package.json` and an installed test suite, try these commands.
+
+```bash
+drive9 exec -v -w repo -- cat package.json
+drive9 exec -v -w repo -- npm test
+```
+
+| Command | Where it can run | What to look for |
+| --- | --- | --- |
+| `cat package.json` | The lightweight `just-bash` executor can read the file without starting a sandbox when the request passes preflight. | The contents of the project's package manifest. |
+| `npm test` | The server selects a Linux sandbox for the Node.js toolchain. | Test output and the exit status of the test command. |
+
+Both commands start in `/workspace/repo`. Verbose output identifies a new
+or warm sandbox when reported. The generic label `the remote executor`
+does not identify a specific engine. To request a new sandbox explicitly,
+use `--fresh`. A command that has already started never switches engines
+and runs again automatically.
+
+If your application already runs its own shell in Node.js, the
+[just-bash filesystem adapter](just-bash-integration.md) lets that shell
+access Drive9 files directly. Remote exec needs no client-side shell adapter.
+
 ## What to expect
 
 - **Where it runs.** Your whole drive is at `/workspace`. Inside a local

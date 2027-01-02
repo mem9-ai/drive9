@@ -2,9 +2,7 @@
 
 # Drive9
 
-### Server-side workspace kernel for AI agents
-
-**Sandboxes are disposable. Workspaces should not be.**
+### Persistent filesystem and command runtime for AI agents
 
 [![CI](https://img.shields.io/github/actions/workflow/status/mem9-ai/drive9/code-ci.yml?branch=main&label=ci&labelColor=0C0C0C&color=0C0C0C)](https://github.com/mem9-ai/drive9/actions/workflows/code-ci.yml)
 [![Go](https://img.shields.io/badge/go-1.25+-0C0C0C?labelColor=FAFAFA&logo=go&logoColor=0C0C0C)](go.mod)
@@ -13,41 +11,120 @@
 
 </div>
 
-Drive9 gives AI agents a durable workspace that can be mounted from any
-sandbox, forked for parallel attempts, checkpointed, rolled back, and committed
-with server-side conflict detection.
+[Drive9](https://drive9.ai/) lets AI agents **share files across sandboxes,
+try different fixes in isolation, and run commands where the files live**.
+Drive9 stores your project files on the server. When a sandbox shuts down,
+the next agent can open the same directory and continue working.
 
-Local disks run the process. Git stores the final result. **Drive9 keeps the
-working state in between.**
+| What are you building? | How Drive9 works |
+| --- | --- |
+| [One coding agent](#single-mount) | Mount a directory and use Git, editors and test runners. A sole writer can use `--exclusive` to reduce remote checks. |
+| [Multiple agents on one workspace](#multi-mount-sync) | Use `--exclusive=false` on every FUSE mount so change events can invalidate cached files across sandboxes. |
+| [Parallel fixes to the same files](#layerfs-attempts) | Fork a writable LayerFS snapshot for each attempt. Merge the chosen changes atomically with conflict detection. |
+| [Remote command execution](#one-runtime-for-shell-commands-and-builds) | One `drive9 exec` interface routes supported commands to `just-bash` and workloads such as builds to a Linux sandbox on servers with both enabled. |
+
+**[Try it with two agents](docs/guides/multi-agent-workspace.md)** ·
+[Install and connect](#quick-start) ·
+[Publish multiple files in one transaction](clients/drive9-js/README.md#atomic-multi-file-staging-clienttransaction)
+
+## Single mount
+
+Start with a test drive and an existing `:/repo` directory on a FUSE host.
+Use a fresh `notes/web.txt` path for this example. If this mount is the
+only writer, `--exclusive` keeps cache entries longer and skips checks for
+other writers. It disables remote change notifications and does not lock
+the directory. If another mount, API client or runtime can write, use
+[shared mode](#multi-mount-sync) instead.
 
 ```bash
-# Sandbox A mounts the workspace and starts working.
-drive9 mount --mode=fuse :/repo ./work
-mkdir -p ./work/notes
-printf 'fix attempt A\n' > ./work/notes/run-42.txt
-drive9 umount ./work
-
-# Sandbox A is gone. Sandbox B mounts the same workspace and continues.
-drive9 mount --mode=fuse :/repo ./work
-cat ./work/notes/run-42.txt
+drive9 mount --mode=fuse --exclusive :/repo ./work &&
+mkdir -p ./work/notes &&
+printf 'web: pending\n' > ./work/notes/web.txt &&
+drive9 umount --require-drain ./work
 ```
 
-## Why Drive9
+## Multi-mount sync
 
-Agents now clone repositories, edit files, install dependencies, run tests,
-produce logs, create artifacts, and try multiple approaches. The sandbox may
-last minutes; the work often needs to last longer.
+Pass **`--exclusive=false` on every FUSE mount**, including the reviewer's.
+[PR #1232](https://github.com/mem9-ai/drive9/pull/1232) changed the FUSE
+default from shared to single-writer mode. The explicit flag works with
+both defaults. WebDAV (the default on macOS and Windows) rejects
+`--exclusive` even when set to `false`.
 
-Most stacks treat workspace state as an after-the-fact handoff: sync a folder,
-commit to Git, dump files into object storage, or serialize session state into a
-database. Drive9 moves those runtime questions into the workspace layer:
+Use two FUSE-capable sandboxes and the file from [Single mount](#single-mount).
+A test agent can write a result while a reviewer stays mounted.
+Drive9 uses [server-sent events](docs/guides/sse-notifications.md) so the
+reviewer can reopen the file without copying the directory or remounting.
 
-- Which files, logs, and artifacts survive sandbox replacement?
-- Where do parallel attempts stay isolated, commit, or roll back?
-- Who decides whether an agent can write this path right now?
-- What happens when two attempts started from the same base both want to commit?
+Read the current result in the reviewer sandbox.
 
-Drive9 is runtime-managed workspace state, not just a network folder.
+```bash
+drive9 mount --mode=fuse --exclusive=false :/repo ./review &&
+cat ./review/notes/web.txt   # web: pending
+```
+
+Update it in the test sandbox on the same drive.
+
+```bash
+drive9 mount --mode=fuse --exclusive=false :/repo ./tests &&
+printf 'web: 1 failed (checkout)\n' > ./tests/notes/web.txt &&
+drive9 mount drain ./tests
+```
+
+Reopen it on the reviewer after the writer drains and the change arrives.
+
+```bash
+cat ./review/notes/web.txt   # web: 1 failed (checkout)
+```
+
+A successful drain confirms the writer flushed its changes. Each reader
+processes notifications independently. If the file still looks stale,
+check `drive9 fs cat :/repo/notes/web.txt`. Use a different output path per writer.
+When finished, run `drive9 umount --require-drain ./tests` on the test agent
+and `drive9 umount --require-drain ./review` on the reviewer.
+
+## LayerFS attempts
+
+Two agents want to fix the checkout test. Give each its own writable
+LayerFS snapshot so they can edit the same source file independently.
+Here is the workflow for one attempt. Stop if any command fails.
+
+```bash
+layer=$(drive9 fs layer create --name fix-checkout :/repo) &&
+drive9 mount --mode=fuse --layer "$layer" :/repo ./attempt
+```
+
+Edit and test files under `./attempt`. If the fix passes, publish it.
+
+```bash
+drive9 umount --require-drain ./attempt &&
+drive9 fs layer merge "$layer"
+```
+
+[Try two different fixes](docs/guides/multi-agent-workspace.md#isolate-competing-edits-with-layerfs)
+by forking before either agent writes. A merge checks for conflicts on changed
+paths and required parents. Read-only inputs are not locked.
+
+To discard an unmounted attempt, run `drive9 fs layer rm "$layer"`.
+If the merge reports a conflict, inspect the layer with `drive9 fs layer inspect "$layer"`.
+
+## One runtime for shell commands and builds
+
+On a server with both executors enabled, run a small file read and a test
+suite through the same API. These examples assume a Node.js project at
+`:/repo` with `notes/web.txt` from the test agent and dependencies available
+in the sandbox.
+
+```bash
+drive9 exec -v -w repo -- cat notes/web.txt
+drive9 exec -v -w repo -- npm test
+```
+
+Drive9 checks compatibility **before execution**. An eligible read can
+run in `just-bash` without starting a sandbox. `npm test` needs a sandbox.
+Both see the drive at `/workspace` and return stdout, stderr and an exit
+status. Drive9 never automatically reruns a started command on the other
+executor. See [routing and SDK examples](docs/guides/runtime-exec.md).
 
 ## What It Gives Agents
 
@@ -63,8 +140,8 @@ drive9 mount --mode=fuse :/ ~/drive9
 git clone https://github.com/mem9-ai/drive9.git ~/drive9/drive9
 ```
 
-The CLI also supports bulk tree download as a single archive, with the same
-profile-based filtering that mount uses to skip `node_modules`/`.git`/`dist`:
+The CLI also supports bulk tree download as a single archive, with profile
+filters to skip paths such as `node_modules` and `.git`:
 
 ```bash
 drive9 fs archive :/proj ./proj.tar.gz --profile coding-agent
@@ -100,20 +177,17 @@ The background command can return before tuning finishes. Once the worker
 reports that the mount is ready, check the log path printed by the command
 for earlier warnings. Use `--foreground` to see warnings in the terminal.
 
-### Two-Tier Workspace State
+### Which files do agents share?
 
-Source files and work products are durable workspace state. `.git`, dependencies,
-build outputs, and tool caches can stay in the local execution layer and be
-restored with pack/unpack when a replacement sandbox needs a warm workspace.
+Source files, test reports and build outputs in ordinary workspace paths
+persist in Drive9. Agents on other machines can read them directly.
+You do not need to pack the project before switching sandboxes.
 
-```bash
-drive9 mount --mode=fuse --profile=portable :/workspace /mnt/workspace
-# work with normal tools; local overlay paths stay local for tool performance
-drive9 pack --mount /mnt/workspace
-
-drive9 unpack --local-root /tmp/new-local --remote-root /workspace --profile portable
-drive9 mount --mode=fuse --profile=portable :/workspace /mnt/workspace
-```
+With the built-in `coding-agent` profile, FUSE keeps `node_modules` and
+`.venv` on the host. It also keeps `target` local when Git ignores it or
+Drive9 cannot find a Git repository. Save results that another agent needs
+in a shared path such as `reports/tests.json` outside those directories.
+Run `drive9 profile show coding-agent` to inspect the rules.
 
 ### Scoped Workspace Access
 
@@ -166,23 +240,6 @@ drive9 ctx use experiment-auth
 drive9 mount --mode=fuse :/ ./work
 ```
 
-### LayerFS Attempts
-
-Create a writable layer to try changes against a snapshot of a remote directory.
-The create command prints the layer ID. Use that ID to mount the layer and edit
-its files. Unmount it before merging the changes into the base directory.
-
-```bash
-layer=$(drive9 fs layer create --name fix-auth :/repo)
-drive9 mount --mode=fuse --layer "$layer" :/repo ./attempt
-# Edit and test files under ./attempt.
-drive9 umount ./attempt
-drive9 fs layer merge "$layer"
-```
-
-To discard an unmounted attempt, run `drive9 fs layer rm "$layer"`.
-If the merge reports a conflict, inspect the layer with `drive9 fs layer inspect "$layer"`.
-
 ### Published tools on a FUSE mount
 
 Publish each working layer on the producer drive. Use the returned IDs on a consumer
@@ -210,7 +267,7 @@ The mount restores its saved selection on restart. Use
 `--published-tool /deps/go=layer_id` to seed a new mount.
 
 Tool files are read-only. Existing descriptors keep their version across a switch.
-Local overlay rules take precedence. Ordinary drive API calls still see the
+Paths configured for local storage take precedence. Ordinary drive API calls still see the
 consumer's own files, which become visible through the mount again after unbinding.
 
 ### Vault and Journal Surfaces
@@ -229,21 +286,6 @@ echo '{"type":"tool.call.completed","summary":{"tool":"pytest"}}' \
 drive9 journal verify run-42
 ```
 
-### Run Commands Against a Workspace
-
-When the server enables it, `drive9 exec` runs a command remotely against your
-drive at `/workspace`. The server selects a lightweight executor or a sandbox
-before starting. Output streams live, writes are in Drive9
-when it exits, and the exit status is the command's:
-
-```bash
-cd ~/drive9/repo && drive9 exec npm test   # inside a mount: your local edits, same directory
-drive9 exec -w repo 'npm ci && npm test'   # from anywhere
-```
-
-Commands using a sandbox can reuse a warm one, so packages you install stay
-around between them; only `/workspace` is durable.
-
 ## Architecture
 
 ```mermaid
@@ -252,28 +294,27 @@ flowchart TB
     B --> C[Drive9 server]
 
     C --> D[Workspace state<br/>paths, revisions, layers,<br/>checkpoints, scoped tokens]
-    C --> E[Local execution layer<br/>.git, deps, build cache,<br/>tool state, packs]
+    C --> E[Command runtime<br/>just-bash or Linux sandbox]
     C --> F[Vault + journal<br/>secrets, grants,<br/>agent/workflow audit]
 
     D --> G[(TiDB / MySQL-compatible<br/>metadata store)]
     F --> G
     D --> H[(S3-compatible<br/>object storage)]
-    E --> H
+    E -->|/workspace| D
 ```
 
-Small files and metadata live in the metadata store. Large content, LayerFS
-objects, and local-state packs use S3-compatible object storage. Drive9 owns
-mount, fork, attempt, checkpoint, rollback, commit, conflict handling, scoped
-access, and audit/search metadata.
+Mounts, API clients and remote commands work against the same server-side
+workspace. Drive9 stores metadata and small files in the database and large
+file content in S3-compatible object storage.
 
-## Runtime-Managed, Not After-the-Fact
+## When to use Drive9
 
 | Approach | Where state mainly lives | Best at | Limit |
 | --- | --- | --- | --- |
 | Local sandbox disk | One sandbox or VM | Fast execution | Dies with the sandbox |
 | Git | Repository history | Final review and merge | Weak for logs, caches, failed attempts, and work-in-progress state |
 | Object storage + database | Application code | Custom persistence | Every framework rebuilds branching, recovery, permissions, and conflicts |
-| ArtifactFS-style FUSE + Git systems | Local overlay plus Git handoff | Repo cold start and Git-native workflow | Workspace state is mostly handed off after work happens |
+| ArtifactFS-style FUSE + Git systems | Local edits and Git handoff | Repo cold start and Git-native workflow | Workspace state is mostly handed off after work happens |
 | AgentFS-style session systems | Portable session database | Queryable agent/session state | Workspace files are not a live server-side runtime object |
 | **Drive9** | Server-side workspace state | Runtime workspace lifecycle | Requires a Drive9 server and explicit workspace model |
 
@@ -284,19 +325,25 @@ agents are still working.
 
 ## Quick Start
 
-Build the binaries:
+[Install the CLI](https://drive9.ai/). If you need a hosted workspace,
+run `drive9 create` once. [Select the workspace and hand off two test results](docs/guides/multi-agent-workspace.md#set-up-one-workspace).
+
+To build from source instead, run these commands in the repository root.
+The last command adds the binaries to this shell's `PATH`.
 
 ```bash
 go build -o bin/drive9 ./cmd/drive9
 go build -o bin/drive9-server ./cmd/drive9-server
+export PATH="$PWD/bin:$PATH"
 ```
 
-Connect to a Drive9 server and mount a workspace:
+If you already have a hosted owner key in `DRIVE9_API_KEY`, use an unused
+context name and a FUSE-capable machine.
 
 ```bash
-bin/drive9 ctx add --name dev --server https://api.drive9.ai --api-key "$DRIVE9_API_KEY"
-bin/drive9 ctx use dev
-bin/drive9 mount --mode=fuse :/ ~/drive9
+drive9 ctx add --name dev --server https://api.drive9.ai --api-key "$DRIVE9_API_KEY"
+drive9 ctx use dev
+drive9 mount --mode=fuse --exclusive=false :/ ~/drive9
 ```
 
 Simulate a sandbox handoff:
@@ -304,10 +351,10 @@ Simulate a sandbox handoff:
 ```bash
 # Sandbox A
 printf 'notes from run 42\n' > ~/drive9/run-42.txt
-bin/drive9 umount ~/drive9
+drive9 umount --require-drain ~/drive9
 
 # Sandbox B
-bin/drive9 mount --mode=fuse :/ ~/drive9
+drive9 mount --mode=fuse --exclusive=false :/ ~/drive9
 cat ~/drive9/run-42.txt
 ```
 
@@ -322,6 +369,7 @@ cat ~/drive9/run-42.txt
 
 ## Documentation
 
+- [Shared workspaces for multiple AI agents and sandboxes](docs/guides/multi-agent-workspace.md)
 - [LayerFS V1 design](docs/design/layered-filesystem-v1-design.md)
 - [Pack/unpack profile spec](docs/design/pack-unpack-profile-spec.md)
 - [Git fast clone workspace design](docs/design/git-fast-clone-workspace.md)
